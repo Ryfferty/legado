@@ -38,6 +38,10 @@ class FakePackManager(initial: List<PackInfo> = emptyList()) : PackManager {
     var lastBlockingInvocation: PackInvocation? = null
         private set
 
+    /** 无包快速路径断言用：list() 的实际访问次数。 */
+    var listCalls: Int = 0
+        private set
+
     var resultFactory: (PackInvocation) -> PackResult = { invocation ->
         PackResult.ok(invocation.expectedRef.id.value, "{\"ok\":true}", 1L)
     }
@@ -172,7 +176,10 @@ class FakePackManager(initial: List<PackInfo> = emptyList()) : PackManager {
 
     override fun info(id: PackId): PackInfo? = infos[id]
 
-    override fun list(): List<PackInfo> = infos.values.toList()
+    override fun list(): List<PackInfo> {
+        listCalls++
+        return infos.values.toList()
+    }
 
     // Mirrors DefaultPackManager.admit: BROKEN packs are admitted so a
     // successful call can self-heal (markHealthy); only DISABLED and

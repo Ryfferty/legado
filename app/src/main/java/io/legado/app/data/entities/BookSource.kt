@@ -7,6 +7,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
+import com.google.gson.annotations.JsonAdapter
 import io.legado.app.constant.AppPattern
 import io.legado.app.constant.BookSourceType
 import io.legado.app.data.entities.rule.BookInfoRule
@@ -17,6 +18,7 @@ import io.legado.app.data.entities.rule.SearchRule
 import io.legado.app.data.entities.rule.TocRule
 import io.legado.app.model.AudioPlay
 import io.legado.app.utils.GSON
+import io.legado.app.utils.fromJsonArray
 import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.splitNotBlank
 import kotlinx.parcelize.Parcelize
@@ -100,7 +102,11 @@ data class BookSource(
     @ColumnInfo(defaultValue = "0")
     var eventListener: Boolean = false, // 是否监听事件来执行回调规则
     @ColumnInfo(defaultValue = "0")
-    var customButton: Boolean = false //由书源控制的自定义按钮
+    var customButton: Boolean = false, //由书源控制的自定义按钮
+    // 依赖的扩展包 id 列表。导入时缺失/禁用只提示不阻断；engineCall 报
+    // PACK_NOT_FOUND 且该包在此声明时，错误信息附带“去安装”指引。
+    @field:JsonAdapter(RequiredPacksJsonAdapter::class)
+    var requiredPacks: List<String>? = null
 ) : Parcelable, BaseSource {
 
     override fun getTag(): String {
@@ -294,6 +300,7 @@ data class BookSource(
                 && getTocRule() == source.getTocRule()
                 && getContentRule() == source.getContentRule()
                 && ruleReview == source.ruleReview
+                && requiredPacks.orEmpty() == source.requiredPacks.orEmpty()
     }
 
     private fun equal(a: String?, b: String?) = a == b || (a.isNullOrEmpty() && b.isNullOrEmpty())
@@ -352,6 +359,14 @@ data class BookSource(
         @TypeConverter
         fun reviewRuleToString(reviewRule: ReviewRule?): String =
             GSON.toJson(reviewRule)
+
+        @TypeConverter
+        fun requiredPacksToString(requiredPacks: List<String>?): String? =
+            requiredPacks?.let { GSON.toJson(it) }
+
+        @TypeConverter
+        fun stringToRequiredPacks(json: String?): List<String>? =
+            json?.let { GSON.fromJsonArray<String>(json = it).getOrNull() }
 
     }
 }

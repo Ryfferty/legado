@@ -66,6 +66,62 @@ esac
 
 CLASSPATH=$APP_HOME/gradle/wrapper/gradle-wrapper.jar
 
+# Local addition (fork): WSL bridge for Windows-native "bash" callers.
+# On Windows a process that spawns a bare "bash" resolves
+# C:\Windows\System32\bash.exe (WSL) before any Git Bash on PATH, while the
+# caller may still export Git-Bash-style drive paths such as
+# JAVA_HOME=/c/Users/... Those paths do not exist inside WSL, so the Java
+# lookup below would abort with "JAVA_HOME is set to an invalid directory"
+# before Gradle even starts. When exactly that combination is detected,
+# translate the toolchain variables to Windows form and re-dispatch through
+# gradlew.bat, the native Windows entry point. Git Bash, Cygwin, Linux and
+# macOS callers never enter this branch: it requires WSL plus a JAVA_HOME
+# whose POSIX lookup fails and that looks like a drive path.
+if [ -n "$JAVA_HOME" ] && [ ! -x "$JAVA_HOME/bin/java" ] && [ ! -x "$JAVA_HOME/jre/sh/java" ]; then
+  case "`uname -r 2>/dev/null`" in
+  *icrosoft* | *WSL* )
+    case "$JAVA_HOME" in
+    /[a-zA-Z]/* | /mnt/[a-zA-Z]/* )
+      if [ -f "$APP_HOME/gradlew.bat" ] && command -v cmd.exe >/dev/null 2>&1 \
+          && command -v wslpath >/dev/null 2>&1; then
+        bridge_win_path() {
+          # /c/Users/... (Git Bash form) or /mnt/c/Users/... (WSL form) -> C:\Users\...
+          case "$1" in
+          /mnt/*) wslpath -w "$1" ;;
+          /*) wslpath -w "/mnt$1" ;;
+          *) printf '%s' "$1" ;;
+          esac
+        }
+        JAVA_HOME=$(bridge_win_path "$JAVA_HOME")
+        export JAVA_HOME
+        if [ -n "$GRADLE_USER_HOME" ]; then
+          GRADLE_USER_HOME=$(bridge_win_path "$GRADLE_USER_HOME")
+          export GRADLE_USER_HOME
+        fi
+        if [ -n "$ANDROID_HOME" ]; then
+          ANDROID_HOME=$(bridge_win_path "$ANDROID_HOME")
+          export ANDROID_HOME
+        fi
+        if [ -n "$ANDROID_SDK_ROOT" ]; then
+          ANDROID_SDK_ROOT=$(bridge_win_path "$ANDROID_SDK_ROOT")
+          export ANDROID_SDK_ROOT
+        fi
+        if [ -n "$ANDROID_SDK_HOME" ]; then
+          ANDROID_SDK_HOME=$(bridge_win_path "$ANDROID_SDK_HOME")
+          export ANDROID_SDK_HOME
+        fi
+        # WSL only shares listed variables with Windows children; the /w flag
+        # limits the sharing to the WSL -> Windows direction.
+        export WSLENV="JAVA_HOME/w:GRADLE_USER_HOME/w:ANDROID_HOME/w:ANDROID_SDK_ROOT/w:ANDROID_SDK_HOME/w${WSLENV:+:$WSLENV}"
+        cd "$APP_HOME" || exit 1
+        exec cmd.exe /c gradlew.bat "$@"
+      fi
+      ;;
+    esac
+    ;;
+  esac
+fi
+
 # Determine the Java command to use to start the JVM.
 if [ -n "$JAVA_HOME" ] ; then
     if [ -x "$JAVA_HOME/jre/sh/java" ] ; then

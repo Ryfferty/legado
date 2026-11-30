@@ -69,9 +69,53 @@ class McpServiceContractTest {
     }
 
     @Test
+    fun `mcp service stops after configurable idle time without boot auto start`() {
+        val service = projectFile("app/src/main/java/io/legado/app/service/McpService.kt")
+        val tracker = projectFile("app/src/main/java/io/legado/app/web/mcp/McpIdleTracker.kt")
+        val config = projectFile("app/src/main/java/io/legado/app/help/config/AppConfig.kt")
+        val keys = projectFile("app/src/main/java/io/legado/app/constant/PreferKey.kt")
+        val preferences = projectFile("app/src/main/res/xml/pref_config_other.xml")
+        val manifest = projectFile("app/src/main/AndroidManifest.xml")
+        val api = projectFile("api.md")
+
+        assertTrue(tracker.contains("class McpIdleTracker"))
+        assertTrue(tracker.contains("fun isIdleFor(timeoutMillis: Long)"))
+        assertTrue(tracker.contains("fun Application.trackMcpActivity"))
+
+        val embedded = service.indexOf("embeddedServer(")
+        assertTrue(embedded >= 0)
+        val configure = service.indexOf("configureMcp(", embedded)
+        val track = service.indexOf("trackMcpActivity()", embedded)
+        assertTrue(configure >= 0)
+        assertTrue(track > configure)
+        assertTrue(service.contains("McpIdleTracker.shared.reset()"))
+        assertTrue(service.contains("private fun startIdleWatchdog()"))
+        assertTrue(service.contains("private fun stopIfIdle()"))
+        assertTrue(service.contains("AppConfig.mcpIdleTimeoutMinutes"))
+        assertTrue(service.contains("stopServiceWithNotification()"))
+        val watchdog = service.substringAfter("private fun startIdleWatchdog()")
+            .substringBefore("private fun stopIfIdle()")
+        assertTrue(watchdog.contains("delay(IDLE_CHECK_INTERVAL)"))
+        assertTrue(watchdog.contains("stopIfIdle()"))
+        val stopIfIdle = service.substringAfter("private fun stopIfIdle()")
+            .substringBefore("private fun stopWithError(")
+        assertTrue(stopIfIdle.contains("McpIdleTracker.shared.isIdleFor("))
+        assertTrue(stopIfIdle.contains("Debug.callback != null || Debug.isChecking"))
+        assertTrue(stopIfIdle.contains("stopServiceWithNotification()"))
+
+        assertTrue(config.contains("DEFAULT_MCP_IDLE_TIMEOUT_MINUTES = 30"))
+        assertTrue(config.contains("PreferKey.mcpIdleTimeoutMinutes"))
+        assertTrue(keys.contains("mcpIdleTimeoutMinutes = \"mcpIdleTimeoutMinutes\""))
+        assertTrue(preferences.contains("android:key=\"mcpIdleTimeoutMinutes\""))
+        assertFalse(manifest.contains("android.intent.action.BOOT_COMPLETED"))
+        assertTrue(api.contains("MCP 空闲自动停止"))
+        assertTrue(api.contains("0 表示常驻"))
+    }
+
+    @Test
     fun `server exposes the expected thirteen tools on current safe APIs`() {
         val tools = projectFile("app/src/main/java/io/legado/app/web/mcp/McpToolServer.kt")
-        val registrations = tools.substringAfter("private fun registerTools")
+        val registrations = tools.substringAfter("fun registerTools")
         val names = Regex("name = \\\"([a-z_]+)\\\"")
             .findAll(registrations)
             .map { it.groupValues[1] }
@@ -119,7 +163,7 @@ class McpServiceContractTest {
         assertTrue(tools.contains("catch (error: CancellationException)"))
         assertTrue(tools.contains("val logs = data[\"logs\"] as List<*>"))
         assertTrue(tools.contains("val log = item as Map<*, *>"))
-        assertTrue(tools.contains("Debug.tryStartCheckSession()"))
+        assertTrue(tools.contains("Debug.tryStartCheckSession(allowConcurrentDebug = true)"))
         assertTrue(tools.contains("Debug.isCheckServiceStarted(checkSessionId)"))
         assertTrue(tools.contains("CheckSource.stop(appCtx, checkSessionId)"))
         assertTrue(tools.contains("IntentData.get<Any>(selectedSourcesKey)"))
@@ -142,7 +186,7 @@ class McpServiceContractTest {
 
         val checkProgress = tools
             .substringAfter("private suspend fun ClientConnection.sendCheckProgress(")
-            .substringBefore("private fun registerTools")
+            .substringBefore("fun registerTools")
         assertTrue(checkProgress.contains("total = total"))
 
         val api = projectFile("api.md")
@@ -152,7 +196,7 @@ class McpServiceContractTest {
         val evalTool = tools.substringAfter("name = \"eval_js\"")
             .substringBefore("name = \"check_source\"")
         assertTrue(evalTool.contains("JsSourceUpsert.validatePayload(js)"))
-        assertTrue(evalTool.contains("Debug.startSimpleDebug(collector, source.getKey())"))
+        assertTrue(evalTool.contains("Debug.startSessionDebug(collector, source.getKey())"))
         assertTrue(evalTool.contains("Debug.cancelDebug(collector)"))
         assertTrue(evalTool.contains("withTimeoutOrNull"))
         assertTrue(evalTool.contains("withContext(Dispatchers.IO)"))
@@ -183,7 +227,7 @@ class McpServiceContractTest {
     @Test
     fun `tools publish conservative behavior annotations`() {
         val tools = projectFile("app/src/main/java/io/legado/app/web/mcp/McpToolServer.kt")
-        val registrations = tools.substringAfter("private fun registerTools")
+        val registrations = tools.substringAfter("fun registerTools")
         val profiles = mapOf(
             "localReadToolAnnotations" to listOf(
                 "list_sources", "get_source", "get_http_logs", "get_http_log", "get_cookies"

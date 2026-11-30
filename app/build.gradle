@@ -218,6 +218,8 @@ dependencies {
     coreLibraryDesugaring(libs.desugar)
     testImplementation(libs.junit)
     testImplementation(libs.mockito.core)
+    // Dispatchers.setMain for real WebBook debug flows in JVM unit tests.
+    testImplementation(libs.kotlinx.coroutines.test)
     add(mockitoAgent.name, libs.mockito.core)
     androidTestImplementation(libs.bundles.androidTest)
     //kotlin

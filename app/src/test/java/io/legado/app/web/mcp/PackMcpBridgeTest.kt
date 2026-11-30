@@ -12,19 +12,27 @@ import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.ServerOptions
 import io.modelcontextprotocol.kotlin.sdk.shared.Transport
 import io.modelcontextprotocol.kotlin.sdk.shared.TransportSendOptions
+import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
+import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.GetPromptResult
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.JSONRPCMessage
 import io.modelcontextprotocol.kotlin.sdk.types.JSONRPCNotification
+import io.modelcontextprotocol.kotlin.sdk.types.RequestMeta
 import io.modelcontextprotocol.kotlin.sdk.types.ServerCapabilities
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -280,6 +288,101 @@ class PackMcpBridgeTest {
         server.close()
     }
 
+    @Test
+    fun `pack tool calls forward progress tokens and stay silent without one`() = runBlocking {
+        val server = newServer()
+        val manager = FakePackManager(listOf(PackFixtures.info()))
+        val permissions = PackToolPermissionStore(
+            Files.createTempDirectory("mcp-progress").resolve("grants.json").toFile()
+        )
+        val bridge = PackMcpBridge(server, { manager }, permissions)
+        val registry = PackRegistry(reservedToolNames = HostMcpToolNames.RESERVED)
+        bridge.attach(registry)
+
+        val transport = RecordingTransport()
+        val session = server.createSession(transport)
+        awaitSessionSubscriptions(server, transport)
+
+        val registration = PackRegistration(
+            PackFixtures.ref(),
+            PackFixtures.manifest(),
+        )
+        registry.replaceAll(listOf(registration))
+        assertEquals(toolListChanged, transport.awaitNotification(toolListChanged).method)
+        transport.assertNoResidue()
+
+        val connection = server.clientConnection(session.sessionId)
+        val handler = server.tools.getValue("demo_add").handler
+
+        val result = handler(connection, demoAddRequest("pack-progress-1"))
+        assertFalse(result.isError ?: false)
+
+        val startLog = transport.awaitNextNotification()
+        assertEquals("notifications/message", startLog.method)
+        assertEquals("legado.pack_tool", startLog.param("logger").jsonPrimitive.content)
+        assertEquals(
+            "开始调用扩展包工具 demo_add",
+            startLog.param("data").jsonPrimitive.content,
+        )
+
+        val startProgress = transport.awaitNextNotification()
+        assertEquals("notifications/progress", startProgress.method)
+        assertEquals(
+            "pack-progress-1",
+            startProgress.param("progressToken").jsonPrimitive.content,
+        )
+        assertEquals(1.0, startProgress.param("progress").jsonPrimitive.double, 0.0)
+        assertEquals(2.0, startProgress.param("total").jsonPrimitive.double, 0.0)
+        assertEquals(
+            "开始调用扩展包工具 demo_add",
+            startProgress.param("message").jsonPrimitive.content,
+        )
+
+        val finishLog = transport.awaitNextNotification()
+        assertEquals("notifications/message", finishLog.method)
+        assertEquals("legado.pack_tool", finishLog.param("logger").jsonPrimitive.content)
+        assertEquals(
+            "扩展包工具 demo_add 调用结束",
+            finishLog.param("data").jsonPrimitive.content,
+        )
+
+        val finishProgress = transport.awaitNextNotification()
+        assertEquals("notifications/progress", finishProgress.method)
+        assertEquals(
+            "pack-progress-1",
+            finishProgress.param("progressToken").jsonPrimitive.content,
+        )
+        assertEquals(2.0, finishProgress.param("progress").jsonPrimitive.double, 0.0)
+        assertEquals(2.0, finishProgress.param("total").jsonPrimitive.double, 0.0)
+        transport.assertNoResidue()
+
+        // Without a progress token the bridge keeps the old behavior: no notifications.
+        val sentBeforeNoToken = transport.sentMessages
+        val noTokenResult = handler(connection, demoAddRequest(null))
+        assertFalse(noTokenResult.isError ?: false)
+        assertEquals(sentBeforeNoToken, transport.sentMessages)
+        transport.assertNoResidue()
+
+        bridge.close()
+        server.close()
+    }
+
+    private fun demoAddRequest(progressToken: String?): CallToolRequest =
+        CallToolRequest(
+            CallToolRequestParams(
+                name = "demo_add",
+                arguments = buildJsonObject { put("value", "hello") },
+                meta = if (progressToken == null) {
+                    null
+                } else {
+                    RequestMeta(buildJsonObject { put("progressToken", progressToken) })
+                },
+            )
+        )
+
+    private fun JSONRPCNotification.param(key: String): JsonElement =
+        requireNotNull(params).jsonObject.getValue(key)
+
     private fun newServer(): Server = Server(
         serverInfo = Implementation(name = "test", version = "1"),
         options = ServerOptions(
@@ -426,6 +529,15 @@ class PackMcpBridgeTest {
                 }
                 @Suppress("UNREACHABLE_CODE")
                 error("unreachable")
+            }
+
+        /** Consumes the next queued message and requires it to be a notification. */
+        suspend fun awaitNextNotification(): JSONRPCNotification =
+            withTimeout(3_000L) {
+                val message = messages.receive()
+                consumedMessages += 1
+                message as? JSONRPCNotification
+                    ?: error("expected a JSON-RPC notification, got $message")
             }
 
         /**

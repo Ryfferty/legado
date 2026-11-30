@@ -8,6 +8,10 @@
 - native ABI：`modules/pack/src/main/cpp/pack_api_v1.h`
 - 错误码：`api/PackErrors.kt`
 
+配套示例与教程：`sample-packs/demo-source-tools/`（纯离线 JS 包）与 `sample-packs/demo-sources/`
+（JS 书源 / 规则书源 / 订阅源）演示 `java.engineCall`、`pack://`、`requiredPacks` 与评论协议字段；
+从选形态到发布链接的全流程见 `docs/pack-authoring.md`。
+
 ## 1. 调用模型（所有运行时相同）
 
 - **懒加载**：导入/启用只登记元数据。首次 `invoke`/`selfTest` 触发组件加载、顶层初始化和首个调用，三者在**同一个原始 deadline/cancel** 下执行，不会重新计时（`PackLifecycle.kt` `PackManager` 契约；交接复核结论）。
@@ -110,13 +114,38 @@ const pack_api_v1 *pack_get_api_v1(int32_t host_abi_version,
 - 仅 `JNI_OnLoad` 的库**不是** ABI-1 包。
 - native 同为进程内可信代码，manifest 的 `abiVersion` 当前固定为 1。
 
-## 6. 错误码（`PackErrors.kt`）
+## 6. 朗读引擎（TTS）命令契约
+
+manifest 的 `ttsEngines[]`（见 `docs/pack-spec.md` §11）声明引擎后，宿主选择值 `pack:<packId>:<engineName>` 的朗读会逐段调用该命令：
+
+- 调用身份：`PackCaller.Host` + `PackEntryPoint.DirectCommand`，只要求命令在 manifest 中声明，**不需要** `source:true`；`expectedRef` 为已启用修订，包停用/卸载/升级后旧调用显式失败。
+- 入参（唯一 JSON 参数）：
+
+  ```json
+  {"text": "要合成的文本", "speechRate": 6}
+  ```
+
+  `speechRate` 与 HTTP TTS 相同，为 `AppConfig.speechRatePlay + 5`；包自行映射为语速，宿主不做二次处理。
+- 返回（必须二选一，不能同时给）：
+
+  ```json
+  {"audioBase64": "<标准 Base64>", "format": "mp3"}
+  {"file": "tts/20261128-1.wav", "format": "wav"}
+  ```
+
+  - `audioBase64`：所有运行时可用；也可带 `data:<mime>;base64,` 前缀。受 `MAX_JSON_CHARS = 1,048,576` 约束，约 786 KiB 音频，长段请按句/短段切分多次调用。
+  - `file`：相对**本包 `data/` 目录**的 `RelativePath`；仅 DEX/native 等能写 `data/` 的运行时可用（JS 无文件 API）。宿主做 canonical 包含校验，越界、不存在、超过 16 MiB 都是红牌。
+  - `format`：可选，`[A-Za-z0-9]{1,10}`，默认 `mp3`；宿主校验其形状，播放器按音频内容自适应解码。
+- 超时：单段合成按框架硬上限 30s 申请（`PackExecutionPolicy` 的 worker 队列容量为 1，宿主按段串行调用，不并发抢占其他 pack 调用）。
+- 失败语义：命令错误/超时/返回格式非法/音频为空都会作为红牌展示并暂停朗读；宿主**不会**回落系统 TTS 或静音替代。
+
+## 7. 错误码（`PackErrors.kt`）
 
 稳定 wire 值（新增允许，既有值不变）。红牌（RED_CARD，必须展示）：`MANIFEST_INVALID`、`MANIFEST_SCHEMA_UNSUPPORTED`、`PACKLIB_INCOMPATIBLE`、`COMPONENT_MISSING`、`PERMISSION_DENIED`、`TOOL_CONFLICT`、`ROUTE_CONFLICT`、`REGISTRATION_CONFLICT`、`NATIVE_PLATFORM`、`LOAD_FAILED`、`TIMEOUT`、`NEEDS_RESTART`、`RESIDUAL_FILES`、`CRYPTO_UNSUPPORTED`、`PACK_NOT_FOUND`、`PACK_DISABLED`、`COMMAND_NOT_FOUND`、`IMPORT_LIMIT_EXCEEDED`、`IO_FAILED`、`SELFTEST_FAILED`、`UNSUPPORTED`、`INTERNAL`。WARNING：`INVALID_REQUEST`、`NETWORK_OPEN_REQUIRES_CONSENT`。INFO：`CANCELLED`。
 
 `TIMEOUT` 语义：框架停止调度新工作并返回失败；被阻塞的线程可能仍在运行（配合 `NEEDS_RESTART`）。取消是协作式（`PackCancelledException`），不是硬杀。
 
-## 7. 最佳实践（建议，非强制）
+## 8. 最佳实践（建议，非强制）
 
 - JS 命令保持纯函数式、返回小 JSON；大输出分页。
 - 长任务在 JS/native 中周期检查取消状态；native 用引用计数管理跨线程 call。
@@ -124,8 +153,122 @@ const pack_api_v1 *pack_get_api_v1(int32_t host_abi_version,
 - 涉及账号或写操作的工具：建议在命令内实现频控与幂等键，并在工具 `description` 中写明副作用——这些是**写法建议**，框架不强制。
 - 网络请求显式设置 `maxResponseBytes` 防止意外大响应。
 
-## 8. 未实现 / 未验证
+## 9. 书源依赖声明（requiredPacks）
 
-- 本轮未运行任何构建/测试；上述接口来自源码阅读（文件见文首），未经编译或实机验证。
+书源 JSON 新增可选字段 `requiredPacks`（字符串数组，元素为包 id），声明该源依赖的扩展包：
+
+```json
+{
+  "bookSourceUrl": "https://example.com/source",
+  "bookSourceName": "Example",
+  "requiredPacks": ["demo.pack"]
+}
+```
+
+- 解析是**宽松**的（`RequiredPacksJsonAdapter`）：字段不是数组、元素不是字符串、id 格式非法都不会阻断书源导入；非字符串标量按文本保留，导入提示会标为无效 id。
+- 字段随 `book_sources` 表持久化（Room 113→114，可空 TEXT 列，未声明为 NULL）；导出/备份 JSON 只在非空时出现该键，存量书源不受影响。
+- 导入对话框通过 `PackHost.manager.list()` 提示未安装 / 已禁用 / 需重启 / id 非法，**不阻断导入**；点击提示打开扩展包管理。BROKEN 与 ENABLED 一样不提示（成功调用会自愈）。
+- 运行时 `java.engineCall(pack, cmd, ...)` 抛 `[PACK_NOT_FOUND]` 且该包在当前书源 `requiredPacks` 中时，异常文本追加“到设置 → 扩展包管理安装”的指引；未声明时文本与旧版一致。
+- 只有 `BookSource` 带该字段；订阅源/朗读源的 `engineCall` 错误文本不变。实现见 `app/src/main/java/io/legado/app/help/pack/RequiredPacks.kt`。
+- 示例：`sample-packs/demo-sources/demo.engine-source.js` 与 `demo.rule-source.json` 都声明了
+  `requiredPacks: ["demo-source-tools"]`。
+
+## 10. pack:// 路由（书源侧 URL scheme）
+
+设置 → 其它设置 → 「pack:// 路由」总开关开启后（默认关闭），书源可以把抓取 URL 直接写成：
+
+```
+pack://<包id>/<命令>?arg=<URL编码的JSON>
+```
+
+- **解析**（`app/src/main/java/io/legado/app/help/pack/PackUrlRouter.kt`）是纯字符串操作：路径必须恰好是 `<包id>/<命令>`；查询只允许出现一次 `arg=`，值按 RFC 3986 百分号编码解码（`+` 不解释为空格，JSON 中的加号无需编码）；`#` fragment、多余路径段、非法百分号序列/UTF-8、`,{...}` URL 选项后缀都是显式红牌 `[PACK_ROUTE_INVALID]`。
+- **识别时机**：请求头规则（header JSON/header JS/登录头）始终按原版时序先于 URL JS 执行——规则文本含 `pack://` 也一样，URL JS 读到的 `headerMap` 与 `source` 变量语义同未引入该 scheme 前完全一致（含只是暂存/拼接了 `pack://` 字面量、最终返回普通 HTTP 的规则）。URL JS 展开后若最终 URL 是 `pack://` 且总开关开启，则跳过 http 归一化与 UrlOption，只登记路由、不执行包代码，首次 `getStrResponseAwait()` 才调用包命令；请求头照常初始化但不进入 pack 分派（见准入条：不向包传递书源 Cookie 或请求头）。识别与执行都不支持 UrlOption 后缀、`@js` 之后的 WebView/jsStr 参数。
+- **准入**：与 `java.engineCall` 完全共用 `PackSourceBridge` 的六层准入（源身份、包状态、`source` 导出、`expectedRef`、JSON 参数），调用身份为宿主计算的 `PackCaller.Source`；**不向包传递书源 Cookie 或请求头**。
+- **权限**：复用命令的 `source:true` 导出声明与 `SOURCE_COMMANDS` 能力，不新增 manifest 字段；未导出命令报 `[PERMISSION_DENIED]`。
+- **响应**：包命令返回的 JSON 作为**文本响应体**进入既有规则链（`StrResponse`）。由于 `StrResponse` 对非 HTTP URL 的既有降级行为，规则链里的 baseUrl 为 `http://localhost/`，与 `data:` URL 响应一致。
+- **一期限制**（红牌 `[PACK_ROUTE_TEXT_ONLY]`，不回落 OkHttp）：封面/图片/音频/上传/字节流等非文本出口不支持 pack://；不自动执行包、不为 pack:// 注册外部 Intent 入口。开关关闭时 `AnalyzeUrl` 走原解析路径，书源行为与未引入该 scheme 前一致。
+- **错误码**：`[PACK_ROUTE_DISABLED]`（总开关未开启，含识别后被关掉的情况）、`[PACK_ROUTE_INVALID]`（URL 解析失败）、`[PACK_ROUTE_TEXT_ONLY]`（非文本出口）；其余复用 `java.engineCall` 的错误码（`[PACK_NOT_FOUND]`/`[PACK_DISABLED]`/`[NEEDS_RESTART]`/`[PERMISSION_DENIED]`/`[TIMEOUT]` 等）。
+- 示例：`sample-packs/demo-sources/demo.rule-source.json` 用 `@js:` + `encodeURIComponent` 生成搜索/段评
+  路由；`demo.rss-source.json` 用静态编码的 `pack://` 列表地址。
+
+## 11. UI 挂载命令契约（宿主界面侧）
+
+manifest `ui` 段（`docs/pack-spec.md` §12）声明挂载点后，宿主界面按 `PackHost.uiRegistry.snapshot()` 只读快照渲染（`app/src/main/java/io/legado/app/help/pack/PackUiMounts.kt`）。所有点击/取数调用一律是 `PackEntryPoint.DirectCommand` + `PackCaller.Host` 并携带挂载条目注册时的 `PackRef`——陈旧引用（停用/升级/卸载）在准入阶段红牌失败，不按名字重定向。未安装任何声明了 `ui` 的包时，三条挂载路径不渲染任何动态内容，行为与原版一致。
+
+各挂载点的命令协议（载荷非法时宿主显示红牌文本，不静默降级）：
+
+| 挂载点 | 请求 argJson | 返回载荷 |
+| --- | --- | --- |
+| `ui.buttons[]`（阅读菜单动态区） | `{}` | 成功可返回 `{"message": "..."}`（toast 呈现）；错误按 `[code] message` 红牌 toast |
+| `ui.bars[]`（发现页栏） | `{}` | `{"entries": [{"title": "...", "page": "..."}]}`，`page` 必须是同包 `ui.pages` 的 id；缺 `title`/`page` 的条目以禁用态展示 |
+| `ui.pages[]` command 模式（表单页） | `{"action":"schema"}` | 见下 |
+| `ui.pages[]` command 模式（提交） | `{"action":"submit","values":{...}}` | 成功可返回 `{"message": "..."}`；错误红牌 toast |
+
+表单 schema（自描述字段表，宿主渲染，见 `parsePackUiFormSchema`）：
+
+```json
+{
+  "fields": [
+    {"name": "keyword", "label": "Keyword", "type": "text",
+     "value": "abc", "required": true},
+    {"name": "count", "label": "Count", "type": "number", "value": "3"},
+    {"name": "on", "label": "Enable", "type": "switch", "value": true}
+  ],
+  "submitLabel": "Run"
+}
+```
+
+- 字段 `type` 仅支持 `text`/`number`/`switch`；`text`/`number` 的 `value` 与提交值都是**字符串**，`switch` 是布尔。未受支持的类型整页红牌。
+- 字段数 ≤16、`label`/`title`/`submitLabel` ≤256 字符；`required` 缺失时就地标错，不发起提交。
+- 提交 `values` 的键为字段 `name`；包命令对值做自身校验，失败返回红牌。
+
+`ui.pages[]` path 模式（包内 WebView 页，`PackWebPageActivity`）：
+
+- 页面与子资源只允许该包当前修订目录 `files/packs/<id>/code/<revision>/` 内的 `file:` 资源（canonical 路径双重校验）；**外网（http/https）与越界 file 请求一律返回空响应**，页面里的外网 `<script src>` 不会加载；导航到包外地址被拒绝并提示。
+- **页面网络按包的 `network` 声明分档**（`PackPageNetworkIsolation`；三档与包运行时网络原语共用同一 `NetworkPolicy`，但页面只获得「声明域上的 connect 类」这一项能力）：
+  - `none`（缺省）：`WebSettings.blockNetworkLoads = true`（宿主进程持有 INTERNET 权限时该设置默认 false，必须显式赋值）在网络层阻断 http/https/ws/wss。WebSocket **不经过** `shouldOverrideUrlLoading`/`shouldInterceptRequest`：Chromium `android_webview/browser/aw_content_browser_client.cc:1339-1371` 的 `WillInterceptWebSocket`/`CreateWebSocket` 只在 BlockNetworkLoads 生效（`android_webview/common/aw_features.cc:62-63` 的 `kWebViewBlockNetworkLoadsForWebSockets` 默认开启）时丢弃握手——网络层开关是未声明 network 的页面拦 WS 的关键防线。宿主另下发 `connect-src 'none'` CSP（响应头 + HTML meta）作渲染器侧兜底。
+  - `patterns`：白名单页面必须能建 WS，网络层不能全禁，因此 `blockNetworkLoads = false`，WS 改由宿主下发的 CSP `connect-src` 约束。每个 `DomainPattern` 展开 `http/https/ws/wss` 四个**显式 scheme**（`http://<pattern>:*` 等）：CSP host-source 省略 scheme 时继承文档自身 scheme（`services/network/public/cpp/content_security_policy/csp_source.cc:48-73`，包页面是 `file:` 文档），必须显式写网络 scheme；ws 源命中 wss 属 CSP 升级匹配（同文件 `MatchScheme`）。白名单外 host 在 Blink 建连前被拒并触发 `securitypolicyviolation`（`third_party/blink/renderer/modules/websockets/websocket_common.cc:100-104` 的 `AllowConnectToSource`）。CSP 同时以 **响应头** 与 HTML meta 下发：响应头由 `WebResourceResponse` 携带，经 `components/embedder_support/android/util/web_resource_response.cc:106-141` → `android_stream_reader_url_loader.cc:298-324` → `content/browser/loader/navigation_url_loader_impl.cc:2124-2130`（进程内在浏览器侧直接 `PopulateParsedHeaders`，进程外转 network service 解析）→ `content/browser/renderer_host/navigation_request.cc:12305-12309`（`AddContentSecurityPolicies`）→ `content/browser/renderer_host/policy_container_host.cc:181-191` 进入文档策略；`file:` 属 local scheme，`content/browser/renderer_host/navigation_policy_container_builder.cc:250-253,312` 的 `IncorporateDeliveredPoliciesForLocalURL` 明确把响应投递的 CSP 追加进文档策略——因此该响应头覆盖文档首字节（含 `<head>` 之前执行的早期脚本）；meta 作字节级兜底（原字节与 BOM/`<meta charset>` 编码探测不变）。`frame-src`/`object-src 'none'` 关闭嵌套文档（`data:`/`blob:` 子文档不继承 connect-src）；非 `.html`/`.htm` 主文档按 `text/plain` 由宿主提供，不执行脚本。
+  - `open`：导入/启用必须显式确认任意网络（`PackGrant.approves` 对 `Open` 要求 `networkOpenApproved`），页面 connect 类使用 `ws: wss: http: https:` 四个 scheme 源；同样关闭嵌套文档。
+  - 三档下 `shouldInterceptRequest` 仍只放行修订目录内 `file:` 资源，fetch/XHR/EventSource/子资源等 URL 加载不因声明放行；页面级 WS 走 WebView 网络栈，**不计入包网络诊断与配额**——需要计量/诊断的网络访问仍应走包运行时原语。
+- `allowFileAccessFromFileURLs`/`allowUniversalAccessFromFileURLs`/`domStorage`/`allowContentAccess` 全部关闭，file 页面不能 XHR 其他本地文件或跨源网络；不注入书源 JS 桥、不共享书源 Cookie。
+- 按访问构建：进入页面才解析文件；`onResume` 校验挂载点仍在快照，否则结束页面（卸载即撤）。
+
+界面侧行为要点（快照驱动）：
+
+- 阅读菜单动态区追加在 `ui.buttons` 声明的包按钮**之后**，不进入 `ReaderMenuConfig` 用户配置（内置 19 项逻辑键不动）；`ReadBookActivity.onResume` 首次触发一次仅元数据的 `manager.list()` 初始化。
+- 发现页栏位以注册快照**版本号**驱动重建：导入/启停/卸载使版本变化时才重新调用栏命令，常规恢复不重复调用包代码。收到已发布快照时先同步撤下失效栏（不调用包命令），再异步为仍有效的栏取数；卸载某个包不会因为其他栏命令慢或超时而让旧栏留在前台。旧刷新即使更晚完成也不能把已撤下的栏写回（`PackExploreBarsLoader` 代次校验）。
+- 设置 → 其它设置 → 「扩展页面」入口打开 `PackPagesActivity`（只列 `ui.pages` 声明，空态提示）；点击条目按声明路由到表单页或 WebView 页。列表刷新先取消旧任务，提交前再校验刷新代次与快照版本，旧快照晚到不能覆盖卸载后的新列表（`PackPagesListLoader`）。
+- `ui.icons[]` 当前渲染面为扩展包管理列表行：每包展示声明的**第一个**图标。导入时校验扩展名与单文件 ≤512 KB；显示前在 IO 线程做边界解码，任一边 ≤512 px（`PackUiMounts.MAX_ICON_DIMENSION_PX`）才解码位图渲染。超限、文件缺失或不可解码都以状态行红牌文本呈现，图标不显示、不静默缩放；未声明图标的行保持原版布局。
+
+## 12. 内容 hook 命令契约（阅读净化环节）
+
+manifest 的 `hooks[]`（见 `docs/pack-spec.md` §13）声明 hook 后，宿主在阅读正文净化链的固定挂点调用该命令。挂点位于 `ContentProcessor.getContent`：净化/替换规则链执行完、特殊样式占位还原之后，重新加标题与分段之前——hook 看到的是已去重复标题、已重分段、已简繁转换、`adaptSpecialStyle` 开启时含还原 `<...>` HTML 片段的纯文本；hook 的输出随后由宿主加标题并按行 trim+段落缩进（空行丢弃），**标题不在 hook 范围内**。手动替换模式关闭替换链时 hook 仍会执行。
+
+- 调用身份：`PackCaller.Host` + `PackEntryPoint.DirectCommand`，只要求命令在 manifest 中声明，**不需要** `source:true`；`expectedRef` 为已启用修订，包停用/卸载/升级后旧调用显式失败。多启用包按包 id 稳定排序、包内按声明顺序串行调用，前一个 hook 的输出是后一个的输入。`BROKEN` 状态的包与 `java.engineCall` 同款放行，调用成功即自愈。
+- 入参（唯一 JSON 参数）：
+
+  ```json
+  {"content": "当章净化后的正文文本"}
+  ```
+
+- 返回（必须且只能是）：
+
+  ```json
+  {"content": "处理后的正文文本"}
+  ```
+
+  `content` 必须是非空字符串；返回空正文、非 JSON、非对象、缺字段或非字符串都按 `UNSUPPORTED` 红牌处理，正文保留调用前的原文。入参与返回均受 `MAX_JSON_CHARS = 1,048,576` 字符约束（含 JSON 转义），超长同样红牌且不执行调用。
+- 超时：单次调用沿用 `PackExecutionPolicy` 默认 10s（硬上限 30s）；worker 队列容量为 1，与同包其他调用串行。
+- 线程：宿主只在后台线程停靠等待（`invokeBlocking` 派发到包 worker）；hook 在主线程被调用属于宿主侧编程错误，运行器以 `PackThreading.requireNotMainThread` 显式拒绝。
+- 失败语义：错误/超时/返回非法均为红牌——诊断进 AppLog 并向用户提示，**正文保留原文**，不静默降级、不把错误文本写进正文，也不影响后续包的 hook 继续执行。
+- 作用域：hook 只挂阅读链路（`ReadBook.processChapterContent`，朗读与资源刷新同链路）；章节缓存写回（`BookHelp.saveContent`/`saveText`）、导出、Web 正文、搜索文本与编辑正文不经过 hook，因此 hook 输出永不落盘，包停用/卸载后下一次加载即撤销。相应已知边界：阅读正文与搜索/替换预览/导出文本的口径可能不一致（见 `docs/pack-spec.md` §17）。
+
+## 13. 未实现 / 未验证
+
+- 验证状态（2026-11-29 第 3 轮同步）：工作流统一门禁已执行并通过（debug 变体）——`app` JVM 单测 2251 用例 0 失败（2 skipped）、`modules:pack` debug JVM 单测 271 用例 0 失败（1 skipped）、连接设备测试 40 用例 0 失败、`lintAppDebug` 0 errors（1045 warnings）、debug APK 构建产物存在；结果文件见 `app/build/test-results/`、`app/build/outputs/androidTest-results/connected/debug/` 与 `app/build/reports/lint-results-appDebug.txt`。本文本次同步（第 3 轮）未另行运行 Gradle；release 变体单测/构建不在本次 P1 验证声明内。
+- §11 WebView 页分档网络隔离（`none`：`blockNetworkLoads` + `connect-src 'none'`；`patterns`/`open`：CSP `connect-src` 白名单，2026-11-29 P1 修复、2026-11-30 第 4 轮补白名单契约）的机制对照公开源码论证：Chromium `android_webview/browser/aw_content_browser_client.cc`（WS 拒绝仅由 BlockNetworkLoads 触发）、`android_webview/common/aw_features.cc`（`kWebViewBlockNetworkLoadsForWebSockets` 默认开启）、`android_webview/browser/aw_settings.cc` + `AwSettings.java`（设置存取）、Blink `modules/websockets/websocket_common.cc`（WS 建连前校验 connect-src）与 `dom_websocket.cc`（拒绝时异步派发 error）；官方 `WebSettings`/`WebViewClient`/`WebResourceResponse` 文档核实默认值与 file 拦截范围。注入算法经脱离 Gradle 的 Java 镜像 16 向量机械自检（插入位置/编码对齐/字节保真）；JVM 单测（`PackPageNetworkIsolationTest`）、契约断言（`PackUiMountsContractTest`）与设备级 PoC（`PackWebPageNetworkIsolationDeviceTest`：真实 activity + 真实导入的未声明 network 的 mock 包，断言 wss 被拒并触发 connect-src 违规）已落码，由工作流统一门禁执行。2026-11-29 第 1 轮门禁定向实跑：机制断言全部达预期（`blockNetworkLoads=true`、CSP meta 注入 `META_OK`、WS 未进入 OPEN 即被拒、wss 与 https 探测均触发 `securitypolicyviolation`），唯探测脚本误读事件上**不存在的** `directive` 属性（真机恒 `undefined`）导致断言失败——Blink `core/events/security_policy_violation_event.idl` 只定义 `violatedDirective`/`effectiveDirective`，`core/frame/csp/content_security_policy.cc` 对 connect 类违规把二者填为 `"connect-src"`；第 2 轮改读 `e.violatedDirective` 后，门禁复跑通过：`PackWebPageNetworkIsolationDeviceTest.webPageRefusesWebSocketUnderTheBothIsolationLayers`（第 4 轮拆分为 `webPageWithoutNetworkDeclarationRefusesWebSocket`）在连接设备套件（40 用例，0 失败）中通过，断言覆盖 `blockNetworkLoads=true`、宿主 CSP meta 注入 `META_OK`、wss 触发 `connect-src@wss://` 违规、WS 未进入 OPEN、fetch 被拒与包内 `rel.js` 正常加载；JVM 侧 `PackPageNetworkIsolationTest`（16 用例）与 `PackUiMountsContractTest`（6 用例）同批 0 失败。2026-11-30 第 4 轮（白名单 WS）：`PackPageNetworkIsolation.cspFor`（`none`/`patterns`/`open` → CSP）、`PackUiMounts.networkPolicy`（只认与渲染 ref 同一修订的 manifest，缺失/不一致 fail-closed 到 `none`）与主文档「CSP 响应头 + HTML meta」双通道已落码；设备断言升级为两个方向——未声明 network 仍 `blockNetworkLoads=true` 且 wss 被拒，声明白名单时 `blockNetworkLoads=false`，探测脚本刻意放在 `<head>` 之前，白名单外 wss 仍必须触发 connect-src 违规（证明响应头覆盖文档首字节），白名单内 wss 不得触发违规，两者均不进入 OPEN。**本轮按调度要求未运行 Gradle/JVM/设备测试**，新断言待统一门禁执行；第 1–3 轮门禁结果对应旧版「页面一律禁网」，不覆盖 `patterns`/`open` 路径。
+- §11 UI 挂载命令契约的界面侧实现（`PackUiMounts`、`PackPagesActivity`/`PackFormPageActivity`/`PackWebPageActivity`、发现页栏位、阅读菜单动态区及 JVM/设备测试文件）已落码，由工作流统一门禁执行；`ui.icons` 首图标渲染、导入期 512 KB 与显示前 512 px 校验已随本批实现（见 §11），表单页字段类型扩展仍属后续批次。2026-11-29 第 1 轮门禁定向实跑：`PackUiMountsUiTest` 六用例中五个通过，`exploreBarMountsOnAccessAndWithdrawsOnUninstall` 失败于 MainActivity 首启「设置本地密码」对话框抢走窗口焦点——Espresso 的 `RootViewPicker` 在多根时优先返回 dialog 根，`onView` 只在对话框窗口内查找，主窗口已挂载的栏位报 `NoMatchingViewException`（栏位挂载本身已通过直接视图轮询断言）。第 2 轮在测试夹具里归一首启状态（`privacyPolicyOk`/`versionCode`/`password` 置为已处理，tearDown 恢复原值），不改产品行为；门禁复跑通过：`PackUiMountsUiTest` 六用例全部通过（连接设备套件 40 用例 0 失败）。
+- §12 内容 hook 命令契约（`PackContentHook` 运行器、`ContentProcessor.getContent` 挂点、`ReadBook.processChapterContent` 接线及 JVM 测试文件）已落码，随工作流统一门禁执行：`PackContentHookTest`（10 用例）与 `ContentHookMountContractTest`（4 用例）均 0 失败；搜索/替换预览/导出/Web 正文不传 hook 的口径边界见 §12 末尾。
+- `sample-packs/demo-source-tools/` 与 `sample-packs/demo-sources/` 本轮只做了本机 Node 语法/命令冒烟、JSON 解析与 ZIP 条目校验，**未在 App 内导入、搜索或阅读验收**；教程 `docs/pack-authoring.md` 记录了实际执行的命令与输出。
 - JS 沙箱的 Rhino 实装细节（`runtime/js/JsPackRuntimeProvider.kt`、`ContextPrimitives.kt`）与 DEX/native provider（`runtime/dex/`、`runtime/nativebridge/`）本轮只核对了契约层，未逐行复核。
 - `CRYPTO_UNSUPPORTED` 覆盖的算法集合、KV 键格式限制在 `primitives/PackCryptoImpl.kt`、`PackKeyValueStoreImpl.kt`，本文未展开；包作者勿假设超出本文列出的算法可用。

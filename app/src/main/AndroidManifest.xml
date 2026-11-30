@@ -232,6 +232,20 @@
             android:exported="false"
             android:launchMode="singleTop"
             android:screenOrientation="behind" />
+        <!-- 扩展页面(声明式 UI 挂载) -->
+        <activity
+            android:name=".ui.pack.PackPagesActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:screenOrientation="behind" />
+        <activity
+            android:name=".ui.pack.PackFormPageActivity"
+            android:configChanges="locale|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout"
+            android:exported="false" />
+        <activity
+            android:name=".ui.pack.PackWebPageActivity"
+            android:configChanges="locale|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout"
+            android:exported="false" />
         <!-- 底栏图集 -->
         <activity
             android:name=".ui.config.BottomBarSkinActivity"
@@ -584,6 +598,9 @@
             android:foregroundServiceType="mediaPlayback" />
         <service
             android:name=".service.HttpReadAloudService"
+            android:foregroundServiceType="mediaPlayback" />
+        <service
+            android:name=".service.PackReadAloudService"
             android:foregroundServiceType="mediaPlayback" />
         <service
             android:name=".service.AudioPlayService"

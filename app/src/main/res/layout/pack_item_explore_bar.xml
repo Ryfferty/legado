@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingStart="16dp"
+    android:paddingTop="4dp"
+    android:paddingEnd="16dp">
+
+    <TextView
+        android:id="@+id/tv_bar_title"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:textColor="@color/secondaryText"
+        android:textSize="13sp"
+        tools:text="扩展包栏" />
+
+    <HorizontalScrollView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:scrollbars="none"
+        tools:ignore="SpeakableTextPresentCheck">
+
+        <com.google.android.flexbox.FlexboxLayout
+            android:id="@+id/flexbox_entries"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            app:flexWrap="nowrap" />
+
+    </HorizontalScrollView>
+
+</LinearLayout>

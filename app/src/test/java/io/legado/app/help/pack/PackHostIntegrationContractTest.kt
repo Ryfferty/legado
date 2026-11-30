@@ -66,7 +66,7 @@ class PackHostIntegrationContractTest {
     @Test
     fun `all existing builtin mcp names are reserved`() {
         val source = projectFile("app/src/main/java/io/legado/app/web/mcp/McpToolServer.kt")
-        val registrations = source.substringAfter("private fun registerTools")
+        val registrations = source.substringAfter("fun registerTools")
         val names = Regex("name = \\\"([a-z_]+)\\\"")
             .findAll(registrations)
             .map { it.groupValues[1] }
@@ -93,14 +93,50 @@ class PackHostIntegrationContractTest {
         assertTrue(extensions.contains("val packKV: PackKvBridge"))
         assertTrue(extensions.contains("val packCrypto: PackCryptoBridge"))
         assertTrue(extensions.contains("fun engineCall(pack: String, cmd: String, arg: String?)"))
-        assertTrue(extensions.contains("PackHost.manager"))
-        assertTrue(extensions.contains("PackSourceIdentity.of(source)"))
-        assertTrue(extensions.contains("PackCaller.Source(sourceKey, source.getTag())"))
-        assertTrue(extensions.contains("command.sourceExported"))
-        assertTrue(extensions.contains("manager.invokeBlocking(invocation)"))
+        assertTrue(extensions.contains("PackSourceBridge.engineCallBlocking("))
         assertFalse(extensions.contains("PackManager"))
         assertFalse(extensions.contains("android.content.Context"))
         assertFalse(extensions.contains("ClassLoader"))
+
+        // 准入与调用链抽到 PackSourceBridge，与 pack:// 路由共用同一门面；
+        // 原有的字面语句断言随代码迁移到门面文件。
+        val bridge = projectFile("app/src/main/java/io/legado/app/help/pack/PackSourceBridge.kt")
+        assertTrue(bridge.contains("PackThreading.requireNotMainThread"))
+        assertTrue(bridge.contains("PackHost.manager"))
+        assertTrue(bridge.contains("PackSourceIdentity.of(source)"))
+        assertTrue(bridge.contains("PackCaller.Source(sourceKey, source.getTag())"))
+        assertTrue(bridge.contains("command.sourceExported"))
+        assertTrue(bridge.contains("manager.invokeBlocking(invocation)"))
+        assertFalse(bridge.contains("android.content.Context"))
+        assertFalse(bridge.contains("ClassLoader"))
+    }
+
+    @Test
+    fun `pack url routing is recognized before normalization and dispatched as text only`() {
+        val analyzeUrl = projectFile("app/src/main/java/io/legado/app/model/analyzeRule/AnalyzeUrl.kt")
+        val recognition = analyzeUrl.indexOf("urlNoOption.isPackUrl() && PackUrlRouter.isRouteEnabled()")
+        val absolute = analyzeUrl.indexOf("url = NetworkUtils.getAbsoluteURL(baseUrl, urlNoOption)")
+        val dispatch = analyzeUrl.indexOf("PackUrlRouter.dispatch(route, source)")
+        val textOnly = analyzeUrl.indexOf("[PACK_ROUTE_TEXT_ONLY]")
+
+        assertTrue(recognition >= 0)
+        assertTrue(absolute > recognition)
+        assertTrue(dispatch >= 0)
+        assertTrue(textOnly >= 0)
+
+        val network = projectFile("app/src/main/java/io/legado/app/utils/NetworkUtils.kt")
+        val dataGuard = network.indexOf("relativePathTrim.isDataUrl()")
+        val packGuard = network.indexOf("relativePathTrim.isPackUrl()")
+        assertTrue(dataGuard >= 0)
+        assertTrue(packGuard > dataGuard)
+
+        val otherPrefs = projectFile("app/src/main/res/xml/pref_config_other.xml")
+        val packManage = otherPrefs.indexOf("android:key=\"packManage\"")
+        val routeSwitch = otherPrefs.indexOf("android:key=\"packUrlRouteEnabled\"")
+        assertTrue(packManage >= 0)
+        assertTrue(routeSwitch > packManage)
+        val switchBlock = otherPrefs.substring(routeSwitch - 200, routeSwitch + 300)
+        assertTrue(switchBlock.contains("android:defaultValue=\"false\""))
     }
 
     @Test

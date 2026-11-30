@@ -22,6 +22,7 @@ import io.legado.app.model.jsSource.JsSourceUpsert
 import io.legado.app.utils.GSON
 import io.legado.app.utils.NetworkUtils
 import io.legado.app.utils.printOnDebug
+import io.legado.pack.api.PackErrorCode
 import io.modelcontextprotocol.kotlin.sdk.server.ClientConnection
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.ServerOptions
@@ -35,7 +36,6 @@ import io.modelcontextprotocol.kotlin.sdk.types.ProgressNotificationParams
 import io.modelcontextprotocol.kotlin.sdk.types.ReadResourceResult
 import io.modelcontextprotocol.kotlin.sdk.types.RequestId
 import io.modelcontextprotocol.kotlin.sdk.types.ServerCapabilities
-import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import io.modelcontextprotocol.kotlin.sdk.types.TextResourceContents
 import io.modelcontextprotocol.kotlin.sdk.types.ToolAnnotations
 import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
@@ -48,10 +48,11 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -68,8 +69,19 @@ import java.time.Instant
 object McpToolServer {
 
     private const val NOTIFICATION_TIMEOUT_MS = 500L
+    private const val CODE_NOT_FOUND = "NOT_FOUND"
+    private const val CODE_BUSY = "BUSY"
+    private const val CODE_SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE"
+    private const val CODE_SCRIPT_ERROR = "SCRIPT_ERROR"
     private val debugScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val debugMutex = Mutex()
+
+    /**
+     * Debug tools are exclusive per MCP client session, not process-wide:
+     * concurrent calls from one session still get `BUSY`, while another
+     * session keeps its own channel. Kept internal so JVM tests can drive the
+     * same gate the handlers use.
+     */
+    internal val debugChannels = McpSessionChannels()
     private val serverLock = Any()
     @Volatile
     private var sharedServer: Server? = null
@@ -138,6 +150,7 @@ object McpToolServer {
             ),
         ).also {
             registerTools(it)
+            McpReadTools().register(it)
             registerResources(it)
         }
     }
@@ -186,26 +199,73 @@ object McpToolServer {
             }
     }
 
-    private fun ok(text: String) = CallToolResult(content = listOf(TextContent(text)))
+    /**
+     * Built-in tools return the same `{code,data,message,isError}` envelope as
+     * pack tools: the text block carries the whole JSON object and
+     * `structuredContent` carries it as a structure. Kept internal so JVM
+     * tests can assert the wire shape without starting Android storage.
+     */
+    internal fun ok(
+        message: String,
+        data: JsonElement = JsonNull,
+    ): CallToolResult = PackMcpJson.success(data = data, message = message)
 
-    private fun err(text: String) = CallToolResult(
-        content = listOf(TextContent(text)),
-        isError = true,
-    )
+    internal fun err(
+        code: String,
+        message: String,
+        data: JsonElement = JsonNull,
+    ): CallToolResult = PackMcpJson.error(code = code, message = message, data = data)
+
+    /**
+     * Formats a finished debug run. A timeout is a failed call (`TIMEOUT`,
+     * `isError=true`) that still carries the bounded partial log — the same
+     * contract as the `eval_js` timeout branch — instead of appending timeout
+     * text to an `OK` result that structured clients would read as success.
+     */
+    internal fun debugSourceResult(
+        log: String,
+        timedOut: Boolean,
+        timeoutSec: Int,
+    ): CallToolResult {
+        val body = McpFormat.truncate(log.ifEmpty { "（调试无输出）" })
+        if (!timedOut) return ok(body)
+        return err(
+            PackErrorCode.TIMEOUT.wire,
+            "$body\n\n[调试超时 ${timeoutSec}s，以上为已收到的部分日志]",
+        )
+    }
 
     private fun ReturnData.dataOrThrow(): Any? {
         if (!isSuccess) throw IllegalArgumentException(errorMsg)
         return data
     }
 
+    /**
+     * A malformed argument (e.g. an object where the schema says string) is a
+     * caller error, not an internal failure: the handlers map it to
+     * `INVALID_REQUEST` instead of letting the generic catch answer `INTERNAL`.
+     */
+    private class InvalidToolArgument(message: String) : Exception(message)
+
     private fun JsonObject?.str(key: String): String? =
-        this?.get(key)?.jsonPrimitive?.contentOrNull
+        primitive(key, "字符串")?.contentOrNull
 
-    private fun JsonObject?.int(key: String): Int? =
-        this?.get(key)?.jsonPrimitive?.intOrNull
+    private fun JsonObject?.int(key: String): Int? {
+        val value = primitive(key, "整数") ?: return null
+        return value.intOrNull ?: throw InvalidToolArgument("参数 $key 必须为整数")
+    }
 
-    private fun JsonObject?.bool(key: String): Boolean? =
-        this?.get(key)?.jsonPrimitive?.booleanOrNull
+    private fun JsonObject?.bool(key: String): Boolean? {
+        val value = primitive(key, "布尔值") ?: return null
+        return value.booleanOrNull ?: throw InvalidToolArgument("参数 $key 必须为布尔值")
+    }
+
+    private fun JsonObject?.primitive(key: String, expected: String): JsonPrimitive? {
+        val element = this?.get(key) ?: return null
+        if (element is JsonNull) return null
+        return element as? JsonPrimitive
+            ?: throw InvalidToolArgument("参数 $key 必须为$expected")
+    }
 
     private fun stringProp(description: String) = buildJsonObject {
         put("type", "string")
@@ -279,7 +339,48 @@ object McpToolServer {
         }
     }
 
-    private fun registerTools(server: Server) {
+    /**
+     * Call-level progress facade for pack-provided MCP tools. Reuses
+     * [sendProgressLine]'s best-effort notification semantics (500 ms cap;
+     * notification failures never affect the tool result). The bridge calls it
+     * only when the request carries `_meta.progressToken`; a request without a
+     * token emits no extra notification.
+     */
+    internal suspend fun sendPackToolProgress(
+        connection: ClientConnection,
+        line: String,
+        progress: Int,
+        progressToken: RequestId?,
+        total: Int? = null,
+    ) {
+        connection.sendProgressLine(
+            line = line,
+            progress = progress,
+            progressToken = progressToken,
+            total = total,
+            logger = "legado.pack_tool",
+        )
+    }
+
+    /**
+     * [saveDeclarativeSource], [loadBookSourcePart] and [loadBookSource] are
+     * the database seams used by JVM tests; production reads/writes the Room
+     * database through [appDb]. They run inside the same error boundary as the
+     * rest of the handlers, so a lookup or storage failure is still reported
+     * through the shared envelope.
+     */
+    internal fun registerTools(
+        server: Server,
+        saveDeclarativeSource: suspend (BookSource) -> BookSource = { source ->
+            McpSourceStore.saveDeclarative(source)
+        },
+        loadBookSourcePart: (String) -> BookSourcePart? = { url ->
+            appDb.bookSourceDao.getBookSourcePart(url)
+        },
+        loadBookSource: (String) -> BookSource? = { url ->
+            appDb.bookSourceDao.getBookSource(url)
+        },
+    ) {
         server.addTool(
             name = "save_source",
             description = "保存单个书源。纯 JavaScript 单文件源传脚本原文；声明式源传 BookSource JSON 对象。" +
@@ -295,31 +396,48 @@ object McpToolServer {
         ) { request ->
             try {
                 val source = request.arguments.str("source")
-                    ?: return@addTool err("参数 source 不能为空")
+                    ?: return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "参数 source 不能为空")
                 val format = request.arguments.str("format") ?: McpFormat.detectFormat(source)
                 when (format) {
                     "js" -> {
-                        val saved = BookSourceController.saveJsSource(source).dataOrThrow() as BookSource
+                        val result = BookSourceController.saveJsSource(source)
+                        if (!result.isSuccess) {
+                            return@addTool err(PackErrorCode.INVALID_REQUEST.wire, result.errorMsg)
+                        }
+                        val saved = result.data as BookSource
                         ok("已保存：${saved.bookSourceName}\nbookSourceUrl: ${saved.bookSourceUrl}")
                     }
 
                     "json" -> {
-                        val saved = McpSourceStore.saveDeclarative(source)
+                        val parsed = try {
+                            McpSourceStore.parseDeclarative(source)
+                        } catch (invalid: IllegalArgumentException) {
+                            return@addTool err(
+                                PackErrorCode.INVALID_REQUEST.wire,
+                                invalid.localizedMessage ?: "书源 JSON 非法",
+                            )
+                        }
+                        val saved = saveDeclarativeSource(parsed)
                         ok("已保存：${saved.bookSourceName}\nbookSourceUrl: ${saved.bookSourceUrl}")
                     }
 
-                    else -> err("参数 format 必须为 js 或 json")
+                    else -> err(PackErrorCode.INVALID_REQUEST.wire, "参数 format 必须为 js 或 json")
                 }
             } catch (error: CancellationException) {
                 throw error
+            } catch (invalid: InvalidToolArgument) {
+                err(PackErrorCode.INVALID_REQUEST.wire, invalid.message ?: "参数非法")
             } catch (error: Exception) {
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             }
         }
 
         server.addTool(
             name = "debug_source",
-            description = "运行应用内书源调试并返回逐步日志。key 可为关键词、绝对 URL、::URL、++URL 或 --URL。",
+            description = "运行应用内书源调试并返回逐步日志。key 可为关键词、绝对 URL、::URL、++URL 或 --URL。" +
+                "不同 MCP 会话可并发调试，包括同一书源（完成与失败信号只送达各自的会话）；" +
+                "同一会话内与 eval_js/check_source 共用通道。" +
+                "调试超时返回 TIMEOUT，并保留已收到的部分日志。",
             inputSchema = ToolSchema(
                 properties = buildJsonObject {
                     put("url", stringProp("书源 bookSourceUrl"))
@@ -335,56 +453,54 @@ object McpToolServer {
         ) { request ->
             try {
                 val url = request.arguments.str("url")
-                    ?: return@addTool err("参数 url 不能为空")
+                    ?: return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "参数 url 不能为空")
                 val key = request.arguments.str("key")
-                    ?: return@addTool err("参数 key 不能为空")
+                    ?: return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "参数 key 不能为空")
                 val timeoutSec = (request.arguments.int("timeoutSec") ?: 120).coerceIn(10, 600)
-                val source = appDb.bookSourceDao.getBookSource(url)
-                    ?: return@addTool err("未找到书源，请检查书源地址")
-                if (!debugMutex.tryLock()) {
-                    return@addTool err("调试通道占用中，请稍后重试")
-                }
+                val source = loadBookSource(url)
+                    ?: return@addTool err(CODE_NOT_FOUND, "未找到书源，请检查书源地址")
+                val lease = debugChannels.tryAcquire(sessionId)
+                    ?: return@addTool err(CODE_BUSY, "调试通道占用中，请稍后重试")
                 try {
-                    if (Debug.callback != null || Debug.isChecking) {
-                        return@addTool err("调试通道占用中，请稍后重试")
-                    }
                     val progressToken = request.meta?.progressToken
-                    val (log, timedOut) = coroutineScope {
-                        // Keep only the newest unsent line; the complete bounded log is returned.
-                        val lineChannel = Channel<String>(Channel.CONFLATED)
-                        val notificationJob = launch {
-                            var progress = 0
-                            for (line in lineChannel) {
-                                sendProgressLine(line, ++progress, progressToken)
+                    val (log, timedOut) = try {
+                        coroutineScope {
+                            // Keep only the newest unsent line; the complete bounded log is returned.
+                            val lineChannel = Channel<String>(Channel.CONFLATED)
+                            val notificationJob = launch {
+                                var progress = 0
+                                for (line in lineChannel) {
+                                    sendProgressLine(line, ++progress, progressToken)
+                                }
+                            }
+                            try {
+                                McpDebugCollector { lineChannel.trySend(it) }.collect(
+                                    debugScope,
+                                    source,
+                                    key,
+                                    timeoutSec * 1_000L,
+                                )
+                            } finally {
+                                lineChannel.close()
+                                notificationJob.join()
                             }
                         }
-                        try {
-                            McpDebugCollector { lineChannel.trySend(it) }.collect(
-                                debugScope,
-                                source,
-                                key,
-                                timeoutSec * 1_000L,
-                            )
-                        } finally {
-                            lineChannel.close()
-                            notificationJob.join()
-                        }
+                    } catch (busy: McpDebugBusyException) {
+                        return@addTool err(
+                            CODE_BUSY,
+                            busy.message ?: "调试通道占用中，请稍后重试",
+                        )
                     }
-                    val body = McpFormat.truncate(log.ifEmpty { "（调试无输出）" })
-                    ok(
-                        if (timedOut) {
-                            "$body\n\n[调试超时 ${timeoutSec}s，以上为已收到的部分日志]"
-                        } else {
-                            body
-                        }
-                    )
+                    debugSourceResult(log, timedOut, timeoutSec)
                 } finally {
-                    debugMutex.unlock()
+                    lease.close()
                 }
             } catch (error: CancellationException) {
                 throw error
+            } catch (invalid: InvalidToolArgument) {
+                err(PackErrorCode.INVALID_REQUEST.wire, invalid.message ?: "参数非法")
             } catch (error: Exception) {
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             }
         }
 
@@ -400,15 +516,20 @@ object McpToolServer {
             toolAnnotations = localReadToolAnnotations,
         ) { request ->
             try {
+                // Unpack arguments before touching the database so a wrong
+                // JSON type answers INVALID_REQUEST instead of INTERNAL.
+                val search = request.arguments.str("search")
                 val summaries = McpFormat.summarizeSources(
                     appDb.bookSourceDao.all,
-                    request.arguments.str("search"),
+                    search,
                 )
                 ok("共 ${summaries.size} 条\n${McpFormat.truncate(McpFormat.toPrettyJson(summaries))}")
             } catch (error: CancellationException) {
                 throw error
+            } catch (invalid: InvalidToolArgument) {
+                err(PackErrorCode.INVALID_REQUEST.wire, invalid.message ?: "参数非法")
             } catch (error: Exception) {
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             }
         }
 
@@ -425,14 +546,16 @@ object McpToolServer {
         ) { request ->
             try {
                 val url = request.arguments.str("url")
-                    ?: return@addTool err("参数 url 不能为空")
-                val source = appDb.bookSourceDao.getBookSource(url)
-                    ?: return@addTool err("未找到书源，请检查书源地址")
+                    ?: return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "参数 url 不能为空")
+                val source = loadBookSource(url)
+                    ?: return@addTool err(CODE_NOT_FOUND, "未找到书源，请检查书源地址")
                 ok(McpFormat.truncate(McpFormat.prettyJson(GSON.toJson(source)), 200_000))
             } catch (error: CancellationException) {
                 throw error
+            } catch (invalid: InvalidToolArgument) {
+                err(PackErrorCode.INVALID_REQUEST.wire, invalid.message ?: "参数非法")
             } catch (error: Exception) {
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             }
         }
 
@@ -458,7 +581,7 @@ object McpToolServer {
                     ?.distinct()
                     .orEmpty()
                 if (urls.isEmpty()) {
-                    return@addTool err("参数 urls 不能为空")
+                    return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "参数 urls 不能为空")
                 }
                 JsSourceUpsert.withSaveLock {
                     val existing = urls.mapNotNull(appDb.bookSourceDao::getBookSource)
@@ -470,8 +593,10 @@ object McpToolServer {
                 }
             } catch (error: CancellationException) {
                 throw error
+            } catch (invalid: InvalidToolArgument) {
+                err(PackErrorCode.INVALID_REQUEST.wire, invalid.message ?: "参数非法")
             } catch (error: Exception) {
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             }
         }
 
@@ -510,8 +635,10 @@ object McpToolServer {
                 ok("$header\n${lines.ifEmpty { listOf("（空）") }.joinToString("\n")}")
             } catch (error: CancellationException) {
                 throw error
+            } catch (invalid: InvalidToolArgument) {
+                err(PackErrorCode.INVALID_REQUEST.wire, invalid.message ?: "参数非法")
             } catch (error: Exception) {
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             }
         }
 
@@ -531,14 +658,19 @@ object McpToolServer {
         ) { request ->
             try {
                 val id = request.arguments.int("id")
-                    ?: return@addTool err("参数 id 不能为空")
-                val record = HttpLogController.getLog(mapOf("id" to listOf(id.toString())))
-                    .dataOrThrow() as HttpLogRecord
+                    ?: return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "参数 id 不能为空")
+                val result = HttpLogController.getLog(mapOf("id" to listOf(id.toString())))
+                if (!result.isSuccess) {
+                    return@addTool err(CODE_NOT_FOUND, result.errorMsg)
+                }
+                val record = result.data as HttpLogRecord
                 ok(McpFormat.truncate(record.detail, 200_000))
             } catch (error: CancellationException) {
                 throw error
+            } catch (invalid: InvalidToolArgument) {
+                err(PackErrorCode.INVALID_REQUEST.wire, invalid.message ?: "参数非法")
             } catch (error: Exception) {
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             }
         }
 
@@ -558,13 +690,15 @@ object McpToolServer {
         ) { request ->
             try {
                 val enabled = request.arguments.bool("enabled")
-                    ?: return@addTool err("参数 enabled 必须为布尔值")
+                    ?: return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "参数 enabled 必须为布尔值")
                 HttpLogController.setRecording(enabled).dataOrThrow()
                 ok("HTTP 日志记录已${if (enabled) "开启" else "关闭"}")
             } catch (error: CancellationException) {
                 throw error
+            } catch (invalid: InvalidToolArgument) {
+                err(PackErrorCode.INVALID_REQUEST.wire, invalid.message ?: "参数非法")
             } catch (error: Exception) {
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             }
         }
 
@@ -583,7 +717,7 @@ object McpToolServer {
                 val url = request.arguments.str("url")
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
-                    ?: return@addTool err("参数 url 不能为空")
+                    ?: return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "参数 url 不能为空")
                 val domain = NetworkUtils.getSubDomain(url)
                 val cookie = CookieManager.mergeCookies(
                     CookieManager.getCookieNoSession(url),
@@ -592,8 +726,10 @@ object McpToolServer {
                 ok(McpFormat.truncate(cookie.ifEmpty { "（该域名没有 Cookie）" }))
             } catch (error: CancellationException) {
                 throw error
+            } catch (invalid: InvalidToolArgument) {
+                err(PackErrorCode.INVALID_REQUEST.wire, invalid.message ?: "参数非法")
             } catch (error: Exception) {
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             }
         }
 
@@ -614,21 +750,26 @@ object McpToolServer {
                 val url = request.arguments.str("url")
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
-                    ?: return@addTool err("参数 url 不能为空")
+                    ?: return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "参数 url 不能为空")
                 val cookie = request.arguments.str("cookie")
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
-                    ?: return@addTool err("参数 cookie 不能为空")
+                    ?: return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "参数 cookie 不能为空")
                 val cookieMap = CookieStore.cookieToMap(cookie)
                 if (cookieMap.isEmpty() || cookieMap.keys.any { it.isBlank() }) {
-                    return@addTool err("参数 cookie 必须包含有效的 name=value")
+                    return@addTool err(
+                        PackErrorCode.INVALID_REQUEST.wire,
+                        "参数 cookie 必须包含有效的 name=value",
+                    )
                 }
                 CookieStore.replaceCookie(url, cookie)
                 ok("Cookie 已写入持久层")
             } catch (error: CancellationException) {
                 throw error
+            } catch (invalid: InvalidToolArgument) {
+                err(PackErrorCode.INVALID_REQUEST.wire, invalid.message ?: "参数非法")
             } catch (error: Exception) {
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             }
         }
 
@@ -647,13 +788,15 @@ object McpToolServer {
                 val url = request.arguments.str("url")
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
-                    ?: return@addTool err("参数 url 不能为空")
+                    ?: return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "参数 url 不能为空")
                 CookieStore.removeCookie(url)
                 ok("Cookie 已清除")
             } catch (error: CancellationException) {
                 throw error
+            } catch (invalid: InvalidToolArgument) {
+                err(PackErrorCode.INVALID_REQUEST.wire, invalid.message ?: "参数非法")
             } catch (error: Exception) {
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             }
         }
 
@@ -661,7 +804,7 @@ object McpToolServer {
             name = "eval_js",
             description = "在应用内书源 JavaScript 环境执行脚本，返回求值结果和 java.log 输出。" +
                 "可按 bookSourceUrl 绑定已保存书源的运行时身份，但不自动执行其 mainJs；" +
-                "不传时使用空白书源。与书源调试共用通道。",
+                "不传时使用空白书源。在同一 MCP 会话内与书源调试共用通道。",
             inputSchema = ToolSchema(
                 properties = buildJsonObject {
                     put("js", stringProp("要执行的 JavaScript 脚本"))
@@ -679,10 +822,10 @@ object McpToolServer {
                 val js = request.arguments.str("js")
                 when (JsSourceUpsert.validatePayload(js)) {
                     JsSourceUpsert.PayloadIssue.EMPTY ->
-                        return@addTool err("参数 js 不能为空")
+                        return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "参数 js 不能为空")
 
                     JsSourceUpsert.PayloadIssue.TOO_LARGE ->
-                        return@addTool err("脚本不能超过 1 MiB")
+                        return@addTool err(PackErrorCode.INVALID_REQUEST.wire, "脚本不能超过 1 MiB")
 
                     null -> Unit
                 }
@@ -692,16 +835,15 @@ object McpToolServer {
                 val source = if (url.isNullOrBlank()) {
                     BookSource()
                 } else {
-                    appDb.bookSourceDao.getBookSource(url)
-                        ?: return@addTool err("未找到书源，请检查书源地址")
+                    loadBookSource(url)
+                        ?: return@addTool err(CODE_NOT_FOUND, "未找到书源，请检查书源地址")
                 }
-                if (!debugMutex.tryLock()) {
-                    return@addTool err("调试通道占用中，请稍后重试")
-                }
+                val lease = debugChannels.tryAcquire(sessionId)
+                    ?: return@addTool err(CODE_BUSY, "调试通道占用中，请稍后重试")
                 try {
                     val collector = McpDebugCollector()
-                    if (!Debug.startSimpleDebug(collector, source.getKey())) {
-                        return@addTool err("调试通道占用中，请稍后重试")
+                    if (!Debug.startSessionDebug(collector, source.getKey())) {
+                        return@addTool err(CODE_BUSY, "调试通道占用中，请稍后重试")
                     }
                     try {
                         val startedAt = System.currentTimeMillis()
@@ -726,19 +868,21 @@ object McpToolServer {
                             .orEmpty()
                         when {
                             outcome == null -> err(
+                                PackErrorCode.TIMEOUT.wire,
                                 McpFormat.truncate(
                                     "-- 错误 --\n求值超时 ${timeoutSec}s，脚本已取消$logSuffix"
-                                )
+                                ),
                             )
 
                             outcome.isFailure -> {
                                 val error = requireNotNull(outcome.exceptionOrNull())
                                 err(
+                                    CODE_SCRIPT_ERROR,
                                     McpFormat.truncate(
                                         "-- 错误 --\n" +
                                             (error.localizedMessage ?: error.toString()) +
                                             logSuffix
-                                    )
+                                    ),
                                 )
                             }
 
@@ -753,19 +897,22 @@ object McpToolServer {
                         Debug.cancelDebug(collector)
                     }
                 } finally {
-                    debugMutex.unlock()
+                    lease.close()
                 }
             } catch (error: CancellationException) {
                 throw error
+            } catch (invalid: InvalidToolArgument) {
+                err(PackErrorCode.INVALID_REQUEST.wire, invalid.message ?: "参数非法")
             } catch (error: Exception) {
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             }
         }
 
         server.addTool(
             name = "check_source",
             description = "按应用当前校验配置批量校验书源，独立保存本地检验状态、错误详情和响应时间，不修改书源分组或备注。" +
-                "单批最多 50 个；校验期间书源调试不可用，客户端取消请求不会中止应用内校验。",
+                "单批最多 50 个；应用校验服务同一时刻只运行一批校验，可与 MCP 会话的书源调试并存，" +
+                "客户端取消请求不会中止应用内校验。",
             inputSchema = ToolSchema(
                 properties = buildJsonObject {
                     putJsonObject("urls") {
@@ -783,21 +930,27 @@ object McpToolServer {
                 ?.filter { it.isNotBlank() }
                 ?.distinct()
                 .orEmpty()
-            if (urls.isEmpty()) return@addTool err("参数 urls 不能为空")
-            if (urls.size > 50) return@addTool err("单批最多校验 50 个书源")
-            val parts = urls.map { url ->
-                appDb.bookSourceDao.getBookSourcePart(url)
-                    ?: return@addTool err("未找到书源：$url")
-            }
-            if (!debugMutex.tryLock()) {
-                return@addTool err("调试通道占用中，请稍后重试")
-            }
+            if (urls.isEmpty()) return@addTool err(
+                PackErrorCode.INVALID_REQUEST.wire,
+                "参数 urls 不能为空",
+            )
+            if (urls.size > 50) return@addTool err(
+                PackErrorCode.INVALID_REQUEST.wire,
+                "单批最多校验 50 个书源",
+            )
+            var lease: McpSessionChannels.Lease? = null
             var serviceRequested = false
             var checkSessionId = 0L
             var selectedSourcesKey: String? = null
             try {
-                checkSessionId = Debug.tryStartCheckSession()
-                    ?: return@addTool err("调试通道占用中，请稍后重试")
+                val parts = urls.map { url ->
+                    loadBookSourcePart(url)
+                        ?: return@addTool err(CODE_NOT_FOUND, "未找到书源：$url")
+                }
+                lease = debugChannels.tryAcquire(sessionId)
+                    ?: return@addTool err(CODE_BUSY, "调试通道占用中，请稍后重试")
+                checkSessionId = Debug.tryStartCheckSession(allowConcurrentDebug = true)
+                    ?: return@addTool err(CODE_BUSY, "调试通道占用中，请稍后重试")
                 selectedSourcesKey = CheckSource.start(appCtx, parts, checkSessionId)
                 serviceRequested = true
                 val progressToken = request.meta?.progressToken
@@ -823,7 +976,10 @@ object McpToolServer {
                             Debug.finishChecking(checkSessionId)
                         }
                     }
-                    return@addTool err("校验服务未能启动，请将应用置于前台后重试")
+                    return@addTool err(
+                        CODE_SERVICE_UNAVAILABLE,
+                        "校验服务未能启动，请将应用置于前台后重试",
+                    )
                 }
 
                 while (Debug.isChecking(checkSessionId)) {
@@ -865,9 +1021,9 @@ object McpToolServer {
                     IntentData.get<Any>(selectedSourcesKey)
                     Debug.finishChecking(checkSessionId)
                 }
-                err(error.localizedMessage ?: error.toString())
+                err(PackErrorCode.INTERNAL.wire, error.localizedMessage ?: error.toString())
             } finally {
-                debugMutex.unlock()
+                lease?.close()
             }
         }
     }

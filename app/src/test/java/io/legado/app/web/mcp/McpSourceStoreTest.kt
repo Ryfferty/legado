@@ -39,4 +39,18 @@ class McpSourceStoreTest {
 
         assertTrue(error.message.orEmpty().contains("1 MiB"))
     }
+
+    @Test
+    fun rejectsMalformedJsonWithIllegalArgument() {
+        // 解析器异常（JsonSyntaxException）与 null 文档都必须在校验边界统一成
+        // IllegalArgumentException，MCP 处理器才能把它们映射为 INVALID_REQUEST。
+        listOf("{not json", "[]", "null", "{}").forEach { payload ->
+            assertThrows(
+                payload,
+                IllegalArgumentException::class.java,
+            ) {
+                McpSourceStore.parseDeclarative(payload)
+            }
+        }
+    }
 }

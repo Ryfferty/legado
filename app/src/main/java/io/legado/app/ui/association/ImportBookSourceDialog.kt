@@ -24,11 +24,15 @@ import io.legado.app.databinding.DialogCustomGroupBinding
 import io.legado.app.databinding.DialogRecyclerViewBinding
 import io.legado.app.databinding.ItemSourceImportBinding
 import io.legado.app.help.config.AppConfig
+import io.legado.app.help.pack.RequiredPackAvailability
+import io.legado.app.help.pack.RequiredPackIssue
 import io.legado.app.lib.dialogs.alert
 import io.legado.app.lib.theme.primaryColor
+import io.legado.app.ui.pack.PackManageActivity
 import io.legado.app.ui.replace.ReplaceRuleActivity
 import io.legado.app.ui.book.read.EffectiveReplacesDialog
 import io.legado.app.ui.book.read.ManualReplaceRulesDialog
+import io.legado.app.utils.startActivity
 import io.legado.app.utils.toastOnUi
 import io.legado.app.ui.widget.dialog.CodeDialog
 import io.legado.app.ui.widget.dialog.WaitDialog
@@ -400,6 +404,8 @@ class ImportBookSourceDialog() : BaseDialogFragment(R.layout.dialog_recycler_vie
     override fun onResume() {
         super.onResume()
         showPendingReplacementDialog()
+        // 从扩展包管理安装/启用返回后，重新读取 requiredPacks 状态并刷新提示。
+        viewModel.refreshRequiredPackStatuses()
     }
 
     private fun showPendingReplacementDialog() {
@@ -495,6 +501,31 @@ class ImportBookSourceDialog() : BaseDialogFragment(R.layout.dialog_recycler_vie
         return viewModel.replacedSourceJson(index)
     }
 
+    /** requiredPacks 提示是独立视图，点击打开扩展包管理，不复用注释的展开语义。 */
+    private fun requiredPacksHint(issues: List<RequiredPackIssue>): String {
+        val lines = issues.mapNotNull { issue ->
+            when (issue.availability) {
+                RequiredPackAvailability.MISSING ->
+                    getString(R.string.import_required_packs_missing, issue.packId)
+
+                RequiredPackAvailability.DISABLED ->
+                    getString(R.string.import_required_packs_disabled, issue.packId)
+
+                RequiredPackAvailability.NEEDS_RESTART ->
+                    getString(R.string.import_required_packs_needs_restart, issue.packId)
+
+                RequiredPackAvailability.INVALID_ID ->
+                    getString(R.string.import_required_packs_invalid, issue.packId)
+
+                RequiredPackAvailability.UNKNOWN ->
+                    getString(R.string.import_required_packs_unknown, issue.packId)
+
+                RequiredPackAvailability.READY -> null
+            }
+        }
+        return (lines + getString(R.string.import_required_packs_action)).joinToString("\n")
+    }
+
     inner class SourcesAdapter(context: Context) :
         RecyclerAdapter<Int, ItemSourceImportBinding>(context) {
 
@@ -536,6 +567,16 @@ class ImportBookSourceDialog() : BaseDialogFragment(R.layout.dialog_recycler_vie
                     }
                 } else {
                     showComment.gone()
+                }
+                val packIssues = viewModel.requiredPackIssues.getOrNull(position).orEmpty()
+                if (packIssues.isNotEmpty()) {
+                    tvRequiredPacks.text = requiredPacksHint(packIssues)
+                    tvRequiredPacks.visible()
+                    tvRequiredPacks.setOnClickListener {
+                        startActivity<PackManageActivity>()
+                    }
+                } else {
+                    tvRequiredPacks.gone()
                 }
                 tvSourceState.setText(
                     when {

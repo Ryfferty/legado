@@ -45,6 +45,15 @@ fun String?.isDataUrl() =
         dataUriRegex.matches(it)
     } ?: false
 
+/**
+ * 宿主自有 pack:// 路由 scheme（总开关默认关闭，识别后才生效）。
+ * 供 NetworkUtils 与 PackUrlRouter 共用。
+ */
+fun String?.isPackUrl() =
+    this?.let {
+        it.startsWith("pack://", true)
+    } ?: false
+
 fun String?.isJson(): Boolean =
     this?.run {
         val str = this.trim()

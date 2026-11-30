@@ -1,0 +1,61 @@
+{
+    "bookSourceUrl": "https://demo.invalid/demo-rule-source",
+    "bookSourceName": "离线示范·规则书源",
+    "bookSourceGroup": "扩展包示例",
+    "bookSourceType": 0,
+    "bookSourceComment": "纯离线示范：搜索/详情/目录/段评走 pack:// 路由，正文加工走 java.engineCall。使用前需开启「设置 → 其它设置 → pack:// 路由」，并安装启用 demo-source-tools。",
+    "enabled": true,
+    "enabledExplore": false,
+    "requiredPacks": ["demo-source-tools"],
+    "searchUrl": "@js:'pack://demo-source-tools/search?arg=' + encodeURIComponent(JSON.stringify({keyword:key,page:page,source:'rule'}))",
+    "ruleSearch": {
+        "bookList": "$.books",
+        "name": "$.name",
+        "author": "$.author",
+        "intro": "$.intro",
+        "kind": "$.kind",
+        "lastChapter": "$.lastChapter",
+        "bookUrl": "$.bookUrl",
+        "coverUrl": "$.coverUrl",
+        "wordCount": "$.wordCount"
+    },
+    "ruleBookInfo": {
+        "name": "$.name",
+        "author": "$.author",
+        "intro": "$.intro",
+        "kind": "$.kind",
+        "lastChapter": "$.lastChapter",
+        "coverUrl": "$.coverUrl",
+        "tocUrl": "$.tocUrl",
+        "wordCount": "$.wordCount"
+    },
+    "ruleToc": {
+        "chapterList": "$[*]",
+        "chapterName": "$.title",
+        "chapterUrl": "$.url"
+    },
+    "ruleContent": {
+        "content": "<js>var raw=JSON.parse(result); JSON.parse(java.engineCall('demo-source-tools','polish',JSON.stringify({text:raw.text}))).html</js>"
+    },
+    "ruleReview": {
+        "enabled": true,
+        "reviewSummaryUrl": "pack://demo-source-tools/reviews?arg=%7B%22action%22%3A%22summary%22%7D",
+        "summaryListRule": "$.items",
+        "summaryParagraphIndexRule": "$.paraIndex",
+        "summaryParagraphDataRule": "$.paraData",
+        "summaryCountRule": "$.count",
+        "reviewDetailUrl": "@js:'pack://demo-source-tools/reviews?arg=' + encodeURIComponent(JSON.stringify({action:'detail',paraIndex:paraIndex}))",
+        "detailListRule": "$.items",
+        "detailIdRule": "$.id",
+        "detailAvatarRule": "$.avatar",
+        "detailNameRule": "$.name",
+        "detailBadgeRule": "$.badge",
+        "detailContentRule": "$.content",
+        "replyListRule": "$.replies",
+        "replyIdRule": "$.id",
+        "replyAvatarRule": "$.avatar",
+        "replyNameRule": "$.name",
+        "replyBadgeRule": "$.badge",
+        "replyContentRule": "$.content"
+    }
+}

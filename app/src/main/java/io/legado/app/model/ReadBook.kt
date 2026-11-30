@@ -38,6 +38,7 @@ import io.legado.app.help.book.simulatedTotalChapterNum
 import io.legado.app.help.book.update
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.config.ReadBookConfig
+import io.legado.app.help.pack.PackContentHook
 import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.help.globalExecutor
 import io.legado.app.model.localBook.TextFile
@@ -280,6 +281,9 @@ object ReadBook : CoroutineScope by MainScope() {
                 replaceEnabledOverride = manualRules?.enabled,
                 titleReplaceRulesOverride = manualRules?.title,
                 contentReplaceRulesOverride = manualRules?.content,
+                //内容 hook 只挂阅读链路：导出/编辑正文/Web 正文等其余
+                //getContent 调用点不传，输出不落盘，包卸载后重载即撤销。
+                contentHook = PackContentHook.contentHook(),
             )
         }
 

@@ -23,6 +23,7 @@ import io.legado.pack.api.ToolSpec
 import io.legado.pack.api.UninstallReport
 import io.legado.pack.manager.DefaultPackManager
 import io.legado.pack.registry.PackRegistry
+import io.legado.pack.registry.PackUiRegistry
 import io.legado.pack.runtime.dex.DexPackRuntimeProvider
 import io.legado.pack.runtime.js.JsPackRuntimeProvider
 import io.legado.pack.runtime.nativebridge.NativePackRuntimeProvider
@@ -49,6 +50,7 @@ object PackHost {
 
     private var environmentInstance: PackHostEnvironment? = null
     private var registryInstance: PackRegistry? = null
+    private var uiRegistryInstance: PackUiRegistry? = null
     private var managerInstance: PackManager? = null
     private var permissionsInstance: PackToolPermissionStore? = null
 
@@ -74,6 +76,29 @@ object PackHost {
             ).also { registryInstance = it }
         }
 
+    /**
+     * Read-only view of the UI mounts (buttons, icons, discover bars, pages)
+     * declared by the currently enabled packs. Derived as a sink of
+     * [registry], so import/enable/disable/uninstall and startup recovery
+     * update it atomically with the pack registrations; uninstalling a pack
+     * removes its mounts in the same step.
+     *
+     * Attaching alone does not produce the initial pack set: the first
+     * [manager] access publishes the registrations recovered from disk, so a
+     * surface that reads this before touching [manager] should trigger a
+     * metadata-only initialization first (the McpToolServer precedent calls
+     * `manager.list()` on startup). Rendering hosts must start clicks
+     * through an invocation bound to each entry's registration ref.
+     */
+    val uiRegistry: PackUiRegistry
+        get() = synchronized(lock) {
+            uiRegistryInstance ?: PackUiRegistry()
+                .also { uiRegistry ->
+                    uiRegistry.attachTo(registry)
+                    uiRegistryInstance = uiRegistry
+                }
+        }
+
     val manager: PackManager
         get() = synchronized(lock) {
             testManager ?: managerInstance ?: HostPackManager(
@@ -88,6 +113,29 @@ object PackHost {
                 permissions = toolPermissions,
             ).also { managerInstance = it }
         }
+
+    /**
+     * 无包快速路径的廉价见证，供宿主高频挂点（内容 hook、界面挂载首访）
+     * 判断是否值得触碰包管理器：
+     * * manager 已在本进程解析（用户进过包管理/导入/朗读引擎等入口，或
+     *   测试注入）——直接放行，之后的 `manager.list()` 只读内存注册表；
+     * * manager 尚未构造——只做一次 packs 根目录检查：根目录不存在或没
+     *   有任何包目录（以 `.` 开头的隐藏目录是宿主元数据，不算包，全部
+     *   卸载后残留的空根同样不算）时返回 false，调用方跳过 manager 构造，
+     *   磁盘恢复扫描不进入阅读/界面路径。
+     *
+     * 本进程内的导入必经 [manager]，构造后本见证恒为 true，不会漏掉新装
+     * 的包；每次调用都重查目录，跨进程导入后的下一次取值即生效。
+     */
+    fun mayHaveInstalledPacks(): Boolean {
+        val packsRoot = synchronized(lock) {
+            if (testManager != null || managerInstance != null) return true
+            (testEnvironment ?: environmentInstance)?.packsRoot
+        } ?: environment.packsRoot
+        return packsRoot.isDirectory &&
+            packsRoot.listFiles { file -> file.isDirectory && !file.name.startsWith(".") }
+                ?.isNotEmpty() == true
+    }
 
     /**
      * Host-owned write grants for pack MCP tools. Default state is empty, so
@@ -154,7 +202,7 @@ object PackHost {
 
     internal fun installForTest(
         environment: PackHostEnvironment,
-        manager: PackManager,
+        manager: PackManager?,
         registry: PackRegistry,
         toolPermissions: PackToolPermissionStore,
     ) {
@@ -167,6 +215,11 @@ object PackHost {
             managerInstance = null
             registryInstance = null
             permissionsInstance = null
+            // The UI registry is attached to whatever `registry` resolves to;
+            // swapping the registry detaches the old sink so it cannot keep
+            // receiving updates from a previous test's registry.
+            uiRegistryInstance?.close()
+            uiRegistryInstance = null
         }
     }
 
@@ -180,6 +233,8 @@ object PackHost {
             managerInstance = null
             registryInstance = null
             permissionsInstance = null
+            uiRegistryInstance?.close()
+            uiRegistryInstance = null
         }
     }
 }

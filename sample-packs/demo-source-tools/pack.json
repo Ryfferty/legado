@@ -1,0 +1,68 @@
+{
+    "schemaVersion": 1,
+    "id": "demo-source-tools",
+    "name": "演示书源工具箱",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "packLib": ">=1.0.0 <2.0.0",
+    "description": "纯离线示范包：为示例书源/订阅源提供搜索、详情、目录、正文加工、订阅与段评数据；不访问网络。",
+    "author": "Legado Pack Samples",
+    "capabilities": ["SOURCE_COMMANDS", "SELF_TEST"],
+    "components": [
+        { "id": "main", "type": "js", "entry": "main.js" }
+    ],
+    "commands": [
+        {
+            "name": "search",
+            "component": "main",
+            "description": "按 keyword/page 返回离线示例书籍；空参数等同关键字为空。",
+            "source": true
+        },
+        {
+            "name": "book",
+            "component": "main",
+            "description": "按 id 返回书籍详情与 pack:// 详情/目录地址。",
+            "source": true
+        },
+        {
+            "name": "chapters",
+            "component": "main",
+            "description": "按 id 返回章节数组，章节 url 为 pack:// 路由。",
+            "source": true
+        },
+        {
+            "name": "chapter",
+            "component": "main",
+            "description": "按 id/index 返回章节纯文本，供上层加工。",
+            "source": true
+        },
+        {
+            "name": "polish",
+            "component": "main",
+            "description": "把 text 按空行分段包成 HTML 段落，并追加离线加工标记。",
+            "source": true
+        },
+        {
+            "name": "feed",
+            "component": "main",
+            "description": "返回离线订阅条目列表，条目 link 为 pack:// 路由。",
+            "source": true
+        },
+        {
+            "name": "article",
+            "component": "main",
+            "description": "按 id 返回订阅文章纯文本。",
+            "source": true
+        },
+        {
+            "name": "reviews",
+            "component": "main",
+            "description": "返回离线段评统计或详情；content 使用现有评论内容协议字段。",
+            "source": true
+        }
+    ],
+    "selfTests": [
+        { "name": "search-default", "command": "search", "timeoutMs": 5000 },
+        { "name": "reviews-summary", "command": "reviews", "timeoutMs": 5000 }
+    ]
+}

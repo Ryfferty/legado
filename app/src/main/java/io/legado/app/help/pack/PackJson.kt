@@ -19,9 +19,9 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 
 /**
- * Stable `{code,data,message,isError}` envelopes shared by the pack MCP tools
- * and the `/packs/...` Web API. Existing built-in MCP tools keep their legacy
- * plain-text responses; only pack-related endpoints use this envelope.
+ * Stable `{code,data,message,isError}` envelopes shared by the built-in MCP
+ * tools, the pack MCP tools and the `/packs/...` Web API. Every MCP tool
+ * result uses this shape through `PackMcpJson`.
  */
 object PackJson {
 
@@ -125,6 +125,24 @@ object PackJson {
                     put("name", test.name)
                     put("command", test.command)
                     put("timeoutMs", test.timeoutMs)
+                })
+            }
+        }
+        putJsonArray("ttsEngines") {
+            info.manifest.ttsEngines.forEach { engine ->
+                add(buildJsonObject {
+                    put("name", engine.name)
+                    put("command", engine.command)
+                    put("description", engine.description)
+                })
+            }
+        }
+        putJsonArray("hooks") {
+            info.manifest.hooks.forEach { hook ->
+                add(buildJsonObject {
+                    put("name", hook.name)
+                    put("command", hook.command)
+                    put("description", hook.description)
                 })
             }
         }

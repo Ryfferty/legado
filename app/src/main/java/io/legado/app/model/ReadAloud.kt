@@ -10,9 +10,12 @@ import io.legado.app.constant.IntentAction
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.HttpTTS
 import io.legado.app.help.config.AppConfig
+import io.legado.app.help.pack.isPackReadAloudEngine
+import io.legado.app.help.pack.parsePackTtsSelection
 import io.legado.app.lib.dialogs.SelectItem
 import io.legado.app.service.BaseReadAloudService
 import io.legado.app.service.HttpReadAloudService
+import io.legado.app.service.PackReadAloudService
 import io.legado.app.service.TTSReadAloudService
 import io.legado.app.utils.GSON
 import io.legado.app.utils.LogUtils
@@ -44,9 +47,16 @@ internal fun resolveReadAloudEngineName(
     engine.toLongOrNull()?.let { id ->
         return httpTtsName(id)?.takeIf { it.isNotBlank() } ?: systemTtsName
     }
-    return GSON.fromJsonObject<SelectItem<String>>(engine).getOrNull()
-        ?.title?.takeIf { it.isNotBlank() }
-        ?: systemTtsName
+    parsePackTtsSelection(engine)?.let { selection ->
+        // 原始选择值没有存显示名时展示值本身，让用户看到真实的失效来源，
+        // 而不是伪装成系统 TTS。
+        return selection.value
+    }
+    val stored = GSON.fromJsonObject<SelectItem<String>>(engine).getOrNull()
+    stored?.title?.takeIf { it.isNotBlank() }?.let { return it }
+    // 显示名为空的扩展包选择项同样不能退回“系统 TTS”。
+    parsePackTtsSelection(stored?.value)?.let { return it.value }
+    return systemTtsName
 }
 
 object ReadAloud {
@@ -84,6 +94,12 @@ object ReadAloud {
             if (httpTTS != null) {
                 return HttpReadAloudService::class.java
             }
+        }
+        // 扩展包选择值（含损坏值）交给专用服务显式报错；这里只做字符串判定，
+        // 不触碰 PackHost.manager，避免在主线程触发包目录扫描。选择项以
+        // SelectItem JSON 持久化，必须先解包再判定，否则会错分派到系统 TTS。
+        if (isPackReadAloudEngine(ttsEngine)) {
+            return PackReadAloudService::class.java
         }
         return TTSReadAloudService::class.java
     }
@@ -259,6 +275,14 @@ object ReadAloud {
 
     fun getEngineName(context: Context): String {
         val systemTtsName = context.getString(R.string.system_tts)
+        val rawPackSelection = parsePackTtsSelection(ttsEngine)
+        if (rawPackSelection != null) {
+            return context.getString(
+                R.string.pack_tts_engine_label,
+                rawPackSelection.packId,
+                rawPackSelection.engineName,
+            )
+        }
         return resolveReadAloudEngineName(ttsEngine, systemTtsName) { id ->
             appDb.httpTTSDao.getName(id)
         }

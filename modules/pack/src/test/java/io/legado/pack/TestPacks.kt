@@ -28,6 +28,8 @@ object TestPacks {
         mcpTools: String? = null,
         apiRoutes: String? = null,
         selfTests: String? = null,
+        ttsEngines: String? = null,
+        ui: String? = null,
         extra: String? = null,
     ): String {
         val fields = mutableListOf<String>()
@@ -44,9 +46,29 @@ object TestPacks {
         if (mcpTools != null) fields += "\"mcpTools\":$mcpTools"
         if (apiRoutes != null) fields += "\"apiRoutes\":$apiRoutes"
         if (selfTests != null) fields += "\"selfTests\":$selfTests"
+        if (ttsEngines != null) fields += "\"ttsEngines\":$ttsEngines"
+        if (ui != null) fields += "\"ui\":$ui"
         if (extra != null) fields += extra
         return fields.joinToString(separator = ",", prefix = "{", postfix = "}")
     }
+
+    /** Builds a `ui` section from raw JSON array snippets; null when all four are null. */
+    fun uiJson(
+        buttons: String? = null,
+        icons: String? = null,
+        bars: String? = null,
+        pages: String? = null,
+    ): String? {
+        if (buttons == null && icons == null && bars == null && pages == null) return null
+        val parts = mutableListOf<String>()
+        if (buttons != null) parts += "\"buttons\":$buttons"
+        if (icons != null) parts += "\"icons\":$icons"
+        if (bars != null) parts += "\"bars\":$bars"
+        if (pages != null) parts += "\"pages\":$pages"
+        return parts.joinToString(separator = ",", prefix = "{", postfix = "}")
+    }
+
+    const val UI_CAPABILITIES = """["SOURCE_COMMANDS","UI"]"""
 
     fun parseValid(
         json: String,

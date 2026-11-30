@@ -7,6 +7,7 @@ import io.legado.app.utils.GSON
 import io.legado.app.utils.fromJsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -272,5 +273,99 @@ class BookSourceImportTest {
         assertTrue(restored.scopeTitle)
         assertTrue(restored.scopeSource)
         assertTrue(restored.scopeContent)
+    }
+
+    @Test
+    fun `parses optional requiredPacks declarations`() {
+        val result = parseBookSourceJson(
+            """
+            {
+              "bookSourceUrl": "https://example.com/source",
+              "bookSourceName": "Example",
+              "requiredPacks": ["demo.pack", "helper.pack"]
+            }
+            """.trimIndent()
+        )
+
+        val source = (result as BookSourceImportJson.Sources).items.single()
+        assertEquals(listOf("demo.pack", "helper.pack"), source.requiredPacks)
+    }
+
+    @Test
+    fun `sources without requiredPacks are parsed unchanged`() {
+        val result = parseBookSourceJson(
+            """{"bookSourceUrl":"https://example.com/source","bookSourceName":"Example"}"""
+        )
+
+        val source = (result as BookSourceImportJson.Sources).items.single()
+        assertNull(source.requiredPacks)
+        assertFalse(GSON.toJson(source).contains("requiredPacks"))
+    }
+
+    @Test
+    fun `malformed requiredPacks never blocks book source import`() {
+        listOf(
+            "\"requiredPacks\": \"demo.pack\"",
+            "\"requiredPacks\": 1",
+            "\"requiredPacks\": {\"id\": \"demo.pack\"}",
+            "\"requiredPacks\": null",
+        ).forEach { fragment ->
+            val result = parseBookSourceJson(
+                """{"bookSourceUrl":"https://example.com/source","bookSourceName":"Example",$fragment}"""
+            )
+            assertNull((result as BookSourceImportJson.Sources).items.single().requiredPacks)
+        }
+
+        val mixed = parseBookSourceJson(
+            """
+            {
+              "bookSourceUrl": "https://example.com/source",
+              "bookSourceName": "Example",
+              "requiredPacks": [1, {"id": "demo.pack"}, "demo.pack"]
+            }
+            """.trimIndent()
+        )
+        // 非字符串标量保留为文本，导入提示会把它标成无效 id；对象/数组元素忽略。
+        assertEquals(
+            listOf("1", "demo.pack"),
+            (mixed as BookSourceImportJson.Sources).items.single().requiredPacks,
+        )
+    }
+
+    @Test
+    fun `requiredPacks survives candidate preparation and json round trip`() {
+        val source = BookSource(
+            bookSourceUrl = "https://example.com/source",
+            bookSourceName = "Example",
+            requiredPacks = listOf("demo.pack"),
+        )
+        val rules = listOf(
+            ReplaceRule(
+                pattern = "Example",
+                replacement = "Renamed",
+                scopeSource = true,
+                isRegex = false,
+            )
+        )
+
+        val candidate = prepareBookSourceImportCandidate(source, rules)
+
+        assertEquals(listOf("demo.pack"), candidate.original.requiredPacks)
+        assertEquals(listOf("demo.pack"), candidate.replaced?.requiredPacks)
+        assertTrue(candidate.originalJson.contains("\"requiredPacks\""))
+        assertEquals(
+            listOf("demo.pack"),
+            GSON.fromJsonObject<BookSource>(candidate.replacedJson).getOrThrow().requiredPacks,
+        )
+    }
+
+    @Test
+    fun `requiredPacks room converter round trips nullable values`() {
+        val converters = BookSource.Converters()
+        assertNull(converters.requiredPacksToString(null))
+        assertNull(converters.stringToRequiredPacks(null))
+
+        val json = converters.requiredPacksToString(listOf("demo.pack", "helper.pack"))
+        assertEquals(listOf("demo.pack", "helper.pack"), converters.stringToRequiredPacks(json))
     }
 }

@@ -5,6 +5,10 @@
     <string name="pack_manage_title">扩展包管理</string>
     <string name="pack_manage_entry_title">扩展包管理</string>
     <string name="pack_manage_entry_summary">管理已导入的扩展包:导入、启停、卸载、自检</string>
+
+    <!-- pack:// 路由 -->
+    <string name="pack_url_route_title">pack:// 路由</string>
+    <string name="pack_url_route_summary">允许书源经 pack:// 调用扩展包命令获取文本响应;默认关闭</string>
     <string name="pack_manage_empty">暂无扩展包\n可通过右上角菜单导入扩展包文件</string>
     <string name="pack_import_local">本地导入</string>
     <string name="pack_import_select_title">选择扩展包文件</string>
@@ -42,6 +46,10 @@
     <string name="pack_tool_write_suffix">(写)</string>
     <string name="pack_field_routes">Web 路由</string>
     <string name="pack_field_self_tests">自检用例</string>
+    <string name="pack_field_tts_engines">朗读引擎</string>
+    <string name="pack_field_hooks">内容 hook</string>
+    <string name="pack_tts_engine_label">扩展包朗读（%1$s / %2$s）</string>
+    <string name="pack_tts_engine_option">扩展包：%1$s</string>
     <string name="pack_field_content_sha">内容 SHA-256</string>
     <string name="pack_field_warnings">警告</string>
     <string name="pack_field_state">状态</string>
@@ -124,5 +132,22 @@
 
     <!-- 条目菜单 -->
     <string name="pack_detail">详情</string>
+
+    <!-- 声明式 UI 挂载 (PackUiMounts) -->
+    <string name="pack_pages_title">扩展页面</string>
+    <string name="pack_pages_entry_title">扩展页面</string>
+    <string name="pack_pages_entry_summary">打开扩展包声明的页面:宿主渲染表单与包内网页</string>
+    <string name="pack_pages_empty">暂无扩展包页面\n可导入声明了 ui 页面的扩展包</string>
+    <string name="pack_page_kind_form">表单页</string>
+    <string name="pack_page_kind_web">网页</string>
+    <string name="pack_page_submit">提交</string>
+    <string name="pack_page_field_required">%1$s不能为空</string>
+    <string name="pack_page_form_without_command">该页面未声明表单命令</string>
+    <string name="pack_page_web_without_path">该页面未声明包内路径</string>
+    <string name="pack_page_web_navigation_blocked">已拦截离开扩展包页面的跳转(仅允许包内文件)</string>
+    <string name="pack_ui_mount_missing">扩展包挂载已失效(可能已停用、升级或卸载)</string>
+    <string name="pack_ui_bar_entry_invalid">栏条目无效</string>
+    <string name="pack_icon_description">扩展包声明的图标</string>
+    <string name="pack_icon_invalid">图标无效: %1$s</string>
 
 </resources>

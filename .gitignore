@@ -7,6 +7,8 @@ local.properties
 signing.properties
 # Workflow drafts and run scripts are machine-local, never committed.
 /.zcode/
+# Security plugin state is machine-local, never committed.
+/.mimosa/
 .DS_Store
 /build
 build/

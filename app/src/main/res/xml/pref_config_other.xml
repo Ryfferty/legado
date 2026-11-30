@@ -223,9 +223,27 @@
             app:iconSpaceReserved="false" />
 
         <io.legado.app.lib.prefs.Preference
+            android:key="mcpIdleTimeoutMinutes"
+            android:title="@string/mcp_idle_timeout_title"
+            app:iconSpaceReserved="false" />
+
+        <io.legado.app.lib.prefs.Preference
             android:key="packManage"
             android:summary="@string/pack_manage_entry_summary"
             android:title="@string/pack_manage_entry_title"
+            app:iconSpaceReserved="false" />
+
+        <io.legado.app.lib.prefs.Preference
+            android:key="packPages"
+            android:summary="@string/pack_pages_entry_summary"
+            android:title="@string/pack_pages_entry_title"
+            app:iconSpaceReserved="false" />
+
+        <io.legado.app.lib.prefs.SwitchPreference
+            android:defaultValue="false"
+            android:key="packUrlRouteEnabled"
+            android:summary="@string/pack_url_route_summary"
+            android:title="@string/pack_url_route_title"
             app:iconSpaceReserved="false" />
 
         <io.legado.app.lib.prefs.SwitchPreference

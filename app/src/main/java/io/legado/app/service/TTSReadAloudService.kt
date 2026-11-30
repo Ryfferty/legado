@@ -11,6 +11,7 @@ import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.MediaHelp
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.coroutine.Coroutine
+import io.legado.app.help.pack.isPackTtsSelection
 import io.legado.app.lib.dialogs.SelectItem
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
@@ -78,6 +79,11 @@ class TTSReadAloudService : BaseReadAloudService() {
         }
         val engine = GSON.fromJsonObject<SelectItem<String>>(ReadAloud.ttsEngine).getOrNull()?.value
         LogUtils.d(TAG, "initTts engine:$engine")
+        // 扩展包引擎必须由 PackReadAloudService 合成，绝不能把 pack: 选择值
+        // 当成系统 TTS 引擎名（那会静默退回默认引擎）。
+        if (engine != null && isPackTtsSelection(engine)) {
+            throw NoStackTraceException("系统朗读服务收到扩展包引擎选择值：$engine")
+        }
         textToSpeech = if (engine.isNullOrBlank()) {
             TextToSpeech(this, listener)
         } else {

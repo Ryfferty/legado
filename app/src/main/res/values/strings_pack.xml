@@ -5,6 +5,10 @@
     <string name="pack_manage_title">Extension packs</string>
     <string name="pack_manage_entry_title">Extension packs</string>
     <string name="pack_manage_entry_summary">Manage imported packs: import, enable/disable, uninstall, self-test</string>
+
+    <!-- pack:// 路由 -->
+    <string name="pack_url_route_title">pack:// URL routing</string>
+    <string name="pack_url_route_summary">Book sources may fetch text responses through pack:// pack commands; disabled by default</string>
     <string name="pack_manage_empty">No extension packs yet.\nImport a pack file from the menu.</string>
     <string name="pack_import_local">Import local</string>
     <string name="pack_import_select_title">Select pack file</string>
@@ -42,6 +46,10 @@
     <string name="pack_tool_write_suffix">(write)</string>
     <string name="pack_field_routes">Web routes</string>
     <string name="pack_field_self_tests">Self-tests</string>
+    <string name="pack_field_tts_engines">TTS engines</string>
+    <string name="pack_field_hooks">Content hooks</string>
+    <string name="pack_tts_engine_label">Extension pack TTS (%1$s / %2$s)</string>
+    <string name="pack_tts_engine_option">Pack: %1$s</string>
     <string name="pack_field_content_sha">Content SHA-256</string>
     <string name="pack_field_warnings">Warnings</string>
     <string name="pack_field_state">State</string>
@@ -124,5 +132,22 @@
 
     <!-- 条目菜单 -->
     <string name="pack_detail">Details</string>
+
+    <!-- 声明式 UI 挂载 (PackUiMounts) -->
+    <string name="pack_pages_title">Extension pages</string>
+    <string name="pack_pages_entry_title">Extension pages</string>
+    <string name="pack_pages_entry_summary">Pages declared by packs: host-rendered forms and in-pack web pages</string>
+    <string name="pack_pages_empty">No extension pages yet.\nImport a pack that declares ui pages.</string>
+    <string name="pack_page_kind_form">Form page</string>
+    <string name="pack_page_kind_web">Web page</string>
+    <string name="pack_page_submit">Submit</string>
+    <string name="pack_page_field_required">%1$s must not be empty</string>
+    <string name="pack_page_form_without_command">The page declares no form command</string>
+    <string name="pack_page_web_without_path">The page declares no in-pack path</string>
+    <string name="pack_page_web_navigation_blocked">Blocked leaving the pack page (only in-pack files are allowed)</string>
+    <string name="pack_ui_mount_missing">The pack mount is gone (disabled, upgraded or uninstalled)</string>
+    <string name="pack_ui_bar_entry_invalid">Invalid pack bar entry</string>
+    <string name="pack_icon_description">Icon declared by the extension pack</string>
+    <string name="pack_icon_invalid">Icon invalid: %1$s</string>
 
 </resources>

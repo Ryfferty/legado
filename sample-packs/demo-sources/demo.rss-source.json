@@ -1,0 +1,18 @@
+{
+    "sourceUrl": "https://demo.invalid/demo-rss-source",
+    "sourceName": "离线示范·订阅",
+    "sourceGroup": "扩展包示例",
+    "sourceComment": "纯离线订阅示例：列表走 pack://，正文加工走 java.engineCall。使用前需开启「设置 → 其它设置 → pack:// 路由」，并安装启用 demo-source-tools。",
+    "enabled": true,
+    "articleStyle": 0,
+    "type": 0,
+    "enableJs": true,
+    "sortUrl": "pack://demo-source-tools/feed?arg=%7B%22channel%22%3A%22demo%22%7D",
+    "ruleArticles": "$.items",
+    "ruleTitle": "$.title",
+    "rulePubDate": "$.pubDate",
+    "ruleDescription": "$.description",
+    "ruleImage": "$.image",
+    "ruleLink": "$.link",
+    "ruleContent": "<js>var raw=JSON.parse(result); JSON.parse(java.engineCall('demo-source-tools','polish',JSON.stringify({text:raw.text}))).html</js>"
+}

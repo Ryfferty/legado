@@ -747,6 +747,18 @@ object BookHelp {
     }
 
     /**
+     * 严格只读读取已持久化的章节缓存：只读取缓存文件本身，文件不存在或为空时返回 null。
+     * 不修复 EPUB 缓存、不物化本地书章节、不触发 WebDAV/远端书籍恢复下载，也不写数据库。
+     * 供 MCP 等要求“不联网、不写盘”的只读调用方使用；应用内阅读仍走 [getContent]。
+     */
+    internal fun readCachedContent(book: Book, bookChapter: BookChapter): String? =
+        contentSaveFence.exclusive {
+            val fileName = contentSaveFileName(book, bookChapter) ?: bookChapter.getFileName()
+            val file = downloadDir.getFile(cacheFolderName, book.getFolderName(), fileName)
+            readCachedContentFile(file)
+        }
+
+    /**
      * 删除章节内容
      */
     fun delContent(book: Book, bookChapter: BookChapter) {
@@ -994,4 +1006,15 @@ internal fun findNearestChapterNumberIndex(
     return chapterNumbers.indices
         .filter { chapterNumbers[it] == chapterNumber }
         .minByOrNull { abs(it - expectedIndex) }
+}
+
+/**
+ * 章节缓存文件的只读判定：文件不存在或内容为空都视为缓存未命中（返回 null）。
+ *
+ * 与 [BookHelp.readCachedContent] 共用同一判定，但不依赖 Android 存储初始化，
+ * 便于 JVM 测试直接覆盖缓存未命中分支。
+ */
+internal fun readCachedContentFile(file: File): String? {
+    if (!file.isFile) return null
+    return file.readText().takeIf { it.isNotEmpty() }
 }

@@ -177,6 +177,9 @@ object NetworkUtils {
         if (baseURL == null) return relativePathTrim
         if (relativePathTrim.isAbsUrl()) return relativePathTrim
         if (relativePathTrim.isDataUrl()) return relativePathTrim
+        // pack:// 是宿主自有 scheme，java.net.URL 无法解析；原样返回，
+        // 避免章节/规则链接解析每次都写“网址拼接出错”日志。
+        if (relativePathTrim.isPackUrl()) return relativePathTrim
         if (relativePathTrim.startsWith("javascript")) return ""
         var relativeUrl = relativePathTrim
         try {

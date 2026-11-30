@@ -4,6 +4,7 @@ import android.os.Bundle
 import android.view.Menu
 import android.view.MenuItem
 import androidx.activity.viewModels
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import io.legado.app.R
 import io.legado.app.base.VMBaseActivity
@@ -19,6 +20,8 @@ import io.legado.app.utils.toastOnUi
 import io.legado.app.utils.viewbindingdelegate.viewBinding
 import io.legado.app.utils.visible
 import io.legado.pack.api.PackInfo
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 /**
  * 扩展包管理。
@@ -37,6 +40,14 @@ class PackManageActivity :
     override val binding by viewBinding(PackActivityManageBinding::inflate)
     override val viewModel by viewModels<PackManageViewModel>()
     private val adapter by lazy { PackManageAdapter(this, this) }
+
+    /** 行加载（含图标解码）任务；新通知先取消旧任务。 */
+    private var rowsLoadJob: Job? = null
+
+    /** 图标解码按刷新代次提交，旧列表晚完成时不覆盖新列表（见加载器注释）。 */
+    private val rowsLoader by lazy {
+        PackManageRowsLoader(publish = { rows -> adapter.setItems(rows, adapter.diffItemCallBack) })
+    }
 
     private val importDoc = registerForActivityResult(HandleFileContract()) {
         it.uri?.let { uri ->
@@ -81,8 +92,15 @@ class PackManageActivity :
 
     private fun initLiveData() {
         viewModel.packsLiveData.observe(this) { packs ->
-            adapter.setItems(packs, adapter.diffItemCallBack)
             upEmptyView(packs)
+            // 图标文件解析与显示前尺寸校验(含图像解码)在 IO 线程完成,
+            // 主线程只做行绑定; 未声明图标的行渲染结果与原版一致。
+            // 每次通知先取消上一次加载；加载器内再按刷新代次校验，
+            // 更早开始、更晚完成的旧解码不会覆盖卸载后的新列表。
+            rowsLoadJob?.cancel()
+            rowsLoadJob = lifecycleScope.launch {
+                rowsLoader.load(packs)
+            }
         }
         viewModel.importBusyLiveData.observe(this) { busy ->
             upProgressDialog(busy, R.string.pack_import_checking)

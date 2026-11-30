@@ -77,7 +77,7 @@ val appDb by lazy {
 }
 
 @Database(
-    version = 113,
+    version = 114,
     exportSchema = true,
     entities = [Book::class, BookGroup::class, BookSource::class, BookChapter::class,
         ReplaceRule::class, SearchBook::class, SearchKeyword::class, Cookie::class,
@@ -149,7 +149,8 @@ val appDb by lazy {
         AutoMigration(from = 102, to = 103),
         AutoMigration(from = 103, to = 104),
         AutoMigration(from = 110, to = 111),
-        AutoMigration(from = 111, to = 112)
+        AutoMigration(from = 111, to = 112),
+        AutoMigration(from = 113, to = 114)
     ]
 )
 abstract class AppDatabase : RoomDatabase() {

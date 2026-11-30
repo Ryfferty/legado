@@ -287,14 +287,37 @@ internal class PackMcpBridge(
                 cancellation.cancel("MCP request cancelled")
             }
         }
+        val progressToken = request.meta?.progressToken
         return try {
-            invoke(
+            // The pack runtime has no per-line progress events, so only call-level
+            // progress is reported: start 1/2, finish 2/2. Without a progress
+            // token the call emits no additional notifications, as before.
+            if (progressToken != null) {
+                McpToolServer.sendPackToolProgress(
+                    connection = this,
+                    line = "开始调用扩展包工具 ${spec.name}",
+                    progress = 1,
+                    progressToken = progressToken,
+                    total = 2,
+                )
+            }
+            val result = invoke(
                 registration = registration,
                 spec = spec,
                 argsJson = request.arguments?.toString() ?: "{}",
                 clientId = sessionId,
                 cancellation = cancellation,
             )
+            if (progressToken != null) {
+                McpToolServer.sendPackToolProgress(
+                    connection = this,
+                    line = "扩展包工具 ${spec.name} 调用结束",
+                    progress = 2,
+                    progressToken = progressToken,
+                    total = 2,
+                )
+            }
+            result
         } finally {
             handle?.dispose()
         }

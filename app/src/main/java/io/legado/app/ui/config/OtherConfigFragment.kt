@@ -36,6 +36,7 @@ import io.legado.app.service.McpService
 import io.legado.app.service.WebService
 import io.legado.app.ui.file.HandleFileContract
 import io.legado.app.ui.pack.PackManageActivity
+import io.legado.app.ui.pack.PackPagesActivity
 import io.legado.app.ui.video.config.SettingsDialog
 import io.legado.app.ui.widget.code.addJsonPattern
 import io.legado.app.ui.widget.number.NumberPickerDialog
@@ -53,6 +54,9 @@ import io.legado.app.utils.startActivity
 import io.legado.app.utils.supportsPromotedNotifications
 import io.legado.app.utils.toastOnUi
 import splitties.init.appCtx
+
+/** 扩展页面入口的 Preference key（pref_config_other.xml 同名）。 */
+private const val KEY_PACK_PAGES = "packPages"
 
 /**
  * 其它设置
@@ -82,6 +86,10 @@ class OtherConfigFragment : PreferenceFragment(),
         upPreferenceSummary(PreferKey.threadCount, AppConfig.threadCount.toString())
         upPreferenceSummary(PreferKey.webPort, AppConfig.webPort.toString())
         upPreferenceSummary(PreferKey.mcpPort, AppConfig.mcpPort.toString())
+        upPreferenceSummary(
+            PreferKey.mcpIdleTimeoutMinutes,
+            AppConfig.mcpIdleTimeoutMinutes.toString()
+        )
         findPreference<EditTextPreference>(PreferKey.jsSourceApiToken)?.let {
             it.isPersistent = false
             it.text = AppConfig.jsSourceApiToken
@@ -182,7 +190,19 @@ class OtherConfigFragment : PreferenceFragment(),
                     AppConfig.mcpPort = it
                 }
 
+            PreferKey.mcpIdleTimeoutMinutes -> NumberPickerDialog(requireContext())
+                .setTitle(getString(R.string.mcp_idle_timeout_title))
+                .setMaxValue(24 * 60)
+                .setMinValue(0)
+                .setValue(AppConfig.mcpIdleTimeoutMinutes)
+                .show {
+                    AppConfig.mcpIdleTimeoutMinutes = it
+                }
+
             "packManage" -> startActivity<PackManageActivity>()
+
+            // 扩展页面入口: 仅列出 ui.pages 声明的页面, 未声明时为空态
+            KEY_PACK_PAGES -> startActivity<PackPagesActivity>()
 
             PreferKey.cleanCache -> clearCache()
             PreferKey.uploadRule -> showDialogFragment<DirectLinkUploadConfig>()
@@ -248,6 +268,10 @@ class OtherConfigFragment : PreferenceFragment(),
                 if (McpService.isRun) {
                     McpService.restart(requireContext())
                 }
+            }
+
+            PreferKey.mcpIdleTimeoutMinutes -> {
+                upPreferenceSummary(key, AppConfig.mcpIdleTimeoutMinutes.toString())
             }
 
             PreferKey.jsSourceApiTokenRequired -> {
@@ -351,6 +375,12 @@ class OtherConfigFragment : PreferenceFragment(),
             PreferKey.threadCount -> preference.summary = getString(R.string.threads_num, value)
             PreferKey.webPort -> preference.summary = getString(R.string.web_port_summary, value)
             PreferKey.mcpPort -> preference.summary = getString(R.string.mcp_port_summary, value)
+            PreferKey.mcpIdleTimeoutMinutes -> preference.summary =
+                if (value == "0") {
+                    getString(R.string.mcp_idle_timeout_disabled)
+                } else {
+                    getString(R.string.mcp_idle_timeout_summary, value)
+                }
             PreferKey.jsSourceApiToken -> preference.summary = if (value.isNullOrBlank()) {
                 getString(R.string.js_source_api_token_summary)
             } else {

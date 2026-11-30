@@ -15,6 +15,7 @@ class PackPermissionSetTest {
         network: NetworkPolicy = NetworkPolicy.None,
         tools: Set<String> = setOf("demo_add"),
         writeTools: Set<String> = emptySet(),
+        contentHooks: Set<String> = emptySet(),
     ) = PackPermissionSet(
         packId = id,
         capabilities = setOf(PackCapability.SOURCE_COMMANDS, PackCapability.MCP_TOOLS),
@@ -23,6 +24,7 @@ class PackPermissionSetTest {
         mcpTools = tools,
         writeToolNames = writeTools,
         apiRoutes = setOf("status"),
+        contentHooks = contentHooks,
     )
 
     @Test
@@ -35,6 +37,11 @@ class PackPermissionSetTest {
         assertNotEquals(first, permissions(network = NetworkPolicy.Open("x")).digest())
         assertNotEquals(first, permissions(tools = setOf("demo_mul")).digest())
         assertNotEquals(first, permissions(writeTools = setOf("demo_add")).digest())
+        assertNotEquals(first, permissions(contentHooks = setOf("purify:hello")).digest())
+        assertNotEquals(
+            permissions(contentHooks = setOf("purify:hello")).digest(),
+            permissions(contentHooks = setOf("purify:other")).digest(),
+        )
     }
 
     @Test

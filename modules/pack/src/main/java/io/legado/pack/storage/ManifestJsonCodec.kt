@@ -86,6 +86,90 @@ internal object ManifestJsonCodec {
             }
             append(']')
         }
+        if (manifest.ttsEngines.isNotEmpty()) {
+            append(",\"ttsEngines\":[")
+            manifest.ttsEngines.forEachIndexed { index, engine ->
+                if (index > 0) append(',')
+                append('{')
+                append("\"name\":").append(PackJsonText.quote(engine.name))
+                append(",\"command\":").append(PackJsonText.quote(engine.command))
+                append(",\"description\":").append(PackJsonText.quote(engine.description))
+                append('}')
+            }
+            append(']')
+        }
+        if (!manifest.ui.isEmpty) {
+            append(",\"ui\":{")
+            var section = false
+            if (manifest.ui.buttons.isNotEmpty()) {
+                section = true
+                append("\"buttons\":[")
+                manifest.ui.buttons.forEachIndexed { index, button ->
+                    if (index > 0) append(',')
+                    append('{')
+                    append("\"id\":").append(PackJsonText.quote(button.id))
+                    append(",\"title\":").append(PackJsonText.quote(button.title))
+                    append(",\"command\":").append(PackJsonText.quote(button.command))
+                    append('}')
+                }
+                append(']')
+            }
+            if (manifest.ui.icons.isNotEmpty()) {
+                if (section) append(',')
+                section = true
+                append("\"icons\":[")
+                manifest.ui.icons.forEachIndexed { index, icon ->
+                    if (index > 0) append(',')
+                    append('{')
+                    append("\"id\":").append(PackJsonText.quote(icon.id))
+                    append(",\"path\":").append(PackJsonText.quote(icon.path.value))
+                    append('}')
+                }
+                append(']')
+            }
+            if (manifest.ui.bars.isNotEmpty()) {
+                if (section) append(',')
+                section = true
+                append("\"bars\":[")
+                manifest.ui.bars.forEachIndexed { index, bar ->
+                    if (index > 0) append(',')
+                    append('{')
+                    append("\"id\":").append(PackJsonText.quote(bar.id))
+                    append(",\"title\":").append(PackJsonText.quote(bar.title))
+                    append(",\"command\":").append(PackJsonText.quote(bar.command))
+                    append('}')
+                }
+                append(']')
+            }
+            if (manifest.ui.pages.isNotEmpty()) {
+                if (section) append(',')
+                section = true
+                append("\"pages\":[")
+                manifest.ui.pages.forEachIndexed { index, page ->
+                    if (index > 0) append(',')
+                    append('{')
+                    append("\"id\":").append(PackJsonText.quote(page.id))
+                    append(",\"title\":").append(PackJsonText.quote(page.title))
+                    page.command?.let { append(",\"command\":").append(PackJsonText.quote(it)) }
+                    page.path?.let { append(",\"path\":").append(PackJsonText.quote(it.value)) }
+                    append('}')
+                }
+                append(']')
+            }
+            append('}')
+        }
+        if (manifest.hooks.isNotEmpty()) {
+            append(",\"hooks\":[")
+            manifest.hooks.forEachIndexed { index, hook ->
+                if (index > 0) append(',')
+                append('{')
+                append("\"name\":").append(PackJsonText.quote(hook.name))
+                append(",\"command\":").append(PackJsonText.quote(hook.command))
+                append(",\"description\":").append(PackJsonText.quote(hook.description))
+                append('}')
+            }
+            append(']')
+        }
         append('}')
     }
 

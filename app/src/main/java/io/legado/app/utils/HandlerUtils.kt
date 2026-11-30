@@ -39,6 +39,15 @@ fun runOnUI(function: () -> Unit) {
     }
 }
 
+/**
+ * 始终异步投递主线程：即使调用方已在主线程也不直接执行，保证回调不在
+ * 当前调用栈（以及调用方持有的锁）内运行。需要“锁内通知、锁外处理”的
+ * 场景使用本函数而不是 [runOnUI]。
+ */
+fun postOnUI(function: () -> Unit) {
+    mainHandler.post(function)
+}
+
 fun CoroutineScope.runOnIO(function: () -> Unit) {
     if (isMainThread) {
         launch(IO) {

@@ -4,6 +4,7 @@ import io.legado.app.api.controller.requireSafeUploadedBookFileName
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assume.assumeNoException
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
@@ -79,6 +80,13 @@ class LocalBookFileNameTest {
         } catch (error: Exception) {
             assumeNoException("Symbolic links are unavailable", error)
         }
+        // The containment check relies on File.canonicalFile following symbolic
+        // links, which Linux and Android JVMs do; Windows host JVMs keep the
+        // link's own path, so the premise of this rejection cannot be expressed.
+        assumeTrue(
+            "Canonical paths do not follow symbolic links on this host",
+            link.canonicalFile == outsideFile.canonicalFile,
+        )
 
         assertThrows(SecurityException::class.java) {
             resolveLocalBookOutputFile(booksDir, "linked.epub")

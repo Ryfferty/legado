@@ -17,6 +17,10 @@ import io.legado.app.help.config.AppConfig
 import io.legado.app.help.http.decompressed
 import io.legado.app.help.http.newCallResponseBody
 import io.legado.app.help.http.okHttpClient
+import io.legado.app.help.pack.PackHost
+import io.legado.app.help.pack.RequiredPackIssue
+import io.legado.app.help.pack.requiredPackIds
+import io.legado.app.help.pack.resolveRequiredPackIssues
 import io.legado.app.help.source.SourceHelp
 import io.legado.app.model.ReadBook
 import io.legado.app.model.RuleUpdate
@@ -60,6 +64,13 @@ internal fun resolveImportSourceSelection(
     return manualSelection ?: (selectExisting || status.shouldSelect)
 }
 
+private data class ImportSourceUpdate(
+    val candidate: BookSourceImportCandidate,
+    val localSource: BookSourcePart?,
+    val status: ImportBookSourceStatus,
+    val requiredPackIssues: List<List<RequiredPackIssue>>,
+)
+
 class ImportBookSourceViewModel(app: Application) : BaseViewModel(app) {
     var isAddGroup = AppConfig.importRememberGroup && AppConfig.importLastGroupAdd
     var groupName: String? = AppConfig.importLastGroup.takeIf { AppConfig.importRememberGroup }
@@ -74,6 +85,8 @@ class ImportBookSourceViewModel(app: Application) : BaseViewModel(app) {
     val allSources = arrayListOf<BookSource>()
     private val sourceCandidates = arrayListOf<BookSourceImportCandidate>()
     val checkSources = arrayListOf<BookSourcePart?>()
+    /** 与 [allSources] 索引对齐的 requiredPacks 提示；空列表表示该源无需提示。 */
+    internal val requiredPackIssues = arrayListOf<List<RequiredPackIssue>>()
     val selectStatus = arrayListOf<Boolean>()
     val newSourceStatus = arrayListOf<Boolean>()
     val updateSourceStatus = arrayListOf<Boolean>()
@@ -300,7 +313,7 @@ class ImportBookSourceViewModel(app: Application) : BaseViewModel(app) {
     ) {
         val savedManualSelections = manualSelections.toList()
         executeLazy {
-            allSources.map { source ->
+            val comparisons = allSources.map { source ->
                 val localSource = appDb.bookSourceDao.getBookSourcePart(source.bookSourceUrl)
                 val status = resolveImportBookSourceStatus(
                     source.lastUpdateTime,
@@ -308,7 +321,8 @@ class ImportBookSourceViewModel(app: Application) : BaseViewModel(app) {
                 )
                 localSource to status
             }
-        }.onSuccess { comparisons ->
+            comparisons to resolveRequiredPackIssueRows()
+        }.onSuccess { (comparisons, packIssues) ->
             checkSources.clear()
             selectStatus.clear()
             newSourceStatus.clear()
@@ -330,6 +344,7 @@ class ImportBookSourceViewModel(app: Application) : BaseViewModel(app) {
                 updateSourceStatus.add(status.isUpdate)
                 manualSelections.add(manualSelection)
             }
+            applyRequiredPackIssues(packIssues)
             successLiveData.value = allSources.size
         }.onError {
             onError()
@@ -337,6 +352,58 @@ class ImportBookSourceViewModel(app: Application) : BaseViewModel(app) {
             AppLog.put("ImportError:${it.localizedMessage}", it)
         }.onFinally {
             finally()
+        }.start()
+    }
+
+    /**
+     * 按当前 [allSources]（已应用源替换后的最终对象）计算 requiredPacks 提示。
+     * 只在存在声明时才访问 [PackHost]，无依赖的普通书源导入不会初始化扩展包子系统。
+     * 必须在后台协程（executeLazy 的 block）内调用。
+     */
+    private fun resolveRequiredPackIssueRows(
+        overrideIndex: Int = -1,
+        overrideSource: BookSource? = null,
+    ): List<List<RequiredPackIssue>> {
+        val sources = if (overrideIndex in allSources.indices && overrideSource != null) {
+            allSources.mapIndexed { index, source ->
+                if (index == overrideIndex) overrideSource else source
+            }
+        } else {
+            allSources
+        }
+        if (sources.none { it.requiredPackIds().isNotEmpty() }) return emptyList()
+        val listing = runCatching { PackHost.manager.list() }
+        val installedPacks = listing.getOrNull()
+            ?.associateBy { it.ref.id.value }
+            .orEmpty()
+        return sources.map { source ->
+            resolveRequiredPackIssues(
+                source.requiredPackIds(),
+                installedPacks,
+                statusUnavailable = listing.isFailure,
+            )
+        }
+    }
+
+    private fun applyRequiredPackIssues(issues: List<List<RequiredPackIssue>>) {
+        requiredPackIssues.clear()
+        requiredPackIssues.addAll(issues)
+    }
+
+    /**
+     * 用户从扩展包管理安装/启用后返回时重新读取依赖状态。
+     * 列表尚未就绪（导入/对比未完成）时直接跳过，避免读取未对齐的状态数组。
+     */
+    fun refreshRequiredPackStatuses() {
+        if (sourceUpdatePending.value == true) return
+        if (allSources.isEmpty() || allSources.size != selectStatus.size) return
+        executeLazy {
+            resolveRequiredPackIssueRows()
+        }.onSuccess { issues ->
+            applyRequiredPackIssues(issues)
+            successLiveData.value = allSources.size
+        }.onError {
+            AppLog.put("RequiredPacksError:${it.localizedMessage}", it)
         }.start()
     }
 
@@ -359,17 +426,23 @@ class ImportBookSourceViewModel(app: Application) : BaseViewModel(app) {
                 activeSource.lastUpdateTime,
                 localSource?.lastUpdateTime,
             )
-            Triple(candidate, localSource, editedStatus)
-        }.onSuccess { (candidate, localSource, editedStatus) ->
+            ImportSourceUpdate(
+                candidate,
+                localSource,
+                editedStatus,
+                resolveRequiredPackIssueRows(index, activeSource),
+            )
+        }.onSuccess { update ->
             if (index !in allSources.indices) return@onSuccess
-            sourceCandidates[index] = candidate
-            allSources[index] = candidate.source(useSourceReplacement)
-            checkSources[index] = localSource
+            sourceCandidates[index] = update.candidate
+            allSources[index] = update.candidate.source(useSourceReplacement)
+            checkSources[index] = update.localSource
             selectStatus[index] = canImportSource(index) &&
-                resolveImportSourceSelection(editedStatus, manualSelections[index],
+                resolveImportSourceSelection(update.status, manualSelections[index],
                     selectExisting = reimportSourceUrl == allSources[index].bookSourceUrl)
-            newSourceStatus[index] = editedStatus.isNew
-            updateSourceStatus[index] = editedStatus.isUpdate
+            newSourceStatus[index] = update.status.isNew
+            updateSourceStatus[index] = update.status.isUpdate
+            applyRequiredPackIssues(update.requiredPackIssues)
             successLiveData.value = allSources.size
         }.onError {
             errorLiveData.value = "ImportError:${it.localizedMessage}"

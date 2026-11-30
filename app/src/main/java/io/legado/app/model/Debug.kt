@@ -39,12 +39,48 @@ data class CheckSourceSnapshot(
 object Debug {
     private const val MAX_FINISHED_CHECK_SESSIONS = 4
 
+    /** Run-terminating debug states: -1 (failed) and 1000 (completed). */
+    private const val STATE_ERROR = -1
+    private const val STATE_COMPLETED = 1000
+
+    /**
+     * One active debug run. The app's own debuggers (source/RSS editor, debug
+     * WebSocket) take the single [legacy] slot so their mutual exclusion is
+     * unchanged; every MCP client session gets its own run, which lets
+     * independent sessions debug concurrently. The auto task runner registers
+     * no run at all and only emits log lines. Plain log lines are routed
+     * to the runs whose [sourceUrl] matches the logged source; the
+     * completion/failure state of a run is delivered to that run only
+     * (matched by [sessionId]), and a terminal state emitted outside any
+     * debug run (the auto task runner logs its outcome that way) reaches
+     * legacy runs watching the same source only, so neither another
+     * session's nor a task's outcome is delivered to a session still
+     * executing.
+     */
+    private class DebugRun(
+        val id: Long,
+        val owner: Callback,
+        val legacy: Boolean,
+    ) {
+        var sourceUrl: String? = null
+        var sessionId: Long = 0L
+        var startTime: Long = System.currentTimeMillis()
+        val tasks: CompositeCoroutine = CompositeCoroutine()
+    }
+
+    private val debugRuns = LinkedHashMap<Long, DebugRun>()
+    private var nextDebugRunId = 0L
+    private var debugSessionIdCounter = 0L
+
+    /**
+     * Owner of the newest active debug run, or null when no debug is running.
+     * Read-only view for callers that only need "is any debug active" (idle
+     * watchdog, explore JSON logging).
+     */
     @get:Synchronized
-    var callback: Callback? = null
-        private set
-    private var debugSource: String? = null
-    private val tasks: CompositeCoroutine = CompositeCoroutine()
-    private var debugSessionId = 0L
+    val callback: Callback?
+        get() = debugRuns.values.lastOrNull()?.owner
+
     val debugMessageMap = HashMap<String, String>()
     private val debugTimeMap = HashMap<String, Long>()
     private var nextCheckSessionId = 0L
@@ -59,7 +95,6 @@ object Debug {
 
     @SuppressLint("ConstantLocale")
     private val debugTimeFormat = SimpleDateFormat("[mm:ss.SSS]", Locale.getDefault())
-    private var startTime: Long = System.currentTimeMillis()
 
     @Synchronized
     fun log(
@@ -68,23 +103,51 @@ object Debug {
         print: Boolean = true,
         isHtml: Boolean = false,
         showTime: Boolean = true,
-        state: Int = 1
+        state: Int = 1,
+        originSessionId: Long = 0L,
     ) {
         if (BuildConfig.DEBUG) {
             Log.d("sourceDebug", msg)
         }
         //调试信息始终要执行
-        callback?.let {
-            if ((debugSource != sourceUrl || !print)) return
-            var printMsg = msg
-            if (isHtml) {
-                printMsg = HtmlFormatter.format(msg)
+        if (print) {
+            // Snapshot first: a callback may release its own run (e.g. on the
+            // completion state) while it is being notified.
+            // A completion/failure state carries the identity of the run that
+            // produced it ([originSessionId]): it is delivered to that run
+            // only, so another session debugging the same source is neither
+            // finished nor cancelled by this session's outcome. A terminal
+            // state emitted outside any debug run (originSessionId == 0, e.g.
+            // the auto task runner's outcome lines) never reaches an MCP
+            // session run: a completion that run did not produce must not
+            // finish or cancel it. Such a state still reaches the app's own
+            // legacy debuggers watching the same source, matching the
+            // delivery the former single-callback engine gave them. Plain
+            // log lines keep the sourceUrl-shared delivery.
+            val isTerminal = state == STATE_ERROR || state == STATE_COMPLETED
+            val targets = when {
+                isTerminal && originSessionId != 0L ->
+                    debugRuns.values.filter { it.sessionId == originSessionId }
+
+                isTerminal ->
+                    debugRuns.values.filter { it.legacy && it.sourceUrl == sourceUrl }
+
+                else ->
+                    debugRuns.values.filter { it.sourceUrl == sourceUrl }
             }
-            if (showTime) {
-                val time = debugTimeFormat.format(Date(System.currentTimeMillis() - startTime))
-                printMsg = "$time $printMsg"
+            targets.forEach { run ->
+                var printMsg = msg
+                if (isHtml) {
+                    printMsg = HtmlFormatter.format(msg)
+                }
+                if (showTime) {
+                    val time = debugTimeFormat.format(
+                        Date(System.currentTimeMillis() - run.startTime)
+                    )
+                    printMsg = "$time $printMsg"
+                }
+                run.owner.printLog(state, printMsg)
             }
-            it.printLog(state, printMsg)
         }
         if (isChecking && sourceUrl != null && (msg).length < 30) {
             var printMsg = msg
@@ -103,70 +166,144 @@ object Debug {
 
     @Synchronized
     internal fun isDebugging(sourceUrl: String): Boolean {
-        return callback != null && debugSource == sourceUrl
+        return debugRuns.values.any { it.sourceUrl == sourceUrl }
     }
 
+    /**
+     * Legacy admission for the app's own debuggers: one global run at a time,
+     * mutually exclusive with a running source check (unchanged behavior).
+     */
     @Synchronized
     fun tryAcquireCallback(owner: Callback): Boolean {
         if (isChecking) return false
-        val current = callback
-        if (current != null) return current === owner
-        callback = owner
+        val current = debugRuns.values.firstOrNull { it.owner === owner }
+        if (current != null) return true
+        if (debugRuns.isNotEmpty()) return false
+        addDebugRun(owner, legacy = true)
         return true
+    }
+
+    /**
+     * MCP session-scoped admission: a run owned by another MCP session (or an
+     * in-flight source check) does not turn this call away, so different
+     * sessions execute concurrently. The app's legacy debug run still
+     * excludes it.
+     */
+    @Synchronized
+    internal fun tryAcquireSessionCallback(owner: Callback): Boolean {
+        if (debugRuns.values.any { it.legacy }) return false
+        val current = debugRuns.values.firstOrNull { it.owner === owner }
+        if (current != null) return true
+        addDebugRun(owner, legacy = false)
+        return true
+    }
+
+    private fun addDebugRun(owner: Callback, legacy: Boolean): DebugRun {
+        val run = DebugRun(++nextDebugRunId, owner, legacy)
+        debugRuns[run.id] = run
+        return run
     }
 
     @Synchronized
     fun cancelDebug(owner: Callback): Boolean {
-        if (callback !== owner) return false
-        debugSessionId++
-        tasks.clear()
-        debugSource = null
-        callback = null
+        val run = debugRuns.values.firstOrNull { it.owner === owner } ?: return false
+        debugRuns.remove(run.id)
+        run.tasks.clear()
         return true
     }
 
     @Synchronized
     fun log(msg: String?) {
-        log(debugSource, msg ?: "", true)
+        val message = msg ?: ""
+        // Deliver once per active source. Iterating runs and logging each
+        // run's source would fan the line out once per same-source run and
+        // duplicate it in every callback, so collapse the source list first.
+        val sourceUrls = debugRuns.values.mapNotNull { it.sourceUrl }.distinct()
+        sourceUrls.forEach { log(it, message, true) }
     }
 
     @Synchronized
-    private fun beginDebugSession(sourceUrl: String): Long {
-        tasks.clear()
-        debugSessionId++
-        debugSource = sourceUrl
-        startTime = System.currentTimeMillis()
-        return debugSessionId
+    private fun beginDebugSession(sourceUrl: String, owner: Callback?): Long? {
+        val run = if (owner != null) {
+            debugRuns.values.firstOrNull { it.owner === owner }
+        } else {
+            // Legacy callers that did not pass an owner only ever run alone.
+            debugRuns.values.singleOrNull()
+        } ?: return null
+        run.tasks.clear()
+        run.sessionId = ++debugSessionIdCounter
+        run.sourceUrl = sourceUrl
+        run.startTime = System.currentTimeMillis()
+        return run.sessionId
     }
 
     @Synchronized
     fun startSimpleDebug(owner: Callback, sourceUrl: String): Boolean {
         if (!tryAcquireCallback(owner)) return false
-        beginDebugSession(sourceUrl)
-        return true
+        return beginDebugSession(sourceUrl, owner) != null
     }
 
-    private inline fun withActiveDebugSession(sessionId: Long, block: () -> Unit) {
-        synchronized(this) {
-            if (callback != null && debugSessionId == sessionId) {
-                block()
-            }
+    /**
+     * Session-scoped variant used by MCP `eval_js`: unlike [startSimpleDebug]
+     * it admits one run per MCP session, so another session's debug does not
+     * reject this call. The legacy app debug slot still excludes it.
+     */
+    @Synchronized
+    internal fun startSessionDebug(owner: Callback, sourceUrl: String): Boolean {
+        if (!tryAcquireSessionCallback(owner)) return false
+        return beginDebugSession(sourceUrl, owner) != null
+    }
+
+    /**
+     * [startSessionDebug] variant that also hands back the debug session id,
+     * so a caller can address this run's own completion events with
+     * [log]'s `originSessionId` (directed terminal delivery).
+     */
+    @Synchronized
+    internal fun startSessionDebugRun(owner: Callback, sourceUrl: String): Long? {
+        if (!tryAcquireSessionCallback(owner)) return null
+        return beginDebugSession(sourceUrl, owner)
+    }
+
+    private inline fun withActiveDebugSession(sessionId: Long, block: (String) -> Unit) {
+        val sourceUrl = synchronized(this) {
+            debugRuns.values
+                .firstOrNull { it.sessionId == sessionId && it.sourceUrl != null }
+                ?.sourceUrl
+        }
+        if (sourceUrl != null) {
+            block(sourceUrl)
         }
     }
 
     private fun trackDebugTask(sessionId: Long, task: Coroutine<*>) {
-        synchronized(this) {
-            if (callback != null && debugSessionId == sessionId) {
-                tasks.add(task)
+        val accepted = synchronized(this) {
+            val run = debugRuns.values
+                .firstOrNull { it.sessionId == sessionId && it.sourceUrl != null }
+            if (run != null) {
+                run.tasks.add(task)
+                true
             } else {
-                task.cancel()
+                false
             }
+        }
+        if (!accepted) {
+            task.cancel()
         }
     }
 
+    /**
+     * Starts a source check session.
+     *
+     * @param allowConcurrentDebug when true (MCP `check_source`), debug runs
+     * owned by MCP sessions may stay active; the check is still exclusive with
+     * the app's own legacy debug run and with another check.
+     */
     @Synchronized
-    fun tryStartCheckSession(): Long? {
-        if (callback != null || isChecking) return null
+    fun tryStartCheckSession(allowConcurrentDebug: Boolean = false): Long? {
+        if (isChecking) return null
+        if (!allowConcurrentDebug && debugRuns.isNotEmpty()) return null
+        if (allowConcurrentDebug && debugRuns.values.any { it.legacy }) return null
         val sessionId = ++nextCheckSessionId
         activeCheckSessionId = sessionId
         startedCheckSessionId = null
@@ -246,7 +383,7 @@ object Debug {
 
     @Synchronized
     fun startChecking(sessionId: Long, source: BookSource) {
-        if (!isChecking || activeCheckSessionId != sessionId || callback != null) return
+        if (!isChecking || activeCheckSessionId != sessionId) return
         debugTimeMap[source.bookSourceUrl] = System.currentTimeMillis()
         debugMessageMap[source.bookSourceUrl] = "${debugTimeFormat.format(Date(0))} 开始校验"
     }
@@ -315,81 +452,115 @@ object Debug {
     }
 
     suspend fun startDebug(scope: CoroutineScope, rssSource: RssSource) {
-        val sessionId = beginDebugSession(rssSource.sourceUrl)
-        withActiveDebugSession(sessionId) {
-            log(debugSource, "︾开始解析")
+        val sessionId = beginDebugSession(rssSource.sourceUrl, scope as? Callback) ?: return
+        withActiveDebugSession(sessionId) { sourceUrl ->
+            log(sourceUrl, "︾开始解析")
         }
         val sort = rssSource.sortUrls().firstOrNull() ?: ("" to rssSource.sourceUrl)
         val articles = Rss.getArticles(scope, sort.first, sort.second, rssSource, 1)
             .onSuccess {
-                withActiveDebugSession(sessionId) {
+                withActiveDebugSession(sessionId) { sourceUrl ->
                     if (it.first.isEmpty()) {
-                        log(debugSource, "⇒列表页解析成功，为空")
-                        log(debugSource, "︽解析完成", state = 1000)
+                        log(sourceUrl, "⇒列表页解析成功，为空")
+                        log(sourceUrl, "︽解析完成", state = 1000, originSessionId = sessionId)
                     } else {
                         val ruleContent = rssSource.ruleContent
                         if (!rssSource.ruleArticles.isNullOrBlank() && rssSource.ruleDescription.isNullOrBlank()) {
-                            log(debugSource, "︽列表页解析完成")
-                            log(debugSource, showTime = false)
+                            log(sourceUrl, "︽列表页解析完成")
+                            log(sourceUrl, showTime = false)
                             if (ruleContent.isNullOrEmpty()) {
-                                log(debugSource, "⇒内容规则为空，默认获取整个网页", state = 1000)
+                                log(
+                                    sourceUrl,
+                                    "⇒内容规则为空，默认获取整个网页",
+                                    state = 1000,
+                                    originSessionId = sessionId,
+                                )
                             } else {
-                                rssContentDebug(scope, it.first[0], ruleContent, rssSource, sessionId)
+                                rssContentDebug(
+                                    scope,
+                                    it.first[0],
+                                    ruleContent,
+                                    rssSource,
+                                    sourceUrl,
+                                    sessionId,
+                                )
                             }
                         } else {
-                            log(debugSource, "⇒存在描述规则，不解析内容页")
-                            log(debugSource, "︽解析完成", state = 1000)
+                            log(sourceUrl, "⇒存在描述规则，不解析内容页")
+                            log(
+                                sourceUrl,
+                                "︽解析完成",
+                                state = 1000,
+                                originSessionId = sessionId,
+                            )
                         }
                     }
                 }
             }
             .onError {
-                withActiveDebugSession(sessionId) {
-                    log(debugSource, it.stackTraceStr, state = -1)
+                withActiveDebugSession(sessionId) { sourceUrl ->
+                    log(
+                        sourceUrl,
+                        it.stackTraceStr,
+                        state = -1,
+                        originSessionId = sessionId,
+                    )
                 }
             }
         trackDebugTask(sessionId, articles)
     }
 
     fun startDebug(scope: CoroutineScope, rssSource: RssSource, key: String) {
-        val sessionId = beginDebugSession(rssSource.sourceUrl)
-        withActiveDebugSession(sessionId) {
+        val sessionId = beginDebugSession(rssSource.sourceUrl, scope as? Callback) ?: return
+        withActiveDebugSession(sessionId) { sourceUrl ->
             when {
                 key.contains("::") -> {
                     val name = key.substringBefore("::")
                     val url = key.substringAfter("::")
-                    log(debugSource, "⇒开始访问分类页:$url")
-                    log(debugSource, "︾开始解析分类页")
-                    sortDebug(scope, rssSource, name, url, sessionId = sessionId)
+                    log(sourceUrl, "⇒开始访问分类页:$url")
+                    log(sourceUrl, "︾开始解析分类页")
+                    sortDebug(scope, rssSource, name, url, sourceUrl, sessionId = sessionId)
                 }
 
                 key.isAbsUrl() -> {
                     val ruleContent = rssSource.ruleContent
                     if (!rssSource.ruleArticles.isNullOrBlank() && rssSource.ruleDescription.isNullOrBlank()) {
                         if (ruleContent.isNullOrEmpty()) {
-                            log(debugSource, "⇒内容规则为空，默认获取整个网页", state = 1000)
+                            log(
+                                sourceUrl,
+                                "⇒内容规则为空，默认获取整个网页",
+                                state = 1000,
+                                originSessionId = sessionId,
+                            )
                         } else {
                             val rssArticle = RssArticle()
                             rssArticle.origin = rssSource.sourceUrl
                             rssArticle.link = key
-                            log(debugSource, "⇒开始访问内容页:$key")
-                            rssContentDebug(scope, rssArticle, ruleContent, rssSource, sessionId)
+                            log(sourceUrl, "⇒开始访问内容页:$key")
+                            rssContentDebug(
+                                scope,
+                                rssArticle,
+                                ruleContent,
+                                rssSource,
+                                sourceUrl,
+                                sessionId,
+                            )
                         }
                     } else {
-                        log(debugSource, "⇒存在描述规则，不解析内容页")
-                        log(debugSource, "︽解析完成", state = 1000)
+                        log(sourceUrl, "⇒存在描述规则，不解析内容页")
+                        log(sourceUrl, "︽解析完成", state = 1000, originSessionId = sessionId)
                     }
                 }
 
                 else -> {
                     val searchUrl = rssSource.searchUrl
                     if (searchUrl.isNullOrEmpty()) {
-                        log(debugSource, "⇒搜索URL为空", state = -1)
+                        log(sourceUrl, "⇒搜索URL为空", state = -1, originSessionId = sessionId)
                         return@withActiveDebugSession
                     }
-                    log(debugSource, "⇒开始搜索关键字:$key")
-                    log(debugSource, "︾开始解析搜索页")
-                    sortDebug(scope, rssSource, "搜索", searchUrl, key, sessionId)
+                    log(sourceUrl, "⇒开始搜索关键字:$key")
+                    log(sourceUrl, "︾开始解析搜索页")
+                    sortDebug(scope, rssSource, "搜索", searchUrl, sourceUrl, key, sessionId)
                 }
             }
         }
@@ -400,35 +571,63 @@ object Debug {
         rssSource: RssSource,
         name: String,
         url: String,
+        sourceUrl: String,
         key: String? = null,
         sessionId: Long,
     ) {
         val articles = Rss.getArticles(scope, name, url, rssSource, 1, key)
             .onSuccess {
-                withActiveDebugSession(sessionId) {
+                withActiveDebugSession(sessionId) { activeSourceUrl ->
                     if (it.first.isEmpty()) {
-                        log(debugSource, "⇒列表页解析成功，为空")
-                        log(debugSource, "︽解析完成", state = 1000)
+                        log(activeSourceUrl, "⇒列表页解析成功，为空")
+                        log(
+                            activeSourceUrl,
+                            "︽解析完成",
+                            state = 1000,
+                            originSessionId = sessionId,
+                        )
                     } else {
                         val ruleContent = rssSource.ruleContent
                         if (!rssSource.ruleArticles.isNullOrBlank() && rssSource.ruleDescription.isNullOrBlank()) {
-                            log(debugSource, "︽列表页解析完成")
-                            log(debugSource, showTime = false)
+                            log(activeSourceUrl, "︽列表页解析完成")
+                            log(activeSourceUrl, showTime = false)
                             if (ruleContent.isNullOrEmpty()) {
-                                log(debugSource, "⇒内容规则为空，默认获取整个网页", state = 1000)
+                                log(
+                                    activeSourceUrl,
+                                    "⇒内容规则为空，默认获取整个网页",
+                                    state = 1000,
+                                    originSessionId = sessionId,
+                                )
                             } else {
-                                rssContentDebug(scope, it.first[0], ruleContent, rssSource, sessionId)
+                                rssContentDebug(
+                                    scope,
+                                    it.first[0],
+                                    ruleContent,
+                                    rssSource,
+                                    activeSourceUrl,
+                                    sessionId,
+                                )
                             }
                         } else {
-                            log(debugSource, "⇒存在描述规则，不解析内容页")
-                            log(debugSource, "︽解析完成", state = 1000)
+                            log(activeSourceUrl, "⇒存在描述规则，不解析内容页")
+                            log(
+                                activeSourceUrl,
+                                "︽解析完成",
+                                state = 1000,
+                                originSessionId = sessionId,
+                            )
                         }
                     }
                 }
             }
             .onError {
-                withActiveDebugSession(sessionId) {
-                    log(debugSource, it.stackTraceStr, state = -1)
+                withActiveDebugSession(sessionId) { activeSourceUrl ->
+                    log(
+                        activeSourceUrl,
+                        it.stackTraceStr,
+                        state = -1,
+                        originSessionId = sessionId,
+                    )
                 }
             }
         trackDebugTask(sessionId, articles)
@@ -439,40 +638,59 @@ object Debug {
         rssArticle: RssArticle,
         ruleContent: String,
         rssSource: RssSource,
+        sourceUrl: String,
         sessionId: Long,
     ) {
-        log(debugSource, "︾开始解析内容页")
+        log(sourceUrl, "︾开始解析内容页")
         val content = Rss.getContent(scope, rssArticle, ruleContent, rssSource)
             .onSuccess {
-                withActiveDebugSession(sessionId) {
-                    log(debugSource, it)
-                    log(debugSource, "︽内容页解析完成", state = 1000)
+                withActiveDebugSession(sessionId) { activeSourceUrl ->
+                    log(activeSourceUrl, it)
+                    log(
+                        activeSourceUrl,
+                        "︽内容页解析完成",
+                        state = 1000,
+                        originSessionId = sessionId,
+                    )
                 }
             }
             .onError {
-                withActiveDebugSession(sessionId) {
-                    log(debugSource, it.stackTraceStr, state = -1)
+                withActiveDebugSession(sessionId) { activeSourceUrl ->
+                    log(
+                        activeSourceUrl,
+                        it.stackTraceStr,
+                        state = -1,
+                        originSessionId = sessionId,
+                    )
                 }
             }
         trackDebugTask(sessionId, content)
     }
 
-    fun startDebug(scope: CoroutineScope, bookSource: BookSource, key: String) {
-        val sessionId = beginDebugSession(bookSource.bookSourceUrl)
-        withActiveDebugSession(sessionId) {
+    fun startDebug(
+        scope: CoroutineScope,
+        bookSource: BookSource,
+        key: String,
+        owner: Callback? = null,
+    ) {
+        val sessionId = beginDebugSession(
+            bookSource.bookSourceUrl,
+            owner ?: scope as? Callback,
+        ) ?: return
+        withActiveDebugSession(sessionId) { sourceUrl ->
             when {
                 key.isAbsUrl() -> {
                     val book = Book()
                     book.origin = bookSource.bookSourceUrl
                     book.bookUrl = key
-                    log(debugSource, "⇒开始访问详情页:$key")
-                    infoDebug(scope, bookSource, book, sessionId)
+                    log(sourceUrl, "⇒开始访问详情页:$key")
+                    infoDebug(scope, bookSource, book, sourceUrl, sessionId)
                 }
 
                 key.contains("::") -> {
                     val url = key.substringAfter("::")
-                    log(debugSource, "⇒开始访问发现页:$url")
-                    exploreDebug(scope, bookSource, url, sessionId)
+                    log(sourceUrl, "⇒开始访问发现页:$url")
+                    exploreDebug(scope, bookSource, url, sourceUrl, sessionId)
                 }
 
                 key.startsWith("++") -> {
@@ -480,120 +698,203 @@ object Debug {
                     val book = Book()
                     book.origin = bookSource.bookSourceUrl
                     book.tocUrl = url
-                    log(debugSource, "⇒开始访目录页:$url")
-                    tocDebug(scope, bookSource, book, sessionId)
+                    log(sourceUrl, "⇒开始访目录页:$url")
+                    tocDebug(scope, bookSource, book, sourceUrl, sessionId)
                 }
 
                 key.startsWith("--") -> {
                     val url = key.substring(2)
                     val book = Book()
                     book.origin = bookSource.bookSourceUrl
-                    log(debugSource, "⇒开始访正文页:$url")
+                    log(sourceUrl, "⇒开始访正文页:$url")
                     val chapter = BookChapter()
                     chapter.title = "调试"
                     chapter.url = url
-                    contentDebug(scope, bookSource, book, chapter, null, sessionId)
+                    contentDebug(scope, bookSource, book, chapter, null, sourceUrl, sessionId)
                 }
 
                 else -> {
-                    log(debugSource, "⇒开始搜索关键字:$key")
-                    searchDebug(scope, bookSource, key, sessionId)
+                    log(sourceUrl, "⇒开始搜索关键字:$key")
+                    searchDebug(scope, bookSource, key, sourceUrl, sessionId)
                 }
             }
         }
     }
 
-    private fun exploreDebug(scope: CoroutineScope, bookSource: BookSource, url: String, sessionId: Long) {
-        log(debugSource, "︾开始解析发现页")
+    private fun exploreDebug(
+        scope: CoroutineScope,
+        bookSource: BookSource,
+        url: String,
+        sourceUrl: String,
+        sessionId: Long,
+    ) {
+        log(sourceUrl, "︾开始解析发现页")
         val explore = WebBook.exploreBook(scope, bookSource, url, 1)
             .onSuccess { exploreBooks ->
-                withActiveDebugSession(sessionId) {
+                withActiveDebugSession(sessionId) { activeSourceUrl ->
                     if (exploreBooks.isNotEmpty()) {
-                        log(debugSource, "︽发现页解析完成")
-                        log(debugSource, showTime = false)
-                        infoDebug(scope, bookSource, exploreBooks[0].toBook(), sessionId)
+                        log(activeSourceUrl, "︽发现页解析完成")
+                        log(activeSourceUrl, showTime = false)
+                        infoDebug(
+                            scope,
+                            bookSource,
+                            exploreBooks[0].toBook(),
+                            activeSourceUrl,
+                            sessionId,
+                        )
                     } else {
-                        log(debugSource, "︽未获取到书籍", state = -1)
+                        log(
+                            activeSourceUrl,
+                            "︽未获取到书籍",
+                            state = -1,
+                            originSessionId = sessionId,
+                        )
                     }
                 }
             }
             .onError {
-                withActiveDebugSession(sessionId) {
-                    log(debugSource, it.stackTraceStr, state = -1)
+                withActiveDebugSession(sessionId) { activeSourceUrl ->
+                    log(
+                        activeSourceUrl,
+                        it.stackTraceStr,
+                        state = -1,
+                        originSessionId = sessionId,
+                    )
                 }
             }
         trackDebugTask(sessionId, explore)
     }
 
-    private fun searchDebug(scope: CoroutineScope, bookSource: BookSource, key: String, sessionId: Long) {
-        log(debugSource, "︾开始解析搜索页")
+    private fun searchDebug(
+        scope: CoroutineScope,
+        bookSource: BookSource,
+        key: String,
+        sourceUrl: String,
+        sessionId: Long,
+    ) {
+        log(sourceUrl, "︾开始解析搜索页")
         val search = WebBook.searchBook(scope, bookSource, key, 1)
             .onSuccess { searchBooks ->
-                withActiveDebugSession(sessionId) {
+                withActiveDebugSession(sessionId) { activeSourceUrl ->
                     if (searchBooks.isNotEmpty()) {
-                        log(debugSource, "︽搜索页解析完成")
-                        log(debugSource, showTime = false)
-                        infoDebug(scope, bookSource, searchBooks[0].toBook(), sessionId)
+                        log(activeSourceUrl, "︽搜索页解析完成")
+                        log(activeSourceUrl, showTime = false)
+                        infoDebug(
+                            scope,
+                            bookSource,
+                            searchBooks[0].toBook(),
+                            activeSourceUrl,
+                            sessionId,
+                        )
                     } else {
-                        log(debugSource, "︽未获取到书籍", state = -1)
+                        log(
+                            activeSourceUrl,
+                            "︽未获取到书籍",
+                            state = -1,
+                            originSessionId = sessionId,
+                        )
                     }
                 }
             }
             .onError {
-                withActiveDebugSession(sessionId) {
-                    log(debugSource, it.stackTraceStr, state = -1)
+                withActiveDebugSession(sessionId) { activeSourceUrl ->
+                    log(
+                        activeSourceUrl,
+                        it.stackTraceStr,
+                        state = -1,
+                        originSessionId = sessionId,
+                    )
                 }
             }
         trackDebugTask(sessionId, search)
     }
 
-    private fun infoDebug(scope: CoroutineScope, bookSource: BookSource, book: Book, sessionId: Long) {
+    private fun infoDebug(
+        scope: CoroutineScope,
+        bookSource: BookSource,
+        book: Book,
+        sourceUrl: String,
+        sessionId: Long,
+    ) {
         if (book.tocUrl.isNotBlank()) {
-            log(debugSource, "≡已获取目录链接,跳过详情页")
-            log(debugSource, showTime = false)
-            tocDebug(scope, bookSource, book, sessionId)
+            log(sourceUrl, "≡已获取目录链接,跳过详情页")
+            log(sourceUrl, showTime = false)
+            tocDebug(scope, bookSource, book, sourceUrl, sessionId)
             return
         }
-        log(debugSource, "︾开始解析详情页")
+        log(sourceUrl, "︾开始解析详情页")
         val info = WebBook.getBookInfo(scope, bookSource, book)
             .onSuccess {
-                withActiveDebugSession(sessionId) {
-                    log(debugSource, "︽详情页解析完成")
-                    log(debugSource, showTime = false)
+                withActiveDebugSession(sessionId) { activeSourceUrl ->
+                    log(activeSourceUrl, "︽详情页解析完成")
+                    log(activeSourceUrl, showTime = false)
                     if (!book.isWebFile) {
-                        tocDebug(scope, bookSource, book, sessionId)
+                        tocDebug(scope, bookSource, book, activeSourceUrl, sessionId)
                     } else {
-                        log(debugSource, "≡文件类书源跳过解析目录", state = 1000)
+                        log(
+                            activeSourceUrl,
+                            "≡文件类书源跳过解析目录",
+                            state = 1000,
+                            originSessionId = sessionId,
+                        )
                     }
                 }
             }
             .onError {
-                withActiveDebugSession(sessionId) {
-                    log(debugSource, it.stackTraceStr, state = -1)
+                withActiveDebugSession(sessionId) { activeSourceUrl ->
+                    log(
+                        activeSourceUrl,
+                        it.stackTraceStr,
+                        state = -1,
+                        originSessionId = sessionId,
+                    )
                 }
             }
         trackDebugTask(sessionId, info)
     }
 
-    private fun tocDebug(scope: CoroutineScope, bookSource: BookSource, book: Book, sessionId: Long) {
-        log(debugSource, "︾开始解析目录页")
+    private fun tocDebug(
+        scope: CoroutineScope,
+        bookSource: BookSource,
+        book: Book,
+        sourceUrl: String,
+        sessionId: Long,
+    ) {
+        log(sourceUrl, "︾开始解析目录页")
         val chapterList = WebBook.getChapterList(scope, bookSource, book)
             .onSuccess { chapters ->
-                withActiveDebugSession(sessionId) {
-                    log(debugSource, "︽目录页解析完成")
-                    log(debugSource, showTime = false)
+                withActiveDebugSession(sessionId) { activeSourceUrl ->
+                    log(activeSourceUrl, "︽目录页解析完成")
+                    log(activeSourceUrl, showTime = false)
                     val toc = chapters.filter { !(it.isVolume && it.url.startsWith(it.title)) }
                     if (toc.isEmpty()) {
-                        log(debugSource, "≡没有正文章节", state = -1)
+                        log(
+                            activeSourceUrl,
+                            "≡没有正文章节", state = -1,
+                            originSessionId = sessionId,
+                        )
                     } else {
                         val nextChapterUrl = toc.getOrNull(1)?.url ?: toc.first().url
-                        contentDebug(scope, bookSource, book, toc.first(), nextChapterUrl, sessionId)
+                        contentDebug(
+                            scope,
+                            bookSource,
+                            book,
+                            toc.first(),
+                            nextChapterUrl,
+                            activeSourceUrl,
+                            sessionId,
+                        )
                     }
                 }
             }
             .onError {
-                withActiveDebugSession(sessionId) {
-                    log(debugSource, it.stackTraceStr, state = -1)
+                withActiveDebugSession(sessionId) { activeSourceUrl ->
+                    log(
+                        activeSourceUrl,
+                        it.stackTraceStr,
+                        state = -1,
+                        originSessionId = sessionId,
+                    )
                 }
             }
         trackDebugTask(sessionId, chapterList)
@@ -605,9 +906,10 @@ object Debug {
         book: Book,
         bookChapter: BookChapter,
         nextChapterUrl: String?,
+        sourceUrl: String,
         sessionId: Long,
     ) {
-        log(debugSource, "︾开始解析正文页")
+        log(sourceUrl, "︾开始解析正文页")
         val content = WebBook.getContent(
             scope = scope,
             bookSource = bookSource,
@@ -616,12 +918,22 @@ object Debug {
             nextChapterUrl = nextChapterUrl,
             needSave = false
         ).onSuccess {
-            withActiveDebugSession(sessionId) {
-                log(debugSource, "︽正文页解析完成", state = 1000)
+            withActiveDebugSession(sessionId) { activeSourceUrl ->
+                log(
+                    activeSourceUrl,
+                    "︽正文页解析完成",
+                    state = 1000,
+                    originSessionId = sessionId,
+                )
             }
         }.onError {
-            withActiveDebugSession(sessionId) {
-                log(debugSource, it.stackTraceStr, state = -1)
+            withActiveDebugSession(sessionId) { activeSourceUrl ->
+                log(
+                    activeSourceUrl,
+                    it.stackTraceStr,
+                    state = -1,
+                    originSessionId = sessionId,
+                )
             }
         }
         trackDebugTask(sessionId, content)

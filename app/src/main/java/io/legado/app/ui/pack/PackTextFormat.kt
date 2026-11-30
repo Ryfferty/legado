@@ -135,6 +135,24 @@ object PackTextFormat {
                     )
                 )
             }
+            if (manifest.ttsEngines.isNotEmpty()) {
+                appendLine(
+                    label(
+                        context,
+                        R.string.pack_field_tts_engines,
+                        manifest.ttsEngines.joinToString(", ") { "${it.name} -> ${it.command}" },
+                    )
+                )
+            }
+            if (manifest.hooks.isNotEmpty()) {
+                appendLine(
+                    label(
+                        context,
+                        R.string.pack_field_hooks,
+                        manifest.hooks.joinToString(", ") { "${it.name} -> ${it.command}" },
+                    )
+                )
+            }
         }
     }
 

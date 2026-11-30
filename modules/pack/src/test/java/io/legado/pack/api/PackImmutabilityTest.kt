@@ -5,6 +5,7 @@ import io.legado.pack.registry.PackRegistration
 import io.legado.pack.registry.PackRegistrationSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -36,13 +37,19 @@ class PackImmutabilityTest {
 
     @Test
     fun `manifest copies every collection`() {
-        val source = TestPacks.parseValid(TestPacks.manifestJson())
+        val source = TestPacks.parseValid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","TTS"]""",
+                ttsEngines = """[{"name":"local","command":"hello"}]""",
+            ),
+        )
         val components = source.components.toMutableList()
         val commands = source.commands.toMutableList()
         val capabilities = source.capabilities.toMutableSet()
         val tools = source.mcpTools.toMutableList()
         val routes = source.apiRoutes.toMutableList()
         val selfTests = source.selfTests.toMutableList()
+        val ttsEngines = source.ttsEngines.toMutableList()
 
         val copy = PackManifest(
             schemaVersion = source.schemaVersion,
@@ -60,6 +67,7 @@ class PackImmutabilityTest {
             mcpTools = tools,
             apiRoutes = routes,
             selfTests = selfTests,
+            ttsEngines = ttsEngines,
         )
 
         components.clear()
@@ -68,9 +76,11 @@ class PackImmutabilityTest {
         tools.clear()
         routes.clear()
         selfTests.clear()
+        ttsEngines.clear()
 
         assertEquals(1, copy.components.size)
         assertEquals(1, copy.commands.size)
+        assertEquals(1, copy.ttsEngines.size)
         assertTrue(copy.capabilities.isNotEmpty())
         assertThrows(UnsupportedOperationException::class.java) {
             (copy.components as MutableList<ComponentSpec>).clear()
@@ -80,6 +90,61 @@ class PackImmutabilityTest {
             (copy.capabilities as MutableSet<PackCapability>).clear()
             Unit
         }
+        assertThrows(UnsupportedOperationException::class.java) {
+            (copy.ttsEngines as MutableList<TtsEngineSpec>).clear()
+            Unit
+        }
+    }
+
+    @Test
+    fun `pack ui copies its input collections`() {
+        val buttons = mutableListOf(PackUiSpec.Button("btn-open", "打开", "hello"))
+        val icons = mutableListOf(PackUiSpec.Icon("icon-main", RelativePath.require("icons/main.png")))
+        val bars = mutableListOf(PackUiSpec.Bar("bar-find", "发现", "hello"))
+        val pages = mutableListOf(PackUiSpec.Page("page-form", "表单", command = "hello"))
+
+        val ui = PackUi(buttons = buttons, icons = icons, bars = bars, pages = pages)
+
+        buttons.clear()
+        icons.clear()
+        bars.clear()
+        pages.clear()
+
+        assertEquals(1, ui.buttons.size)
+        assertEquals(1, ui.icons.size)
+        assertEquals(1, ui.bars.size)
+        assertEquals(1, ui.pages.size)
+        assertThrows(UnsupportedOperationException::class.java) {
+            (ui.buttons as MutableList<PackUiSpec.Button>).clear()
+            Unit
+        }
+        assertThrows(UnsupportedOperationException::class.java) {
+            (ui.pages as MutableList<PackUiSpec.Page>).clear()
+            Unit
+        }
+    }
+
+    @Test
+    fun `manifest copy and equality carry the ui section`() {
+        val withUi = TestPacks.parseValid(
+            TestPacks.manifestJson(
+                capabilities = TestPacks.UI_CAPABILITIES,
+                ui = TestPacks.uiJson(
+                    buttons = """[{"id":"btn-open","title":"打开","command":"hello"}]""",
+                ),
+            ),
+        )
+        val withoutUi = TestPacks.parseValid(
+            TestPacks.manifestJson(capabilities = TestPacks.UI_CAPABILITIES),
+        )
+
+        assertEquals(withUi, withUi.copy())
+        assertEquals(withUi.ui, withUi.copy().ui)
+        // The manager re-verifies staged manifests through manifest equality;
+        // a ui-only difference must not compare equal.
+        assertNotEquals(withoutUi, withUi)
+        assertNotEquals(withUi, withoutUi)
+        assertEquals(withoutUi, withoutUi.copy())
     }
 
     @Test

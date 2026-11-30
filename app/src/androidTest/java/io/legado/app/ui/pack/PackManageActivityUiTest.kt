@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
 import androidx.core.content.FileProvider
+import androidx.fragment.app.DialogFragment
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
@@ -63,18 +64,39 @@ class PackManageActivityUiTest {
 
     @Before
     fun setUp() {
+        // 测试顺序无关: 上一次运行/上一个用例失败可能留下已装包或失败导入的
+        // 暂存骨架(如 uitest.tools 未确认的 network=open 导入), 先清干净再开始。
+        cleanTestPacks()
         directory.mkdirs()
     }
 
     @After
     fun tearDown() {
-        // 撤销本用例注册的 mock 包, 避免污染宿主
+        try {
+            cleanTestPacks()
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    /**
+     * 撤销本类可能创建的 mock 包与失败导入暂存骨架, 避免污染宿主。
+     *
+     * 先按注册表清掉所有 `uitest.*` 已装包, 再按本类显式 id 调
+     * [PackTestState.uninstall]: 导入确认对话框未确认或提交失败时,
+     * 该 id 没有注册记录, `PackHost.manager.list()` 看不到它, 但
+     * `files/packs/uitest.tools/.staging/...` 骨架会按 TTL 保留
+     * (本轮 2026-11-30 基线判别里遗留的正是它)。uninstall 对
+     * 无记录但目录存在的 id 会走 orphan 分支删除目录。
+     * `uitest.bad` 只在校验失败时出现, 从未注册, 同样按 id 兜底。
+     */
+    private fun cleanTestPacks() {
         runBlocking {
             PackHost.manager.list()
                 .filter { it.manifest.id.value.startsWith("uitest.") }
                 .forEach { PackHost.manager.uninstall(it.ref.id) }
         }
-        directory.deleteRecursively()
+        PackTestState.uninstall("uitest.hello", "uitest.tools", "uitest.bad")
     }
 
     private val singleFilePack = """
@@ -232,6 +254,9 @@ class PackManageActivityUiTest {
                     .check(matches(isDisplayed()))
                 assertEquals(0, PackHost.manager.list().count { it.manifest.id.value == "uitest.tools" })
                 screenshot("pack-open-network-blocked")
+                // 该用例刻意停在"未同意 network=open"的确认框上, 显式关闭,
+                // 不把对话框留给 Activity 销毁路径或下一个用例。
+                closeOpenDialogs(scenario)
             }
         } finally {
             instrumentation.removeMonitor(monitor)
@@ -334,6 +359,8 @@ class PackManageActivityUiTest {
                 ).inRoot(isDialog()).perform(click())
                 await { !PackHost.isPackWriteToolEnabled(packId, "uitest_write") }
                 screenshot("pack-write-tool-grants")
+                // 管理对话框仍开着: 显式关闭, 不让窗口状态跨用例残留。
+                closeOpenDialogs(scenario)
             }
         } finally {
             instrumentation.removeMonitor(monitor)
@@ -413,6 +440,8 @@ class PackManageActivityUiTest {
                         ?.manifest?.versionCode
                 )
                 screenshot("pack-upgrade-permission-diff")
+                // 第二次导入的确认框保持未确认状态, 显式关闭, 不在卸载后留下窗口。
+                closeOpenDialogs(scenario)
             }
         } finally {
             instrumentation.removeMonitor(monitor)
@@ -473,6 +502,20 @@ class PackManageActivityUiTest {
         val deadline = SystemClock.uptimeMillis() + 20000
         while (!condition() && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(50)
         assertTrue("扩展包管理界面未达到预期状态", condition())
+        instrumentation.waitForIdleSync()
+    }
+
+    /**
+     * 显式关闭本用例打开的对话框(导入确认/写工具授权), 不依赖用例结束时
+     * Activity 销毁的被动清理; 对话框窗口若跨用例存活会抢焦点, 让后续
+     * Espresso 断言只在 dialog 根里找视图(RootViewWithoutFocus 类问题)。
+     */
+    private fun closeOpenDialogs(scenario: ActivityScenario<PackManageActivity>) {
+        scenario.onActivity { activity ->
+            activity.supportFragmentManager.fragments
+                .filterIsInstance<DialogFragment>()
+                .forEach { it.dismissAllowingStateLoss() }
+        }
         instrumentation.waitForIdleSync()
     }
 

@@ -7,8 +7,10 @@ import io.legado.pack.api.NativeAbi
 import io.legado.pack.api.NativeLoadMode
 import io.legado.pack.api.NetworkPolicy
 import io.legado.pack.api.PackArchiveSpec
+import io.legado.pack.api.PackCapability
 import io.legado.pack.api.PackErrorCode
 import io.legado.pack.api.PackId
+import io.legado.pack.api.PackUiKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -357,5 +359,388 @@ class PackManifestParserTest {
         assertTrue(
             TestPacks.parseInvalid("[]").any { it.code == PackErrorCode.MANIFEST_INVALID },
         )
+    }
+
+    @Test
+    fun `tts engines parse with their capability`() {
+        val manifest = TestPacks.parseValid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","TTS"]""",
+                ttsEngines = """[{
+                    "name":"local",
+                    "command":"hello",
+                    "description":"Local synthesis"
+                }]""",
+            ),
+        )
+
+        val engine = manifest.ttsEngines.single()
+        assertEquals("local", engine.name)
+        assertEquals("hello", engine.command)
+        assertEquals("Local synthesis", engine.description)
+        assertTrue(PackCapability.TTS in manifest.capabilities)
+    }
+
+    @Test
+    fun `tts engines require the tts capability`() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                ttsEngines = """[{"name":"local","command":"hello"}]""",
+            ),
+        )
+
+        assertTrue(
+            diagnostics.any {
+                it.path == "$.capabilities" && it.message.contains("TTS")
+            },
+        )
+    }
+
+    @Test
+    fun `tts engine command must exist`() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","TTS"]""",
+                ttsEngines = """[{"name":"local","command":"ghost"}]""",
+            ),
+        )
+
+        assertTrue(
+            diagnostics.any {
+                it.path == "$.ttsEngines[0].command" && it.message.contains("missing command")
+            },
+        )
+    }
+
+    @Test
+    fun `duplicate tts engine names and unknown fields are rejected`() {
+        val duplicate = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","TTS"]""",
+                ttsEngines = """[
+                    {"name":"local","command":"hello"},
+                    {"name":"local","command":"hello"}
+                ]""",
+            ),
+        )
+        assertTrue(
+            duplicate.any {
+                it.path == "$.ttsEngines[1].name" && it.message.contains("duplicate TTS engine")
+            },
+        )
+
+        val unknown = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","TTS"]""",
+                ttsEngines = """[{"name":"local","command":"hello","voice":"x"}]""",
+            ),
+        )
+        assertTrue(unknown.any { it.path == "$.ttsEngines[0].voice" })
+    }
+
+    @Test
+    fun `invalid tts engine name is rejected`() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","TTS"]""",
+                ttsEngines = """[{"name":"Local Engine","command":"hello"}]""",
+            ),
+        )
+
+        assertTrue(diagnostics.any { it.path == "$.ttsEngines[0].name" })
+    }
+
+    @Test
+    fun `hooks parse with their capability and enter the permission set`() {
+        val manifest = TestPacks.parseValid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","CONTENT_HOOK"]""",
+                extra = """"hooks":[{
+                    "name":"purify",
+                    "command":"hello",
+                    "description":"Chapter body cleanup"
+                }]""",
+            ),
+        )
+
+        val hook = manifest.hooks.single()
+        assertEquals("purify", hook.name)
+        assertEquals("hello", hook.command)
+        assertEquals("Chapter body cleanup", hook.description)
+        assertTrue(PackCapability.CONTENT_HOOK in manifest.capabilities)
+        assertEquals(setOf("purify:hello"), manifest.permissions.contentHooks)
+    }
+
+    @Test
+    fun `hooks require the content hook capability`() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                extra = """"hooks":[{"name":"purify","command":"hello"}]""",
+            ),
+        )
+
+        assertTrue(
+            diagnostics.any {
+                it.path == "$.capabilities" && it.message.contains("CONTENT_HOOK")
+            },
+        )
+    }
+
+    @Test
+    fun `hook command must exist`() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","CONTENT_HOOK"]""",
+                extra = """"hooks":[{"name":"purify","command":"ghost"}]""",
+            ),
+        )
+
+        assertTrue(
+            diagnostics.any {
+                it.path == "$.hooks[0].command" && it.message.contains("missing command")
+            },
+        )
+    }
+
+    @Test
+    fun `duplicate hook names and unknown fields are rejected`() {
+        val duplicate = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","CONTENT_HOOK"]""",
+                extra = """"hooks":[
+                    {"name":"purify","command":"hello"},
+                    {"name":"purify","command":"hello"}
+                ]""",
+            ),
+        )
+        assertTrue(
+            duplicate.any {
+                it.path == "$.hooks[1].name" && it.message.contains("duplicate content hook")
+            },
+        )
+
+        val unknown = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","CONTENT_HOOK"]""",
+                extra = """"hooks":[{"name":"purify","command":"hello","point":"chapter"}]""",
+            ),
+        )
+        assertTrue(unknown.any { it.path == "$.hooks[0].point" })
+
+        val notArray = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","CONTENT_HOOK"]""",
+                extra = """"hooks":{"name":"purify"}""",
+            ),
+        )
+        assertTrue(notArray.any { it.path == "$.hooks" })
+    }
+
+    @Test
+    fun `hook count is capped at the declared limit`() {
+        val entries = (1..9).joinToString(",") { index ->
+            """{"name":"purify-$index","command":"hello"}"""
+        }
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","CONTENT_HOOK"]""",
+                extra = """"hooks":[$entries]""",
+            ),
+        )
+
+        assertTrue(
+            diagnostics.any {
+                it.path == "$.hooks" && it.message.contains("at most")
+            },
+        )
+    }
+
+    @Test
+    fun `invalid hook name is rejected`() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS","CONTENT_HOOK"]""",
+                extra = """"hooks":[{"name":"Purify","command":"hello"}]""",
+            ),
+        )
+
+        assertTrue(diagnostics.any { it.path == "$.hooks[0].name" })
+    }
+
+    @Test
+    fun `ui section parses buttons icons bars and pages`() {
+        val manifest = TestPacks.parseValid(
+            TestPacks.manifestJson(
+                capabilities = TestPacks.UI_CAPABILITIES,
+                ui = TestPacks.uiJson(
+                    buttons = """[{"id":"btn-open","title":"打开","command":"hello"}]""",
+                    icons = """[{"id":"icon-main","path":"icons/main.png"}]""",
+                    bars = """[{"id":"bar-find","title":"发现","command":"hello"}]""",
+                    pages = """[
+                        {"id":"page-form","title":"表单","command":"hello"},
+                        {"id":"page-web","title":"网页","path":"page/help.html"}
+                    ]""",
+                ),
+            ),
+        )
+
+        assertEquals(PackUiKind.BUTTON, manifest.ui.buttons.single().kind)
+        assertEquals("btn-open", manifest.ui.buttons.single().id)
+        assertEquals("打开", manifest.ui.buttons.single().title)
+        assertEquals("hello", manifest.ui.buttons.single().command)
+        assertEquals("icons/main.png", manifest.ui.icons.single().path.value)
+        assertEquals("bar-find", manifest.ui.bars.single().id)
+        assertEquals("page-form", manifest.ui.pages[0].id)
+        assertEquals("hello", manifest.ui.pages[0].command)
+        assertEquals(
+            "page/help.html",
+            manifest.ui.pages[1].path!!.value,
+        )
+        assertEquals(5, manifest.ui.all().size)
+        // UI mounts are metadata, not a permission: the digest of a pack that
+        // declares mounts equals the digest of the same pack without them.
+        val withoutUi = TestPacks.parseValid(
+            TestPacks.manifestJson(capabilities = TestPacks.UI_CAPABILITIES),
+        )
+        assertEquals(withoutUi.permissions.digest(), manifest.permissions.digest())
+    }
+
+    @Test
+    fun `unknown ui field and unknown ui entry field are rejected`() {
+        val unknownSection = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = TestPacks.UI_CAPABILITIES,
+                ui = """{"menus":[]}""",
+            ),
+        )
+        assertTrue(unknownSection.any { it.path == "$.ui.menus" })
+
+        val unknownEntry = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = TestPacks.UI_CAPABILITIES,
+                ui = TestPacks.uiJson(
+                    buttons = """[{"id":"btn","title":"打开","command":"hello","icon":"x"}]""",
+                ),
+            ),
+        )
+        assertTrue(unknownEntry.any { it.path == "$.ui.buttons[0].icon" })
+    }
+
+    @Test
+    fun `duplicate ui ids are rejected across kinds`() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = TestPacks.UI_CAPABILITIES,
+                ui = TestPacks.uiJson(
+                    buttons = """[{"id":"dup","title":"按钮","command":"hello"}]""",
+                    bars = """[{"id":"dup","title":"发现","command":"hello"}]""",
+                ),
+            ),
+        )
+
+        assertTrue(diagnostics.any { it.path == "$.ui.bars[0].id" && it.message.contains("duplicate UI id") })
+    }
+
+    @Test
+    fun `ui per-kind entry count is capped at sixteen`() {
+        val buttons = (1..17).joinToString(",") {
+            """{"id":"btn-$it","title":"按钮$it","command":"hello"}"""
+        }
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = TestPacks.UI_CAPABILITIES,
+                ui = TestPacks.uiJson(buttons = "[$buttons]"),
+            ),
+        )
+
+        assertTrue(diagnostics.any { it.path == "$.ui.buttons" && it.message.contains("at most 16") })
+    }
+
+    @Test
+    fun `ui title is capped at 256 characters`() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = TestPacks.UI_CAPABILITIES,
+                ui = TestPacks.uiJson(
+                    buttons = """[{"id":"btn","title":"${"长".repeat(257)}","command":"hello"}]""",
+                ),
+            ),
+        )
+
+        assertTrue(diagnostics.any { it.path == "$.ui.buttons[0].title" })
+    }
+
+    @Test
+    fun `ui command must reference a declared command`() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = TestPacks.UI_CAPABILITIES,
+                ui = TestPacks.uiJson(
+                    buttons = """[{"id":"btn","title":"按钮","command":"missing"}]""",
+                ),
+            ),
+        )
+
+        assertTrue(diagnostics.any { it.path == "$.ui.buttons[0].command" })
+    }
+
+    @Test
+    fun `ui mounts require the UI capability`() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = """["SOURCE_COMMANDS"]""",
+                ui = TestPacks.uiJson(
+                    icons = """[{"id":"icon-main","path":"icons/main.png"}]""",
+                ),
+            ),
+        )
+
+        assertTrue(diagnostics.any { it.path == "$.capabilities" && it.message.contains("UI") })
+    }
+
+    @Test
+    fun `ui icon must be png webp or jpg`() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = TestPacks.UI_CAPABILITIES,
+                ui = TestPacks.uiJson(
+                    icons = """[{"id":"icon-main","path":"icons/main.svg"}]""",
+                ),
+            ),
+        )
+
+        assertTrue(diagnostics.any { it.path == "$.ui.icons[0].path" && it.message.contains("png") })
+    }
+
+    @Test
+    fun `ui page must declare exactly one of command or path`() {
+        val both = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = TestPacks.UI_CAPABILITIES,
+                ui = TestPacks.uiJson(
+                    pages = """[{"id":"page","title":"页面","command":"hello","path":"page/help.html"}]""",
+                ),
+            ),
+        )
+        assertTrue(both.any { it.path == "$.ui.pages[0]" && it.message.contains("not both") })
+
+        val neither = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                capabilities = TestPacks.UI_CAPABILITIES,
+                ui = TestPacks.uiJson(
+                    pages = """[{"id":"page","title":"页面"}]""",
+                ),
+            ),
+        )
+        assertTrue(neither.any { it.path == "$.ui.pages[0]" && it.message.contains("command or a path") })
+    }
+
+    @Test
+    fun `ui must be an object`() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(extra = """"ui":[]"""),
+        )
+
+        assertTrue(diagnostics.any { it.path == "$.ui" && it.message.contains("ui must be an object") })
     }
 }

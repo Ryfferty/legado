@@ -7,6 +7,15 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 
+/**
+ * Raised when the session-scoped debug slot cannot be acquired because the
+ * app's own debug run (source/RSS editor, debug WebSocket) is active. It
+ * stays an [IllegalStateException] for existing callers, while the MCP
+ * handler maps it to `BUSY` instead of a generic internal failure. The auto
+ * task runner never holds a debug run, so it cannot raise this either way.
+ */
+internal class McpDebugBusyException(message: String) : IllegalStateException(message)
+
 class McpDebugCollector(
     private val onLine: ((String) -> Unit)? = null,
 ) : Debug.Callback {
@@ -59,9 +68,13 @@ class McpDebugCollector(
         key: String,
         timeoutMs: Long,
     ): Pair<String, Boolean> {
-        check(Debug.tryAcquireCallback(this)) { "调试通道占用中,稍后重试" }
+        // Session-scoped admission: another MCP session's debug run does not
+        // reject this collector; only the app's legacy debug slot does.
+        if (!Debug.tryAcquireSessionCallback(this)) {
+            throw McpDebugBusyException("调试通道占用中,稍后重试")
+        }
         try {
-            Debug.startDebug(scope, source, key)
+            Debug.startDebug(scope, source, key, owner = this)
             val done = awaitFinished(timeoutMs)
             return snapshot() to !done
         } catch (error: CancellationException) {

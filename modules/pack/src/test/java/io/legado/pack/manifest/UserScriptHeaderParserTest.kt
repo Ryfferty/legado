@@ -150,6 +150,22 @@ class UserScriptHeaderParserTest {
     }
 
     @Test
+    fun `single file packs cannot declare ui mounts`() {
+        // The single-file format has no in-package icon/page files to
+        // reference, so `@ui` stays an unknown header key: rejected loudly,
+        // never silently dropped. ZIP packs declare `ui` in pack.json.
+        val source = minimalHeader
+            .replace(
+                "// @capability SOURCE_COMMANDS",
+                "// @capability SOURCE_COMMANDS\n// @ui {\"buttons\":[]}",
+            ) + "\n\nfunction hello() { return 1; }\n"
+
+        assertTrue(
+            invalid(source).any { it.message.contains("unknown header key '@ui'") },
+        )
+    }
+
+    @Test
     fun `missing end marker and empty body are rejected`() {
         assertTrue(
             invalid(
@@ -220,5 +236,136 @@ class UserScriptHeaderParserTest {
                 "// @command hello source\n// @mcpTool demo_add hello {broken",
             ) + "\n\nfunction hello() { return 1; }\n"
         assertTrue(invalid(badTool).any { it.message.contains("schema is invalid JSON") })
+    }
+
+    @Test
+    fun `header tts engine requires capability and existing command`() {
+        val source = minimalHeader
+            .replace(
+                "// @capability SOURCE_COMMANDS",
+                "// @capability SOURCE_COMMANDS\n// @capability TTS",
+            )
+            .replace(
+                "// @command hello source",
+                "// @command hello source\n// @ttsEngine local hello 本地合成",
+            ) + "\n\nfunction hello() { return 1; }\n"
+
+        val result = valid(source)
+        val engine = result.manifest.ttsEngines.single()
+        assertEquals("local", engine.name)
+        assertEquals("hello", engine.command)
+        assertEquals("本地合成", engine.description)
+
+        val missingCapability = minimalHeader
+            .replace(
+                "// @command hello source",
+                "// @command hello source\n// @ttsEngine local hello",
+            ) + "\n\nfunction hello() { return 1; }\n"
+        assertTrue(
+            invalid(missingCapability).any {
+                it.path == "$.capabilities" && it.message.contains("TTS")
+            },
+        )
+
+        val missingCommand = minimalHeader
+            .replace(
+                "// @capability SOURCE_COMMANDS",
+                "// @capability SOURCE_COMMANDS\n// @capability TTS",
+            )
+            .replace(
+                "// @command hello source",
+                "// @command hello source\n// @ttsEngine local ghost",
+            ) + "\n\nfunction hello() { return 1; }\n"
+        assertTrue(
+            invalid(missingCommand).any {
+                it.path == "$.ttsEngines[0].command" && it.message.contains("missing command")
+            },
+        )
+    }
+
+    @Test
+    fun `malformed tts engine header is rejected`() {
+        val source = minimalHeader
+            .replace(
+                "// @capability SOURCE_COMMANDS",
+                "// @capability SOURCE_COMMANDS\n// @capability TTS",
+            )
+            .replace(
+                "// @command hello source",
+                "// @command hello source\n// @ttsEngine local",
+            ) + "\n\nfunction hello() { return 1; }\n"
+
+        assertTrue(
+            invalid(source).any {
+                it.path?.startsWith("header.line") == true &&
+                    it.message.contains("@ttsEngine")
+            },
+        )
+    }
+
+    @Test
+    fun `header content hook requires capability and existing command`() {
+        val source = minimalHeader
+            .replace(
+                "// @capability SOURCE_COMMANDS",
+                "// @capability SOURCE_COMMANDS\n// @capability CONTENT_HOOK",
+            )
+            .replace(
+                "// @command hello source",
+                "// @command hello source\n// @contentHook purify hello 正文净化",
+            ) + "\n\nfunction hello() { return 1; }\n"
+
+        val result = valid(source)
+        val hook = result.manifest.hooks.single()
+        assertEquals("purify", hook.name)
+        assertEquals("hello", hook.command)
+        assertEquals("正文净化", hook.description)
+        assertEquals(setOf("purify:hello"), result.manifest.permissions.contentHooks)
+
+        val missingCapability = minimalHeader
+            .replace(
+                "// @command hello source",
+                "// @command hello source\n// @contentHook purify hello",
+            ) + "\n\nfunction hello() { return 1; }\n"
+        assertTrue(
+            invalid(missingCapability).any {
+                it.path == "$.capabilities" && it.message.contains("CONTENT_HOOK")
+            },
+        )
+
+        val missingCommand = minimalHeader
+            .replace(
+                "// @capability SOURCE_COMMANDS",
+                "// @capability SOURCE_COMMANDS\n// @capability CONTENT_HOOK",
+            )
+            .replace(
+                "// @command hello source",
+                "// @command hello source\n// @contentHook purify ghost",
+            ) + "\n\nfunction hello() { return 1; }\n"
+        assertTrue(
+            invalid(missingCommand).any {
+                it.path == "$.hooks[0].command" && it.message.contains("missing command")
+            },
+        )
+    }
+
+    @Test
+    fun `malformed content hook header is rejected`() {
+        val source = minimalHeader
+            .replace(
+                "// @capability SOURCE_COMMANDS",
+                "// @capability SOURCE_COMMANDS\n// @capability CONTENT_HOOK",
+            )
+            .replace(
+                "// @command hello source",
+                "// @command hello source\n// @contentHook purify",
+            ) + "\n\nfunction hello() { return 1; }\n"
+
+        assertTrue(
+            invalid(source).any {
+                it.path?.startsWith("header.line") == true &&
+                    it.message.contains("@contentHook")
+            },
+        )
     }
 }

@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 internal fun HttpTTS.hasLoginCapability(): Boolean {
@@ -117,6 +118,7 @@ class SpeakEngineDialog() : BaseDialogFragment(R.layout.dialog_recycler_view),
         initView()
         initMenu()
         initData()
+        loadPackEngines()
     }
 
     private fun initView() = binding.run {
@@ -197,6 +199,40 @@ class SpeakEngineDialog() : BaseDialogFragment(R.layout.dialog_recycler_view),
         }
     }
 
+    /**
+     * 已启用且声明了 ttsEngines 的扩展包引擎追加到头列表。
+     * manager 首次访问会扫描包目录，必须放到 IO 线程，不能阻塞对话框首帧。
+     */
+    private fun loadPackEngines() {
+        lifecycleScope.launch {
+            val options = try {
+                withContext(IO) { viewModel.loadPackTtsEngines() }
+            } catch (error: Exception) {
+                AppLog.put("读取扩展包朗读引擎失败\n${error.localizedMessage}", error)
+                return@launch
+            }
+            if (!isAdded || view == null) return@launch
+            options.forEach { option ->
+                adapter.addHeaderView {
+                    ItemHttpTtsBinding.inflate(layoutInflater, binding.recyclerView, false).apply {
+                        sysTtsViews.add(cbName)
+                        ivEdit.gone()
+                        ivMenuDelete.gone()
+                        // 该标签固定绘制 SYS，扩展包行不能复用。
+                        labelSys.gone()
+                        cbName.text = getString(R.string.pack_tts_engine_option, option.displayName)
+                        cbName.tag = option.selection
+                        cbName.isChecked = GSON.fromJsonObject<SelectItem<String>>(ttsEngine)
+                            .getOrNull()?.value == option.selection
+                        cbName.setOnClickListener {
+                            upTts(GSON.toJson(SelectItem(option.displayName, option.selection)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     override fun onMenuItemClick(item: MenuItem?): Boolean {
         when (item?.itemId) {
             R.id.menu_clear -> clearCache()
@@ -240,6 +276,11 @@ class SpeakEngineDialog() : BaseDialogFragment(R.layout.dialog_recycler_view),
             ReadAloud.upReadAloudClass()
             val ttsFolderPath = "${requireContext().cacheDir.absolutePath}${File.separator}httpTTS${File.separator}"
             FileUtils.listDirsAndFiles(ttsFolderPath)?.forEach {
+                FileUtils.delete(it.absolutePath)
+            }
+            val packTtsFolderPath =
+                "${requireContext().cacheDir.absolutePath}${File.separator}packTTS${File.separator}"
+            FileUtils.listDirsAndFiles(packTtsFolderPath)?.forEach {
                 FileUtils.delete(it.absolutePath)
             }
             toastOnUi(R.string.clear_cache_success)

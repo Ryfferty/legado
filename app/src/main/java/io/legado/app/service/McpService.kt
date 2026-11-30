@@ -15,6 +15,7 @@ import io.legado.app.constant.IntentAction
 import io.legado.app.constant.NotificationId
 import io.legado.app.constant.PreferKey
 import io.legado.app.help.config.AppConfig
+import io.legado.app.model.Debug
 import io.legado.app.receiver.NetworkChangedListener
 import io.legado.app.utils.NetworkUtils
 import io.legado.app.utils.applyPromotedProgress
@@ -27,10 +28,13 @@ import io.legado.app.utils.startService
 import io.legado.app.utils.stopService
 import io.legado.app.utils.toastOnUi
 import io.legado.app.web.mcp.McpAccess
+import io.legado.app.web.mcp.McpIdleTracker
 import io.legado.app.web.mcp.McpToolServer
 import io.legado.app.web.mcp.configureMcp
+import io.legado.app.web.mcp.trackMcpActivity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import splitties.init.appCtx
 import splitties.systemservices.notificationManager
@@ -39,6 +43,7 @@ class McpService : BaseService() {
 
     companion object {
         private const val TERMINAL_NOTIFICATION_DURATION = 4_500L
+        private const val IDLE_CHECK_INTERVAL = 30_000L
 
         @Volatile
         var isRun = false
@@ -74,6 +79,7 @@ class McpService : BaseService() {
     @Volatile
     private var stopping = false
     private var terminalStopJob: Job? = null
+    private var idleStopJob: Job? = null
     private var notificationList = mutableListOf(appCtx.getString(R.string.service_starting))
     private val networkChangedListener by lazy {
         NetworkChangedListener(this, includeDetailedChanges = true)
@@ -125,6 +131,8 @@ class McpService : BaseService() {
     override fun onDestroy() {
         terminalStopJob?.cancel()
         terminalStopJob = null
+        idleStopJob?.cancel()
+        idleStopJob = null
         destroyed = true
         stopping = true
         isRun = false
@@ -141,6 +149,8 @@ class McpService : BaseService() {
         if (stopping) return
         stopping = true
         isRun = false
+        idleStopJob?.cancel()
+        idleStopJob = null
         stopEngine()
         hostAddress = ""
         activeAddressKeys = emptyList()
@@ -170,6 +180,9 @@ class McpService : BaseService() {
         }
 
         stopEngine()
+        // stopEngine 只等待 500/1000ms；上一引擎可能仍有请求在收尾。
+        // reset 开启新代次，旧请求结束时携带旧代次，不会递减新引擎的计数。
+        McpIdleTracker.shared.reset()
         val addresses = NetworkUtils.getLocalIPAddress()
         val port = getPort()
         val allowedHosts = McpAccess.allowedHosts(addresses)
@@ -187,12 +200,14 @@ class McpService : BaseService() {
                 ) {
                     McpToolServer.create()
                 }
+                trackMcpActivity()
             }
             nextEngine.start(wait = false)
             engine = nextEngine
             isRun = true
             activeAddressKeys = addresses.mapNotNull { it.hostAddress }.sorted()
             updateAddresses(addresses, port)
+            startIdleWatchdog()
         } catch (error: Exception) {
             error.printOnDebug()
             stopWithError(error.localizedMessage ?: getString(R.string.mcp_service_start_failed))
@@ -204,7 +219,37 @@ class McpService : BaseService() {
         engine = null
     }
 
+    private fun startIdleWatchdog() {
+        idleStopJob?.cancel()
+        idleStopJob = lifecycleScope.launch {
+            while (isActive) {
+                delay(IDLE_CHECK_INTERVAL)
+                if (isActive && isRun) {
+                    stopIfIdle()
+                }
+            }
+        }
+    }
+
+    /**
+     * 在服务锁内重新确认运行状态：网络切换等原因重启引擎后，
+     * 旧看门狗即使被唤醒也不会误停新实例。
+     */
+    @Synchronized
+    private fun stopIfIdle() {
+        if (destroyed || stopping || !isRun) return
+        val timeoutMinutes = AppConfig.mcpIdleTimeoutMinutes
+        if (timeoutMinutes <= 0) return
+        // 请求在途计数之外再用调试/校验状态兜底，避免长任务因传输层提前返回而被停止。
+        if (Debug.callback != null || Debug.isChecking) return
+        if (McpIdleTracker.shared.isIdleFor(timeoutMinutes * 60_000L)) {
+            stopServiceWithNotification()
+        }
+    }
+
     private fun stopWithError(message: String) {
+        idleStopJob?.cancel()
+        idleStopJob = null
         isRun = false
         appCtx.putPrefBoolean(PreferKey.mcpService, false)
         toastOnUi(message)

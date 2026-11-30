@@ -3,6 +3,7 @@ package io.legado.pack.manifest
 import io.legado.pack.api.CommandSpec
 import io.legado.pack.api.ComponentSpec
 import io.legado.pack.api.DomainPattern
+import io.legado.pack.api.HookSpec
 import io.legado.pack.api.JsonValue
 import io.legado.pack.api.NetworkPolicy
 import io.legado.pack.api.PackArchiveSpec
@@ -14,12 +15,15 @@ import io.legado.pack.api.PackId
 import io.legado.pack.api.PackLibVersion
 import io.legado.pack.api.PackManifest
 import io.legado.pack.api.PackToolSchema
+import io.legado.pack.api.PackUi
+import io.legado.pack.api.PackUiSpec
 import io.legado.pack.api.NativeAbi
 import io.legado.pack.api.NativeLoadMode
 import io.legado.pack.api.RelativePath
 import io.legado.pack.api.RouteSpec
 import io.legado.pack.api.SelfTestSpec
 import io.legado.pack.api.ToolSpec
+import io.legado.pack.api.TtsEngineSpec
 import io.legado.pack.api.VersionRange
 import io.legado.pack.api.emptyObjectSchema
 import java.util.Locale
@@ -147,6 +151,8 @@ class PackManifestParser(
         val tools = mutableListOf<JsonValue.Obj>()
         val routes = mutableListOf<JsonValue.Obj>()
         val selfTests = mutableListOf<JsonValue.Obj>()
+        val ttsEngines = mutableListOf<JsonValue.Obj>()
+        val hooks = mutableListOf<JsonValue.Obj>()
 
         fun single(
             existing: String?,
@@ -274,6 +280,16 @@ class PackManifestParser(
                     if (parsed != null) selfTests += parsed
                 }
 
+                "ttsEngine" -> {
+                    val parsed = parseHeaderTtsEngine(value, lineNumber, errors)
+                    if (parsed != null) ttsEngines += parsed
+                }
+
+                "contentHook" -> {
+                    val parsed = parseHeaderHook(value, lineNumber, errors)
+                    if (parsed != null) hooks += parsed
+                }
+
                 else -> errors += headerDiagnostic(lineNumber, "unknown header key '@$key'")
             }
             cursor++
@@ -320,6 +336,8 @@ class PackManifestParser(
         if (tools.isNotEmpty()) root["mcpTools"] = JsonValue.Arr(tools)
         if (routes.isNotEmpty()) root["apiRoutes"] = JsonValue.Arr(routes)
         if (selfTests.isNotEmpty()) root["selfTests"] = JsonValue.Arr(selfTests)
+        if (ttsEngines.isNotEmpty()) root["ttsEngines"] = JsonValue.Arr(ttsEngines)
+        if (hooks.isNotEmpty()) root["hooks"] = JsonValue.Arr(hooks)
 
         return when (val validated = validateRoot(JsonValue.Obj(root))) {
             is ManifestParseResult.Valid -> validated.copy(
@@ -400,6 +418,9 @@ class PackManifestParser(
         val parsedTools = parseTools(root.entries["mcpTools"], errors)
         val parsedRoutes = parseRoutes(root.entries["apiRoutes"], errors)
         val parsedSelfTests = parseSelfTests(root.entries["selfTests"], errors)
+        val parsedTtsEngines = parseTtsEngines(root.entries["ttsEngines"], errors)
+        val parsedUi = parseUi(root.entries["ui"], errors)
+        val parsedHooks = parseHooks(root.entries["hooks"], errors)
 
         val componentIds = components.map { it.id }.toSet()
         val commandNames = parsedCommands.map { it.spec.name }.toSet()
@@ -441,6 +462,36 @@ class PackManifestParser(
                 )
             }
         }
+        parsedTtsEngines.forEach { parsed ->
+            if (parsed.spec.command !in commandNames) {
+                errors.invalid(
+                    "${parsed.path}.command",
+                    "TTS engine '${parsed.spec.name}' references missing command '${parsed.spec.command}'",
+                )
+            }
+        }
+        parsedHooks.forEach { parsed ->
+            if (parsed.spec.command !in commandNames) {
+                errors.invalid(
+                    "${parsed.path}.command",
+                    "content hook '${parsed.spec.name}' references missing command '${parsed.spec.command}'",
+                )
+            }
+        }
+        parsedUi.entries.forEach { parsed ->
+            val command = when (val spec = parsed.spec) {
+                is PackUiSpec.Button -> spec.command
+                is PackUiSpec.Bar -> spec.command
+                is PackUiSpec.Page -> spec.command
+                is PackUiSpec.Icon -> null
+            }
+            if (command != null && command !in commandNames) {
+                errors.invalid(
+                    "${parsed.path}.command",
+                    "UI ${parsed.spec.kind.wire} '${parsed.spec.id}' references missing command '$command'",
+                )
+            }
+        }
         if (parsedTools.isNotEmpty() && PackCapability.MCP_TOOLS !in capabilities) {
             errors.invalid("$.capabilities", "MCP tools require capability MCP_TOOLS")
         }
@@ -449,6 +500,15 @@ class PackManifestParser(
         }
         if (parsedSelfTests.isNotEmpty() && PackCapability.SELF_TEST !in capabilities) {
             errors.invalid("$.capabilities", "self-tests require capability SELF_TEST")
+        }
+        if (parsedTtsEngines.isNotEmpty() && PackCapability.TTS !in capabilities) {
+            errors.invalid("$.capabilities", "TTS engines require capability TTS")
+        }
+        if (parsedUi.entries.isNotEmpty() && PackCapability.UI !in capabilities) {
+            errors.invalid("$.capabilities", "UI mounts require capability UI")
+        }
+        if (parsedHooks.isNotEmpty() && PackCapability.CONTENT_HOOK !in capabilities) {
+            errors.invalid("$.capabilities", "content hooks require capability CONTENT_HOOK")
         }
 
         if (errors.hasErrors ||
@@ -481,6 +541,9 @@ class PackManifestParser(
             mcpTools = parsedTools.map { it.spec },
             apiRoutes = parsedRoutes.map { it.spec },
             selfTests = parsedSelfTests.map { it.spec },
+            ttsEngines = parsedTtsEngines.map { it.spec },
+            ui = parsedUi.ui,
+            hooks = parsedHooks.map { it.spec },
         )
         return ManifestParseResult.Valid(manifest, warnings)
     }
@@ -933,6 +996,315 @@ class PackManifestParser(
         return ParsedSelfTest(SelfTestSpec(name, command, timeout), path)
     }
 
+    private fun parseTtsEngines(value: JsonValue?, errors: Errors): List<ParsedTtsEngine> {
+        if (value == null) return emptyList()
+        val array = value as? JsonValue.Arr ?: run {
+            errors.invalid("$.ttsEngines", "ttsEngines must be an array")
+            return emptyList()
+        }
+        val result = mutableListOf<ParsedTtsEngine>()
+        val seen = mutableSetOf<String>()
+        array.items.forEachIndexed { index, item ->
+            val path = "$.ttsEngines[$index]"
+            val parsed = parseTtsEngine(item, path, errors) ?: return@forEachIndexed
+            if (!seen.add(parsed.spec.name)) {
+                errors.invalid("$path.name", "duplicate TTS engine name '${parsed.spec.name}'")
+            } else {
+                result += parsed
+            }
+        }
+        return result
+    }
+
+    private fun parseTtsEngine(
+        value: JsonValue,
+        path: String,
+        errors: Errors,
+    ): ParsedTtsEngine? {
+        val obj = value as? JsonValue.Obj ?: run {
+            errors.invalid(path, "ttsEngines entry must be an object")
+            return null
+        }
+        checkAllowed(obj, TTS_ENGINE_FIELDS, path, errors)
+        val name = readString(obj, "name", path, errors, required = true, maxLength = 64) ?: return null
+        if (!TtsEngineSpec.isValidName(name)) {
+            errors.invalid("$path.name", "invalid TTS engine name '$name'")
+            return null
+        }
+        val command = readString(obj, "command", path, errors, required = true, maxLength = 64)
+            ?: return null
+        if (!CommandSpec.isValidName(command)) {
+            errors.invalid("$path.command", "invalid command name '$command'")
+            return null
+        }
+        val description = readString(obj, "description", path, errors, maxLength = 512, allowBlank = true)
+            ?: ""
+        return ParsedTtsEngine(TtsEngineSpec(name, command, description), path)
+    }
+
+    /**
+     * Parses the `hooks` section. Structural limits (count cap, name
+     * uniqueness) are recorded here and re-checked by the model's init; on any
+     * section error an empty list is returned so construction never throws.
+     */
+    private fun parseHooks(value: JsonValue?, errors: Errors): List<ParsedHook> {
+        if (value == null) return emptyList()
+        val array = value as? JsonValue.Arr ?: run {
+            errors.invalid("$.hooks", "hooks must be an array")
+            return emptyList()
+        }
+        val result = mutableListOf<ParsedHook>()
+        val seen = mutableSetOf<String>()
+        val sectionErrorsBefore = errors.list.size
+        array.items.forEachIndexed { index, item ->
+            val path = "$.hooks[$index]"
+            val parsed = parseHook(item, path, errors) ?: return@forEachIndexed
+            if (!seen.add(parsed.spec.name)) {
+                errors.invalid("$path.name", "duplicate content hook name '${parsed.spec.name}'")
+            } else {
+                result += parsed
+            }
+        }
+        if (result.size > HookSpec.MAX_PER_PACK) {
+            errors.invalid("$.hooks", "hooks must declare at most ${HookSpec.MAX_PER_PACK} entries")
+        }
+        if (errors.list.size != sectionErrorsBefore) {
+            return emptyList()
+        }
+        return result
+    }
+
+    private fun parseHook(
+        value: JsonValue,
+        path: String,
+        errors: Errors,
+    ): ParsedHook? {
+        val obj = value as? JsonValue.Obj ?: run {
+            errors.invalid(path, "hooks entry must be an object")
+            return null
+        }
+        checkAllowed(obj, HOOK_FIELDS, path, errors)
+        val name = readString(obj, "name", path, errors, required = true, maxLength = 64) ?: return null
+        if (!HookSpec.isValidName(name)) {
+            errors.invalid("$path.name", "invalid content hook name '$name'")
+            return null
+        }
+        val command = readString(obj, "command", path, errors, required = true, maxLength = 64)
+            ?: return null
+        if (!CommandSpec.isValidName(command)) {
+            errors.invalid("$path.command", "invalid command name '$command'")
+            return null
+        }
+        val description = readString(obj, "description", path, errors, maxLength = 512, allowBlank = true)
+            ?: ""
+        return ParsedHook(HookSpec(name, command, description), path)
+    }
+
+    /**
+     * Parses the optional `ui` section. Structural limits (per-kind counts,
+     * id uniqueness, icon path shape) are checked here and in the model's
+     * init; cross-reference checks against commands and the capability gate
+     * run in `validateRoot` after all sections are known.
+     */
+    private fun parseUi(value: JsonValue?, errors: Errors): ParsedUiSection {
+        if (value == null) return ParsedUiSection(PackUi.EMPTY, emptyList())
+        val obj = value as? JsonValue.Obj ?: run {
+            errors.invalid("$.ui", "ui must be an object")
+            return ParsedUiSection(PackUi.EMPTY, emptyList())
+        }
+        checkAllowed(obj, UI_FIELDS, "$.ui", errors)
+        val buttons = parseUiButtons(obj.entries["buttons"], errors)
+        val icons = parseUiIcons(obj.entries["icons"], errors)
+        val bars = parseUiBars(obj.entries["bars"], errors)
+        val pages = parseUiPages(obj.entries["pages"], errors)
+        val entries: List<ParsedUiEntry<*>> = buttons + icons + bars + pages
+
+        val sectionErrorsBefore = errors.list.size
+        listOf(
+            "buttons" to buttons,
+            "icons" to icons,
+            "bars" to bars,
+            "pages" to pages,
+        ).forEach { (key, parsed) ->
+            if (parsed.size > PackUiSpec.MAX_PER_KIND) {
+                errors.invalid("$.ui.$key", "ui.$key must declare at most ${PackUiSpec.MAX_PER_KIND} entries")
+            }
+        }
+        val seenIds = mutableSetOf<String>()
+        entries.forEach { parsed ->
+            if (!seenIds.add(parsed.spec.id)) {
+                errors.invalid("${parsed.path}.id", "duplicate UI id '${parsed.spec.id}'")
+            }
+        }
+        if (errors.list.size != sectionErrorsBefore) {
+            // The model's init re-checks these invariants; skip construction
+            // so an invalid section fails as diagnostics, never as a throw.
+            return ParsedUiSection(PackUi.EMPTY, emptyList())
+        }
+        return ParsedUiSection(
+            PackUi(
+                buttons = buttons.map { it.spec },
+                icons = icons.map { it.spec },
+                bars = bars.map { it.spec },
+                pages = pages.map { it.spec },
+            ),
+            entries,
+        )
+    }
+
+    private fun parseUiButtons(value: JsonValue?, errors: Errors): List<ParsedUiEntry<PackUiSpec.Button>> {
+        if (value == null) return emptyList()
+        val array = value as? JsonValue.Arr ?: run {
+            errors.invalid("$.ui.buttons", "ui.buttons must be an array")
+            return emptyList()
+        }
+        val result = mutableListOf<ParsedUiEntry<PackUiSpec.Button>>()
+        array.items.forEachIndexed { index, item ->
+            val path = "$.ui.buttons[$index]"
+            val spec = item as? JsonValue.Obj ?: run {
+                errors.invalid(path, "UI button must be an object")
+                return@forEachIndexed
+            }
+            checkAllowed(spec, BUTTON_FIELDS, path, errors)
+            val id = readString(spec, "id", path, errors, required = true, maxLength = 64)
+                ?: return@forEachIndexed
+            if (!PackUiSpec.isValidId(id)) {
+                errors.invalid("$path.id", "invalid UI id '$id'")
+                return@forEachIndexed
+            }
+            val title = readString(
+                spec, "title", path, errors,
+                required = true, maxLength = PackUiSpec.MAX_TITLE_CHARS,
+            ) ?: return@forEachIndexed
+            val command = readString(spec, "command", path, errors, required = true, maxLength = 64)
+                ?: return@forEachIndexed
+            if (!CommandSpec.isValidName(command)) {
+                errors.invalid("$path.command", "invalid command name '$command'")
+                return@forEachIndexed
+            }
+            result += ParsedUiEntry(PackUiSpec.Button(id, title, command), path)
+        }
+        return result
+    }
+
+    private fun parseUiIcons(value: JsonValue?, errors: Errors): List<ParsedUiEntry<PackUiSpec.Icon>> {
+        if (value == null) return emptyList()
+        val array = value as? JsonValue.Arr ?: run {
+            errors.invalid("$.ui.icons", "ui.icons must be an array")
+            return emptyList()
+        }
+        val result = mutableListOf<ParsedUiEntry<PackUiSpec.Icon>>()
+        array.items.forEachIndexed { index, item ->
+            val path = "$.ui.icons[$index]"
+            val spec = item as? JsonValue.Obj ?: run {
+                errors.invalid(path, "UI icon must be an object")
+                return@forEachIndexed
+            }
+            checkAllowed(spec, ICON_FIELDS, path, errors)
+            val id = readString(spec, "id", path, errors, required = true, maxLength = 64)
+                ?: return@forEachIndexed
+            if (!PackUiSpec.isValidId(id)) {
+                errors.invalid("$path.id", "invalid UI id '$id'")
+                return@forEachIndexed
+            }
+            val iconPath = readRelativePath(spec, "path", path, errors) ?: return@forEachIndexed
+            if (!PackUiSpec.isIconPath(iconPath)) {
+                errors.invalid("$path.path", "UI icon must be a png, webp or jpg file")
+                return@forEachIndexed
+            }
+            result += ParsedUiEntry(PackUiSpec.Icon(id, iconPath), path)
+        }
+        return result
+    }
+
+    private fun parseUiBars(value: JsonValue?, errors: Errors): List<ParsedUiEntry<PackUiSpec.Bar>> {
+        if (value == null) return emptyList()
+        val array = value as? JsonValue.Arr ?: run {
+            errors.invalid("$.ui.bars", "ui.bars must be an array")
+            return emptyList()
+        }
+        val result = mutableListOf<ParsedUiEntry<PackUiSpec.Bar>>()
+        array.items.forEachIndexed { index, item ->
+            val path = "$.ui.bars[$index]"
+            val spec = item as? JsonValue.Obj ?: run {
+                errors.invalid(path, "UI bar must be an object")
+                return@forEachIndexed
+            }
+            checkAllowed(spec, BAR_FIELDS, path, errors)
+            val id = readString(spec, "id", path, errors, required = true, maxLength = 64)
+                ?: return@forEachIndexed
+            if (!PackUiSpec.isValidId(id)) {
+                errors.invalid("$path.id", "invalid UI id '$id'")
+                return@forEachIndexed
+            }
+            val title = readString(
+                spec, "title", path, errors,
+                required = true, maxLength = PackUiSpec.MAX_TITLE_CHARS,
+            ) ?: return@forEachIndexed
+            val command = readString(spec, "command", path, errors, required = true, maxLength = 64)
+                ?: return@forEachIndexed
+            if (!CommandSpec.isValidName(command)) {
+                errors.invalid("$path.command", "invalid command name '$command'")
+                return@forEachIndexed
+            }
+            result += ParsedUiEntry(PackUiSpec.Bar(id, title, command), path)
+        }
+        return result
+    }
+
+    private fun parseUiPages(value: JsonValue?, errors: Errors): List<ParsedUiEntry<PackUiSpec.Page>> {
+        if (value == null) return emptyList()
+        val array = value as? JsonValue.Arr ?: run {
+            errors.invalid("$.ui.pages", "ui.pages must be an array")
+            return emptyList()
+        }
+        val result = mutableListOf<ParsedUiEntry<PackUiSpec.Page>>()
+        array.items.forEachIndexed { index, item ->
+            val path = "$.ui.pages[$index]"
+            val spec = item as? JsonValue.Obj ?: run {
+                errors.invalid(path, "UI page must be an object")
+                return@forEachIndexed
+            }
+            checkAllowed(spec, PAGE_FIELDS, path, errors)
+            val id = readString(spec, "id", path, errors, required = true, maxLength = 64)
+                ?: return@forEachIndexed
+            if (!PackUiSpec.isValidId(id)) {
+                errors.invalid("$path.id", "invalid UI id '$id'")
+                return@forEachIndexed
+            }
+            val title = readString(
+                spec, "title", path, errors,
+                required = true, maxLength = PackUiSpec.MAX_TITLE_CHARS,
+            ) ?: return@forEachIndexed
+            val hasCommand = spec.entries.containsKey("command")
+            val hasPath = spec.entries.containsKey("path")
+            when {
+                hasCommand && hasPath -> {
+                    errors.invalid(path, "a UI page must declare either command or path, not both")
+                    return@forEachIndexed
+                }
+
+                !hasCommand && !hasPath -> {
+                    errors.invalid(path, "a UI page must declare a command or a path")
+                    return@forEachIndexed
+                }
+            }
+            if (hasCommand) {
+                val command = readString(spec, "command", path, errors, required = true, maxLength = 64)
+                    ?: return@forEachIndexed
+                if (!CommandSpec.isValidName(command)) {
+                    errors.invalid("$path.command", "invalid command name '$command'")
+                    return@forEachIndexed
+                }
+                result += ParsedUiEntry(PackUiSpec.Page(id, title, command = command), path)
+            } else {
+                val pagePath = readRelativePath(spec, "path", path, errors) ?: return@forEachIndexed
+                result += ParsedUiEntry(PackUiSpec.Page(id, title, path = pagePath), path)
+            }
+        }
+        return result
+    }
+
     private fun parseHeaderNetwork(
         value: String,
         lineNumber: Int,
@@ -1122,6 +1494,58 @@ class PackManifestParser(
         return JsonValue.Obj(entries)
     }
 
+    private fun parseHeaderTtsEngine(
+        value: String,
+        lineNumber: Int,
+        errors: MutableList<PackDiagnostic>,
+    ): JsonValue.Obj? {
+        val (name, afterName) = splitToken(value)
+        if (name.isEmpty() || afterName.isEmpty()) {
+            errors += headerDiagnostic(
+                lineNumber,
+                "@ttsEngine must be '<name> <command> [description]'",
+            )
+            return null
+        }
+        val (command, description) = splitToken(afterName)
+        if (command.isEmpty()) {
+            errors += headerDiagnostic(lineNumber, "@ttsEngine is missing its command")
+            return null
+        }
+        val entries = linkedMapOf<String, JsonValue>(
+            "name" to JsonValue.Str(name),
+            "command" to JsonValue.Str(command),
+        )
+        if (description.isNotEmpty()) entries["description"] = JsonValue.Str(description)
+        return JsonValue.Obj(entries)
+    }
+
+    private fun parseHeaderHook(
+        value: String,
+        lineNumber: Int,
+        errors: MutableList<PackDiagnostic>,
+    ): JsonValue.Obj? {
+        val (name, afterName) = splitToken(value)
+        if (name.isEmpty() || afterName.isEmpty()) {
+            errors += headerDiagnostic(
+                lineNumber,
+                "@contentHook must be '<name> <command> [description]'",
+            )
+            return null
+        }
+        val (command, description) = splitToken(afterName)
+        if (command.isEmpty()) {
+            errors += headerDiagnostic(lineNumber, "@contentHook is missing its command")
+            return null
+        }
+        val entries = linkedMapOf<String, JsonValue>(
+            "name" to JsonValue.Str(name),
+            "command" to JsonValue.Str(command),
+        )
+        if (description.isNotEmpty()) entries["description"] = JsonValue.Str(description)
+        return JsonValue.Obj(entries)
+    }
+
     private fun headerDiagnostic(lineNumber: Int, message: String): PackDiagnostic =
         diagnostic(PackErrorCode.MANIFEST_INVALID, "header.line$lineNumber", message)
 
@@ -1263,6 +1687,15 @@ class PackManifestParser(
 
     private data class ParsedSelfTest(val spec: SelfTestSpec, val path: String)
 
+    private data class ParsedTtsEngine(val spec: TtsEngineSpec, val path: String)
+
+    private data class ParsedHook(val spec: HookSpec, val path: String)
+
+    /** Parsed `ui` section: the model plus per-entry paths for cross-reference errors. */
+    private data class ParsedUiSection(val ui: PackUi, val entries: List<ParsedUiEntry<*>>)
+
+    private data class ParsedUiEntry<T : PackUiSpec>(val spec: T, val path: String)
+
     private class Errors {
         val list = mutableListOf<PackDiagnostic>()
 
@@ -1298,12 +1731,22 @@ class PackManifestParser(
             "mcpTools",
             "apiRoutes",
             "selfTests",
+            "ttsEngines",
+            "ui",
+            "hooks",
         )
         private val NETWORK_FIELDS = setOf("mode", "patterns", "reason")
         private val COMMAND_FIELDS = setOf("name", "component", "description", "source")
         private val TOOL_FIELDS = setOf("name", "description", "command", "inputSchema", "write")
         private val ROUTE_FIELDS = setOf("name", "method", "command", "write")
         private val SELF_TEST_FIELDS = setOf("name", "command", "timeoutMs")
+        private val TTS_ENGINE_FIELDS = setOf("name", "command", "description")
+        private val HOOK_FIELDS = setOf("name", "command", "description")
+        private val UI_FIELDS = setOf("buttons", "icons", "bars", "pages")
+        private val BUTTON_FIELDS = setOf("id", "title", "command")
+        private val ICON_FIELDS = setOf("id", "path")
+        private val BAR_FIELDS = setOf("id", "title", "command")
+        private val PAGE_FIELDS = setOf("id", "title", "command", "path")
         private val HEADER_LINE = Regex("^//\\s*@([A-Za-z][A-Za-z0-9]*)(?:\\s+(.*))?$")
         private val WHITESPACE = Regex("\\s+")
         private val INTEGER_LITERAL = Regex("-?(?:0|[1-9][0-9]*)")

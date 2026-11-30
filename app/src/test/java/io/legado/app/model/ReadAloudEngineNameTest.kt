@@ -71,4 +71,28 @@ class ReadAloudEngineNameTest {
         )
         assertFalse(lookedUp)
     }
+
+    @Test
+    fun packSelectionNeverSilentlyBecomesSystemTts() {
+        assertEquals(
+            "pack:hello-tts:local",
+            resolveReadAloudEngineName("pack:hello-tts:local", systemTtsName) { null },
+        )
+    }
+
+    @Test
+    fun storedPackSelectionTitleIsShownLikeOtherSelectItems() {
+        val engine = GSON.toJson(SelectItem("Hello pack · local", "pack:hello-tts:local"))
+
+        assertEquals(
+            "Hello pack · local",
+            resolveReadAloudEngineName(engine, systemTtsName) { null },
+        )
+
+        val blankTitle = GSON.toJson(SelectItem("", "pack:hello-tts:local"))
+        assertEquals(
+            "pack:hello-tts:local",
+            resolveReadAloudEngineName(blankTitle, systemTtsName) { null },
+        )
+    }
 }

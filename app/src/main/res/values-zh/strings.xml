@@ -734,6 +734,9 @@
     <string name="web_port_summary">当前端口 %s</string>
     <string name="mcp_port_title">MCP 端口</string>
     <string name="mcp_port_summary">当前端口 %s</string>
+    <string name="mcp_idle_timeout_title">MCP 空闲自动停止</string>
+    <string name="mcp_idle_timeout_summary">%s 分钟无请求后自动停止</string>
+    <string name="mcp_idle_timeout_disabled">常驻（不自动停止）</string>
     <string name="js_source_api_token_required_title">访问令牌保护</string>
     <string name="js_source_api_token_required_summary">开启时 Web 书源与 MCP 接口必须提供令牌；仅在可信网络中关闭</string>
     <string name="js_source_api_token_title">Web 与 MCP 访问令牌</string>
@@ -1657,6 +1660,12 @@
     <string name="import_status_new">新增</string>
     <string name="import_status_update">更新</string>
     <string name="import_status_exist">已有</string>
+    <string name="import_required_packs_missing">缺少扩展包 %1$s，点击去安装</string>
+    <string name="import_required_packs_disabled">扩展包 %1$s 未启用，点击去启用</string>
+    <string name="import_required_packs_needs_restart">扩展包 %1$s 需要重启应用后启用</string>
+    <string name="import_required_packs_invalid">扩展包 id 格式无效：%1$s</string>
+    <string name="import_required_packs_unknown">无法读取扩展包 %1$s 的状态</string>
+    <string name="import_required_packs_action">点击打开扩展包管理</string>
     <string name="auto_task_edit">编辑定时任务</string>
     <string name="auto_task_debug">调试任务</string>
     <string name="auto_task_name">任务名称</string>

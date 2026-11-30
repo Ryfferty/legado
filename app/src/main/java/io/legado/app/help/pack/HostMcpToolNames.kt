@@ -7,9 +7,9 @@ import java.util.Locale
  * these names (case-insensitively); [PackHost] installs this set as the
  * reserved names of the registration registry before any pack is admitted.
  *
- * Keep [BUILTIN] in sync with the tools registered by `McpToolServer`.
- * [PACK_MANAGEMENT] belongs to this framework and is registered by
- * `McpPackTools`; both groups are host-owned.
+ * Keep [BUILTIN] in sync with the tools registered by `McpToolServer` and
+ * `McpReadTools`. [PACK_MANAGEMENT] belongs to this framework and is registered
+ * by `McpPackTools`; all groups are host-owned.
  */
 object HostMcpToolNames {
 
@@ -27,6 +27,10 @@ object HostMcpToolNames {
         "clear_cookies",
         "eval_js",
         "check_source",
+        "get_bookshelf",
+        "get_reading_progress",
+        "search_books",
+        "get_book_content",
     )
 
     val PACK_MANAGEMENT: Set<String> = linkedSetOf(

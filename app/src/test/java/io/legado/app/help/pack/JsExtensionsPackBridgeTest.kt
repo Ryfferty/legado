@@ -7,6 +7,7 @@ import io.legado.pack.api.PackState
 import io.legado.pack.registry.PackRegistry
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -127,5 +128,24 @@ class JsExtensionsPackBridgeTest {
         }
         assertTrue(error.message!!.contains("[NEEDS_RESTART]"))
         assertNull(manager.lastBlockingInvocation)
+    }
+
+    @Test
+    fun `missing required packs point the user to pack management`() {
+        val declared = BookSource(
+            bookSourceUrl = "https://example.com/required",
+            bookSourceName = "Required",
+            requiredPacks = listOf("missing.pack"),
+        )
+        val error = assertThrows(IllegalStateException::class.java) {
+            declared.engineCall("missing.pack", "source_echo", "{}")
+        }
+        assertTrue(error.message!!.contains("[PACK_NOT_FOUND]"))
+        assertTrue(error.message!!.contains("扩展包管理"))
+
+        val undeclaredError = assertThrows(IllegalStateException::class.java) {
+            source.engineCall("missing.pack", "source_echo", "{}")
+        }
+        assertFalse(undeclaredError.message!!.contains("扩展包管理"))
     }
 }

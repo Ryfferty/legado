@@ -38,6 +38,8 @@ import io.legado.app.help.http.newCallStrResponse
 import io.legado.app.help.http.postForm
 import io.legado.app.help.http.postJson
 import io.legado.app.help.http.postMultipart
+import io.legado.app.help.pack.PackRoute
+import io.legado.app.help.pack.PackUrlRouter
 import io.legado.app.help.source.getShareScope
 import io.legado.app.help.source.getSharedGlobalStateKey
 import io.legado.app.model.Debug
@@ -52,6 +54,7 @@ import io.legado.app.utils.get
 import io.legado.app.utils.isJson
 import io.legado.app.utils.isJsonArray
 import io.legado.app.utils.isJsonObject
+import io.legado.app.utils.isPackUrl
 import io.legado.app.utils.isXml
 import io.legado.app.utils.stackTraceStr
 import kotlinx.coroutines.runBlocking
@@ -92,8 +95,8 @@ class AnalyzeUrl(
     private val readTimeout: Long? = null,
     private val callTimeout: Long? = null,
     private var coroutineContext: CoroutineContext = EmptyCoroutineContext,
-    headerMapF: Map<String, String>? = null,
-    hasLoginHeader: Boolean = true,
+    private val headerMapF: Map<String, String>? = null,
+    private val hasLoginHeader: Boolean = true,
     private val infoMap: MutableMap<String, String>? = null,
     private val extraParams: Map<String, String>? = null
 ) : JsExtensions {
@@ -109,6 +112,14 @@ class AnalyzeUrl(
     private var body: String? = null
     var urlNoQuery: String = ""
         private set
+
+    /**
+     * 总开关开启时在 analyzeUrl() 登记的 pack:// 路由。识别只登记，
+     * 不执行包代码、不进入 UrlOption/query 编码；执行发生在
+     * getStrResponseAwait()，首次调用才运行包代码。请求头规则不受路由
+     * 影响：始终按原版时序先执行，只是结果不进入 pack 分派。
+     */
+    private var packRoute: PackRoute? = null
     private var encodedForm: String? = null
     private var encodedQuery: String? = null
     private var charset: String? = null
@@ -136,6 +147,25 @@ class AnalyzeUrl(
         coroutineContext = coroutineContext.minusKey(ContinuationInterceptor)
         val urlMatcher = paramPattern.matcher(baseUrl)
         if (urlMatcher.find()) baseUrl = baseUrl.substring(0, urlMatcher.start())
+        // 纯增量时序：与原版完全一致——先执行请求头规则（header JSON/
+        // header JS/登录头），再执行 URL JS 与 URL 分析。任何规则（含只是
+        // 暂存/拼接了 pack:// 字面量、最终返回普通 HTTP 的 @js）的 URL JS
+        // 读到的 headerMap/source 变量都与未引入 pack:// 前相同。pack://
+        // 只影响 analyzeUrl() 的路由登记与请求阶段：命中路由不归一化、不进
+        // UrlOption，分派不携带请求头（头规则照常执行但结果不进入调用）。
+        applySourceHeaders()
+        initUrl()
+        val sourceKey = source?.getKey()
+        domain = sourceKey?.takeIf { NetworkUtils.getBaseUrl(it) == null }
+            ?: NetworkUtils.getSubDomain(url)
+    }
+
+    /**
+     * 书源 HTTP 头初始化：headerMapF 直接覆盖时只做拷贝，否则执行
+     * getHeaderMap（含 header JS 与登录头副作用）。与原版一致在构造期、
+     * URL JS 之前执行一次。
+     */
+    private fun applySourceHeaders() {
         (headerMapF ?: runScriptWithContext(coroutineContext) {
             source?.getHeaderMap(hasLoginHeader && isLoginHeaderSite(mUrl))
         })?.let {
@@ -145,10 +175,6 @@ class AnalyzeUrl(
                 headerMap.remove("proxy")
             }
         }
-        initUrl()
-        val sourceKey = source?.getKey()
-        domain = sourceKey?.takeIf { NetworkUtils.getBaseUrl(it) == null }
-            ?: NetworkUtils.getSubDomain(url)
     }
 
     /**
@@ -250,6 +276,21 @@ class AnalyzeUrl(
         val urlMatcher = paramPattern.matcher(ruleUrl)
         val urlNoOption =
             if (urlMatcher.find()) ruleUrl.substring(0, urlMatcher.start()) else ruleUrl
+        // pack:// 路由：总开关开启时只登记路由并原样保留 URL，不进入
+        // getAbsoluteURL 归一化、UrlOption 与 query 编码，也不执行包代码；
+        // 执行推迟到 getStrResponseAwait()。开关关闭时短路跳过，行为不变。
+        packRoute = null
+        if (urlNoOption.isPackUrl() && PackUrlRouter.isRouteEnabled()) {
+            packRoute = PackUrlRouter.parse(
+                urlNoOption,
+                hasUrlOptionSuffix = urlNoOption.length != ruleUrl.length,
+            )
+            url = urlNoOption.trim()
+            urlNoQuery = url
+            return
+        }
+        // 最终 URL 不是 pack 路由：请求头规则已在构造期按原版时序执行，
+        // headerMap（含 header JS/登录头）语义与原版一致。
         url = NetworkUtils.getAbsoluteURL(baseUrl, urlNoOption)
         NetworkUtils.getBaseUrl(url)?.let {
             baseUrl = it
@@ -458,6 +499,12 @@ class AnalyzeUrl(
         isTest: Boolean = false,
         skipRateLimit: Boolean = false
     ): StrResponse {
+        packRoute?.let { route ->
+            // pack:// 一期只做文本路由：调用结果直接作为响应体进入规则链，
+            // 不经过 Cookie/登录头/WebView/OkHttp，也不向包传递请求头；
+            // 失败显式抛红牌，不静默降级。
+            return StrResponse(url, PackUrlRouter.dispatch(route, source))
+        }
         if (type != null) {
             return StrResponse(url, HexUtil.encodeHexStr(getByteArrayAwait()))
         }
@@ -589,9 +636,22 @@ class AnalyzeUrl(
     }
 
     /**
+     * pack:// 路由一期仅支持文本响应；二进制/上传等绕过 getStrResponseAwait
+     * 的出口在此显式红牌，不回落 OkHttp 的 unexpected url。
+     */
+    private fun checkPackRouteTextOnly() {
+        if (packRoute != null) {
+            throw IllegalStateException(
+                "[PACK_ROUTE_TEXT_ONLY] pack:// 路由当前仅支持文本响应（getStrResponseAwait）"
+            )
+        }
+    }
+
+    /**
      * 访问网站,返回Response
      */
     suspend fun getResponseAwait(): Response {
+        checkPackRouteTextOnly()
         concurrentRateLimiter.withLimit {
             setCookie()
             val response = getClient().newCallResponse(retry) {
@@ -621,13 +681,18 @@ class AnalyzeUrl(
     /**
      * 返回一个errResponse
      */
-    fun getErrResponse(e: Throwable): Response = Response.Builder()
-        .request(Request.Builder().url(url).build())
-        .protocol(okhttp3.Protocol.HTTP_1_1)
-        .code(500)
-        .message(e.message ?: "Error Response")
-        .body(e.stackTraceStr.toResponseBody(null))
-        .build()
+    fun getErrResponse(e: Throwable): Response {
+        // pack:// 不是合法 HTTP URL，直接构造 Request 会抛出二次异常并掩蔽
+        // 原始错误；与 StrResponse 的降级一致改用占位 URL，保留原始异常文本。
+        val requestUrl = if (packRoute != null) "http://localhost/" else url
+        return Response.Builder()
+            .request(Request.Builder().url(requestUrl).build())
+            .protocol(okhttp3.Protocol.HTTP_1_1)
+            .code(500)
+            .message(e.message ?: "Error Response")
+            .body(e.stackTraceStr.toResponseBody(null))
+            .build()
+    }
 
     /**
      * 返回一个errStrResponse
@@ -697,6 +762,7 @@ class AnalyzeUrl(
      * 访问网站,返回ByteArray
      */
     suspend fun getByteArrayAwait(): ByteArray {
+        checkPackRouteTextOnly()
         getByteArrayIfDataUri()?.let {
             return it
         }
@@ -713,6 +779,7 @@ class AnalyzeUrl(
      * 访问网站,返回InputStream
      */
     suspend fun getInputStreamAwait(): InputStream {
+        checkPackRouteTextOnly()
         getByteArrayIfDataUri()?.let {
             return ByteArrayInputStream(it)
         }
@@ -729,6 +796,7 @@ class AnalyzeUrl(
      * 上传文件
      */
     suspend fun upload(fileName: String, file: Any, contentType: String): StrResponse {
+        checkPackRouteTextOnly()
         return getClient().newCallStrResponse(retry) {
             url(urlNoQuery)
             val bodyMap = GSON.fromJsonObject<HashMap<String, Any>>(body).getOrNull()!!
@@ -793,6 +861,7 @@ class AnalyzeUrl(
      *获取处理过阅读定义的urlOption和cookie的GlideUrl
      */
     fun getGlideUrl(): GlideUrl {
+        checkPackRouteTextOnly()
         setCookie()
         return GlideUrl(url, GlideHeaders(headerMap))
     }
@@ -819,6 +888,7 @@ class AnalyzeUrl(
         private val queryEncoder =
             RFC3986.UNRESERVED.orNew(PercentCodec.of("!$%&()*+,/:;=?@[\\]^`{|}"))
         fun AnalyzeUrl.getMediaItem(): MediaItem {
+            checkPackRouteTextOnly()
             setCookie()
             return ExoPlayerHelper.createMediaItem(url, headerMap)
         }

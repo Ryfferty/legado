@@ -139,6 +139,7 @@ class ContentProcessor private constructor(
         replaceEnabledOverride: Boolean? = null,
         titleReplaceRulesOverride: List<ReplaceRule>? = null,
         contentReplaceRulesOverride: List<ReplaceRule>? = null,
+        contentHook: ((String) -> String)? = null,
     ): BookContent {
         var mContent = content
         var sameTitleRemoved = false
@@ -237,6 +238,12 @@ class ContentProcessor private constructor(
             }
             useHtmlMap.forEach { (placeholder, originalContent) ->
                 mContent = mContent.replace(placeholder, originalContent)
+            }
+            //内容 hook（扩展包净化环节）：替换规则链与占位还原之后、标题重加
+            //与分段之前。必须在 contentReplaceEnabled 块之外——手动替换模式
+            //关闭替换链时 hook 仍应生效；null 时此处与原版行为一致。
+            if (contentHook != null && mContent.isNotEmpty()) {
+                mContent = contentHook.invoke(mContent)
             }
         }
         var titleLineCount = 0

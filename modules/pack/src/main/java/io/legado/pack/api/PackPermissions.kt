@@ -14,12 +14,21 @@ class PackPermissionSet(
     mcpTools: Set<String>,
     writeToolNames: Set<String> = emptySet(),
     apiRoutes: Set<String> = emptySet(),
+    contentHooks: Set<String> = emptySet(),
 ) {
     val capabilities: Set<PackCapability> = immutableSet(capabilities)
     val sourceCommands: Set<String> = immutableSet(sourceCommands)
     val mcpTools: Set<String> = immutableSet(mcpTools)
     val writeToolNames: Set<String> = immutableSet(writeToolNames)
     val apiRoutes: Set<String> = immutableSet(apiRoutes)
+
+    /**
+     * Content hook declarations as `name:command` pairs. A hook runs on every
+     * chapter body the user reads, so it is consent-bearing: the import
+     * confirmation hash covers it and a pack cannot add or re-point a hook
+     * after the user has approved a different declaration set.
+     */
+    val contentHooks: Set<String> = immutableSet(contentHooks)
 
     init {
         require(writeToolNames.all { it in mcpTools }) {
@@ -30,10 +39,17 @@ class PackPermissionSet(
     val requiresOpenNetworkApproval: Boolean
         get() = network is NetworkPolicy.Open
 
-    /** Lower-case SHA-256 over a deterministic permission description. */
+    /**
+     * Lower-case SHA-256 over a deterministic permission description.
+     *
+     * The canonical format is versioned: `v2` adds the `hooks` line, so every
+     * digest computed by an older framework build is stale. Persisted grants
+     * and write-tool entries bound to a `v1` hash therefore fail closed after
+     * an upgrade until the host surface re-confirms the pack.
+     */
     fun digest(): String {
         val canonical = buildString {
-            append("pack-permissions/v1\n")
+            append("pack-permissions/v2\n")
             append("pack=").append(packId.value).append('\n')
             append("capabilities=")
                 .append(capabilities.map { it.name }.sorted().joinToString(","))
@@ -43,6 +59,7 @@ class PackPermissionSet(
             append("tools=").append(mcpTools.sorted().joinToString(",")).append('\n')
             append("writeTools=").append(writeToolNames.sorted().joinToString(",")).append('\n')
             append("routes=").append(apiRoutes.sorted().joinToString(",")).append('\n')
+            append("hooks=").append(contentHooks.sorted().joinToString(",")).append('\n')
         }
         return MessageDigest.getInstance("SHA-256")
             .digest(canonical.toByteArray(Charsets.UTF_8))
@@ -57,6 +74,7 @@ class PackPermissionSet(
         mcpTools: Set<String> = this.mcpTools,
         writeToolNames: Set<String> = this.writeToolNames,
         apiRoutes: Set<String> = this.apiRoutes,
+        contentHooks: Set<String> = this.contentHooks,
     ): PackPermissionSet = PackPermissionSet(
         packId = packId,
         capabilities = capabilities,
@@ -65,6 +83,7 @@ class PackPermissionSet(
         mcpTools = mcpTools,
         writeToolNames = writeToolNames,
         apiRoutes = apiRoutes,
+        contentHooks = contentHooks,
     )
 
     override fun equals(other: Any?): Boolean =
@@ -75,7 +94,8 @@ class PackPermissionSet(
             sourceCommands == other.sourceCommands &&
             mcpTools == other.mcpTools &&
             writeToolNames == other.writeToolNames &&
-            apiRoutes == other.apiRoutes
+            apiRoutes == other.apiRoutes &&
+            contentHooks == other.contentHooks
 
     override fun hashCode(): Int {
         var result = packId.hashCode()
@@ -85,6 +105,7 @@ class PackPermissionSet(
         result = 31 * result + mcpTools.hashCode()
         result = 31 * result + writeToolNames.hashCode()
         result = 31 * result + apiRoutes.hashCode()
+        result = 31 * result + contentHooks.hashCode()
         return result
     }
 

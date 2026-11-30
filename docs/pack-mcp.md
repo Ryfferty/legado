@@ -24,6 +24,8 @@
 - 成功：`code = "OK"`、`isError = false`（`PackJson.kt:41`）。
 - 失败：`code` 为 `PackErrorCode` wire 值（如 `PACK_NOT_FOUND`、`INVALID_REQUEST`）或 `REPORT_NOT_FOUND`，`isError = true`；诊断失败时 `data` 为完整 `PackDiagnostic` 对象（code/message/path/details）。
 - 超时/取消映射为 `TIMEOUT`/`CANCELLED`，不会伪装成成功。
+- 宿主内置工具也使用同一封套：`McpToolServer` 的 13 个书源/调试工具和 `McpReadTools` 的 4 个阅读工具。
+  内置工具另有 `NOT_FOUND`、`BUSY`、`SERVICE_UNAVAILABLE`、`SCRIPT_ERROR` 错误码。
 
 ## 3. 宿主管理工具（`McpPackTools.register`）
 
@@ -44,7 +46,7 @@
 
 - 包 manifest 的 `mcpTools` 由 bridge 投影到**全局共享**的一个 MCP Server，注册名就是 manifest 里的**裸工具名**（如 `demo_add`），不加前缀（`PackMcpBridge.kt:150` `desired[spec.name]`、`installLocked` `Tool(name = name…)`）。
 - **保留名**（大小写不敏感）不得使用，manifest 校验即报 `TOOL_CONFLICT`（`HostMcpToolNames.RESERVED`）：
-  - BUILTIN：`save_source`、`debug_source`、`list_sources`、`get_source`、`delete_sources`、`get_http_logs`、`get_http_log`、`set_http_log_recording`、`get_cookies`、`set_cookie`、`clear_cookies`、`eval_js`、`check_source`
+  - BUILTIN：`save_source`、`debug_source`、`list_sources`、`get_source`、`delete_sources`、`get_http_logs`、`get_http_log`、`set_http_log_recording`、`get_cookies`、`set_cookie`、`clear_cookies`、`eval_js`、`check_source`、`get_bookshelf`、`get_reading_progress`、`search_books`、`get_book_content`
   - PACK_MANAGEMENT：上表 8 个 `pack_*` 工具
 - 同名冲突在注册表阶段报 `REGISTRATION_CONFLICT`/`TOOL_CONFLICT`；注册失败的包会得到告警（可通过 `pack_list`/`pack_info` 的 `mcpWarnings` 读取），不静默丢弃。
 - 注册的 `Tool` 带注解：读工具 `readOnlyHint=true`；写工具 `destructiveHint=true`；并带元数据：

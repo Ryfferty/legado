@@ -736,6 +736,9 @@
     <string name="web_port_summary">Current port %s</string>
     <string name="mcp_port_title">MCP port</string>
     <string name="mcp_port_summary">Current port %s</string>
+    <string name="mcp_idle_timeout_title">MCP idle auto-stop</string>
+    <string name="mcp_idle_timeout_summary">Stops after %s minutes without requests</string>
+    <string name="mcp_idle_timeout_disabled">Stays running (no auto-stop)</string>
     <string name="js_source_api_token_required_title">Require access token</string>
     <string name="js_source_api_token_required_summary">When enabled, Web source and MCP APIs require the token. Only disable this on a trusted network.</string>
     <string name="js_source_api_token_title">Web and MCP access token</string>
@@ -1774,6 +1777,12 @@
     <string name="import_status_new">New</string>
     <string name="import_status_update">Update</string>
     <string name="import_status_exist">Exists</string>
+    <string name="import_required_packs_missing">Missing pack: %1$s. Tap to install.</string>
+    <string name="import_required_packs_disabled">Pack disabled: %1$s. Tap to enable.</string>
+    <string name="import_required_packs_needs_restart">Pack %1$s needs an app restart before use.</string>
+    <string name="import_required_packs_invalid">Invalid pack id: %1$s</string>
+    <string name="import_required_packs_unknown">Unable to read the status of pack %1$s</string>
+    <string name="import_required_packs_action">Tap to open pack management</string>
     <string name="auto_task_edit">Edit automatic task</string>
     <string name="auto_task_debug">Debug task</string>
     <string name="auto_task_name">Task name</string>

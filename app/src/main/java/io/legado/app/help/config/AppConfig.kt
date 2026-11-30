@@ -35,6 +35,8 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
     val paragraphReadProgress get() = appCtx.getPrefBoolean(PreferKey.paragraphReadProgress, true)
     private const val JS_SOURCE_API_PREFS = "js_source_api_credentials"
     private const val JS_SOURCE_API_TOKEN = "token"
+    private const val DEFAULT_MCP_IDLE_TIMEOUT_MINUTES = 30
+    private const val MAX_MCP_IDLE_TIMEOUT_MINUTES = 24 * 60
 
     val isCronet: Boolean
         get() = appCtx.getPrefBoolean(PreferKey.cronet)
@@ -574,8 +576,30 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
             appCtx.putPrefInt(PreferKey.mcpPort, value)
         }
 
+    /**
+     * MCP 服务空闲自动停止时间（分钟），0 表示不自动停止（低功耗常驻）。
+     */
+    var mcpIdleTimeoutMinutes: Int
+        get() = appCtx.getPrefInt(
+            PreferKey.mcpIdleTimeoutMinutes,
+            DEFAULT_MCP_IDLE_TIMEOUT_MINUTES
+        ).coerceIn(0, MAX_MCP_IDLE_TIMEOUT_MINUTES)
+        set(value) {
+            appCtx.putPrefInt(
+                PreferKey.mcpIdleTimeoutMinutes,
+                value.coerceIn(0, MAX_MCP_IDLE_TIMEOUT_MINUTES)
+            )
+        }
+
     val jsSourceApiTokenRequired: Boolean
         get() = appCtx.getPrefBoolean(PreferKey.jsSourceApiTokenRequired, true)
+
+    /**
+     * pack:// URL 路由总开关，默认关闭。仅在 AnalyzeUrl 已识别出
+     * pack:// URL 后短路读取（未识别时不触碰），关闭时书源行为与原版一致。
+     */
+    val packUrlRouteEnabled: Boolean
+        get() = appCtx.getPrefBoolean(PreferKey.packUrlRouteEnabled, false)
 
     var jsSourceApiToken: String?
         get() = appCtx.getSharedPreferences(JS_SOURCE_API_PREFS, MODE_PRIVATE)

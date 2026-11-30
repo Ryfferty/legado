@@ -12,6 +12,9 @@ enum class PackCapability {
     API_ROUTES,
     SOURCE_COMMANDS,
     SELF_TEST,
+    TTS,
+    UI,
+    CONTENT_HOOK,
     SCHEDULER;
 
     companion object {
@@ -153,6 +156,67 @@ data class CommandSpec(
     }
 }
 
+/**
+ * Declarative text-to-speech engine exported by one pack.
+ *
+ * [command] is invoked by the host itself (`PackCaller.Host` +
+ * `PackEntryPoint.DirectCommand`) with `{"text": ..., "speechRate": ...}` and
+ * must return an audio payload (`audioBase64` or a pack-data-relative `file`).
+ * A declaration never runs package code; the first synthesis loads the
+ * component lazily like any other command.
+ */
+data class TtsEngineSpec(
+    val name: String,
+    val command: String,
+    val description: String = "",
+) {
+    init {
+        require(isValidName(name)) { "invalid TTS engine name: '$name'" }
+        require(CommandSpec.isValidName(command)) { "invalid TTS command name: '$command'" }
+        require(description.length <= 512) { "TTS engine description is too long" }
+    }
+
+    companion object {
+        private val NAME_FORMAT = Regex("[a-z][a-z0-9_-]{0,63}")
+
+        fun isValidName(name: String): Boolean =
+            name.length <= 64 && NAME_FORMAT.matches(name) && !name.endsWith("_") && !name.endsWith("-")
+    }
+}
+
+/**
+ * A declared host content hook. Phase 1 binds every declared hook to one
+ * stage: chapter-body purification. The host invokes [command] itself
+ * (`PackCaller.Host` + `PackEntryPoint.DirectCommand`) with
+ * `{"content": ...}` and must receive `{"content": ...}` back; a declaration
+ * never runs package code, the first hooked chapter loads the component
+ * lazily like any other command. No `sourceExported` is required.
+ */
+data class HookSpec(
+    val name: String,
+    val command: String,
+    val description: String = "",
+) {
+    init {
+        require(isValidName(name)) { "invalid content hook name: '$name'" }
+        require(CommandSpec.isValidName(command)) { "invalid content hook command name: '$command'" }
+        require(description.length <= 512) { "content hook description is too long" }
+    }
+
+    companion object {
+        /**
+         * Every declared hook runs once per chapter body entering the reading
+         * pipeline, so the count is bounded like the other declarative lists.
+         */
+        const val MAX_PER_PACK: Int = 8
+
+        private val NAME_FORMAT = Regex("[a-z][a-z0-9_-]{0,63}")
+
+        fun isValidName(name: String): Boolean =
+            name.length <= 64 && NAME_FORMAT.matches(name) && !name.endsWith("_") && !name.endsWith("-")
+    }
+}
+
 /** MCP tool declaration. [isWrite] is only an authorization hint for the host. */
 data class ToolSpec(
     val name: String,
@@ -235,6 +299,180 @@ data class SelfTestSpec(
     }
 }
 
+/** Mount slot kinds a pack may declare in the `ui` section. */
+enum class PackUiKind(val wire: String) {
+    BUTTON("button"),
+    ICON("icon"),
+    BAR("bar"),
+    PAGE("page"),
+}
+
+/**
+ * A declarative UI mount. Declaring an entry mounts nothing by itself: the
+ * host renders it from the UI registry snapshot of the enabled packs, and a
+ * click resolves to a command invocation that re-checks admission. Nothing
+ * here grants the pack arbitrary UI or host permissions — a UI declaration
+ * is metadata, not a grant (it is not part of [PackPermissionSet]).
+ */
+sealed interface PackUiSpec {
+
+    val id: String
+    val kind: PackUiKind
+
+    /** Custom button (e.g. reader menu); [command] runs when the user taps it. */
+    data class Button(
+        override val id: String,
+        val title: String,
+        val command: String,
+    ) : PackUiSpec {
+        override val kind: PackUiKind get() = PackUiKind.BUTTON
+
+        init {
+            require(PackUiSpec.isValidId(id)) { "invalid UI button id: '$id'" }
+            require(PackUiSpec.isValidTitle(title)) { "invalid UI button title" }
+            require(CommandSpec.isValidName(command)) { "invalid UI button command: '$command'" }
+        }
+    }
+
+    /** Static in-package icon asset (png, webp or jpg); never executed. */
+    data class Icon(
+        override val id: String,
+        val path: RelativePath,
+    ) : PackUiSpec {
+        override val kind: PackUiKind get() = PackUiKind.ICON
+
+        init {
+            require(PackUiSpec.isValidId(id)) { "invalid UI icon id: '$id'" }
+            require(PackUiSpec.isIconPath(path)) { "UI icon must be a png, webp or jpg file" }
+        }
+    }
+
+    /** Discover-page section; [command] returns the section's entries. */
+    data class Bar(
+        override val id: String,
+        val title: String,
+        val command: String,
+    ) : PackUiSpec {
+        override val kind: PackUiKind get() = PackUiKind.BAR
+
+        init {
+            require(PackUiSpec.isValidId(id)) { "invalid UI bar id: '$id'" }
+            require(PackUiSpec.isValidTitle(title)) { "invalid UI bar title" }
+            require(CommandSpec.isValidName(command)) { "invalid UI bar command: '$command'" }
+        }
+    }
+
+    /**
+     * Host-rendered page: either a self-describing form [command] or an
+     * in-package HTML [path] shown in a host WebView. Exactly one of the two
+     * must be declared.
+     */
+    data class Page(
+        override val id: String,
+        val title: String,
+        val command: String? = null,
+        val path: RelativePath? = null,
+    ) : PackUiSpec {
+        override val kind: PackUiKind get() = PackUiKind.PAGE
+
+        init {
+            require(PackUiSpec.isValidId(id)) { "invalid UI page id: '$id'" }
+            require(PackUiSpec.isValidTitle(title)) { "invalid UI page title" }
+            require((command == null) != (path == null)) {
+                "a UI page must declare exactly one of command or path"
+            }
+            command?.let {
+                require(CommandSpec.isValidName(it)) { "invalid UI page command: '$it'" }
+            }
+        }
+    }
+
+    companion object {
+        const val MAX_PER_KIND: Int = 16
+        const val MAX_TITLE_CHARS: Int = 256
+        private val ID_FORMAT = Regex("[a-z][a-z0-9_-]{0,63}")
+        private val ICON_EXTENSIONS = setOf("png", "webp", "jpg")
+
+        fun isValidId(id: String): Boolean =
+            id.length <= 64 && ID_FORMAT.matches(id) && !id.endsWith("_") && !id.endsWith("-")
+
+        fun isValidTitle(title: String): Boolean =
+            title.isNotBlank() && title.length <= MAX_TITLE_CHARS
+
+        fun isIconPath(path: RelativePath): Boolean =
+            path.value.substringAfterLast('.', "").lowercase(Locale.ROOT) in ICON_EXTENSIONS
+    }
+}
+
+/**
+ * The `ui` section of one pack: declarative mounts the host may render while
+ * the pack is registered. Entries are metadata only and become host-visible
+ * through the UI registry snapshot; disabling or uninstalling the pack
+ * removes them in the same atomic step as its registration.
+ */
+class PackUi(
+    buttons: List<PackUiSpec.Button> = emptyList(),
+    icons: List<PackUiSpec.Icon> = emptyList(),
+    bars: List<PackUiSpec.Bar> = emptyList(),
+    pages: List<PackUiSpec.Page> = emptyList(),
+) {
+    val buttons: List<PackUiSpec.Button> = immutableList(buttons)
+    val icons: List<PackUiSpec.Icon> = immutableList(icons)
+    val bars: List<PackUiSpec.Bar> = immutableList(bars)
+    val pages: List<PackUiSpec.Page> = immutableList(pages)
+
+    init {
+        require(buttons.size <= PackUiSpec.MAX_PER_KIND) {
+            "a pack may declare at most ${PackUiSpec.MAX_PER_KIND} UI buttons"
+        }
+        require(icons.size <= PackUiSpec.MAX_PER_KIND) {
+            "a pack may declare at most ${PackUiSpec.MAX_PER_KIND} UI icons"
+        }
+        require(bars.size <= PackUiSpec.MAX_PER_KIND) {
+            "a pack may declare at most ${PackUiSpec.MAX_PER_KIND} UI bars"
+        }
+        require(pages.size <= PackUiSpec.MAX_PER_KIND) {
+            "a pack may declare at most ${PackUiSpec.MAX_PER_KIND} UI pages"
+        }
+        require(all().map { it.id }.toSet().size == all().size) {
+            "UI ids must be unique within a pack"
+        }
+    }
+
+    val isEmpty: Boolean
+        get() = buttons.isEmpty() && icons.isEmpty() && bars.isEmpty() && pages.isEmpty()
+
+    /** All mounts in declaration order: buttons, icons, bars, pages. */
+    fun all(): List<PackUiSpec> = buttons + icons + bars + pages
+
+    /** Commands referenced by command-bearing mounts (buttons, bars, form pages). */
+    fun commandReferences(): List<String> =
+        buttons.map { it.command } + bars.map { it.command } + pages.mapNotNull { it.command }
+
+    override fun equals(other: Any?): Boolean =
+        other is PackUi &&
+            buttons == other.buttons &&
+            icons == other.icons &&
+            bars == other.bars &&
+            pages == other.pages
+
+    override fun hashCode(): Int {
+        var result = buttons.hashCode()
+        result = 31 * result + icons.hashCode()
+        result = 31 * result + bars.hashCode()
+        result = 31 * result + pages.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "PackUi(buttons=${buttons.size}, icons=${icons.size}, bars=${bars.size}, " +
+            "pages=${pages.size})"
+
+    companion object {
+        val EMPTY = PackUi()
+    }
+}
+
 /**
  * Parsed and validated pack manifest.
  *
@@ -259,6 +497,9 @@ class PackManifest(
     mcpTools: List<ToolSpec> = emptyList(),
     apiRoutes: List<RouteSpec> = emptyList(),
     selfTests: List<SelfTestSpec> = emptyList(),
+    ttsEngines: List<TtsEngineSpec> = emptyList(),
+    ui: PackUi = PackUi.EMPTY,
+    hooks: List<HookSpec> = emptyList(),
 ) {
     val components: List<ComponentSpec> = immutableList(components)
     val commands: List<CommandSpec> = immutableList(commands)
@@ -266,6 +507,11 @@ class PackManifest(
     val mcpTools: List<ToolSpec> = immutableList(mcpTools)
     val apiRoutes: List<RouteSpec> = immutableList(apiRoutes)
     val selfTests: List<SelfTestSpec> = immutableList(selfTests)
+    val ttsEngines: List<TtsEngineSpec> = immutableList(ttsEngines)
+    val hooks: List<HookSpec> = immutableList(hooks)
+
+    /** Already immutable; kept as a plain property to match the section pattern. */
+    val ui: PackUi = ui
 
     init {
         require(schemaVersion >= 1) { "schemaVersion must be >= 1" }
@@ -291,6 +537,9 @@ class PackManifest(
         require(selfTests.map { it.name }.toSet().size == selfTests.size) {
             "self-test names must be unique within a pack"
         }
+        require(ttsEngines.map { it.name }.toSet().size == ttsEngines.size) {
+            "TTS engine names must be unique within a pack"
+        }
         require(commands.all { componentById(it.componentId) != null }) {
             "every command must reference a declared component"
         }
@@ -303,6 +552,21 @@ class PackManifest(
         require(selfTests.all { commandByName(it.command) != null }) {
             "every self-test must reference a declared command"
         }
+        require(ttsEngines.all { commandByName(it.command) != null }) {
+            "every TTS engine must reference a declared command"
+        }
+        require(ui.commandReferences().all { commandByName(it) != null }) {
+            "every UI mount must reference a declared command"
+        }
+        require(hooks.size <= HookSpec.MAX_PER_PACK) {
+            "a pack may declare at most ${HookSpec.MAX_PER_PACK} content hooks"
+        }
+        require(hooks.map { it.name }.toSet().size == hooks.size) {
+            "content hook names must be unique within a pack"
+        }
+        require(hooks.all { commandByName(it.command) != null }) {
+            "every content hook must reference a declared command"
+        }
         require(mcpTools.isEmpty() || PackCapability.MCP_TOOLS in capabilities) {
             "MCP tools require capability MCP_TOOLS"
         }
@@ -311,6 +575,15 @@ class PackManifest(
         }
         require(selfTests.isEmpty() || PackCapability.SELF_TEST in capabilities) {
             "self-tests require capability SELF_TEST"
+        }
+        require(ttsEngines.isEmpty() || PackCapability.TTS in capabilities) {
+            "TTS engines require capability TTS"
+        }
+        require(ui.isEmpty || PackCapability.UI in capabilities) {
+            "UI mounts require capability UI"
+        }
+        require(hooks.isEmpty() || PackCapability.CONTENT_HOOK in capabilities) {
+            "content hooks require capability CONTENT_HOOK"
         }
         require(commands.none { it.sourceExported } || PackCapability.SOURCE_COMMANDS in capabilities) {
             "source-exported commands require capability SOURCE_COMMANDS"
@@ -331,6 +604,9 @@ class PackManifest(
             mcpTools = mcpTools.map { it.name }.toSet(),
             writeToolNames = mcpTools.filter { it.isWrite }.map { it.name }.toSet(),
             apiRoutes = apiRoutes.map { it.name }.toSet(),
+            // Name and command: a hook re-pointed at another command changes
+            // what runs on every chapter body and must re-trigger confirmation.
+            contentHooks = hooks.map { "${it.name}:${it.command}" }.toSet(),
         )
 
     fun copy(
@@ -349,6 +625,9 @@ class PackManifest(
         mcpTools: List<ToolSpec> = this.mcpTools,
         apiRoutes: List<RouteSpec> = this.apiRoutes,
         selfTests: List<SelfTestSpec> = this.selfTests,
+        ttsEngines: List<TtsEngineSpec> = this.ttsEngines,
+        ui: PackUi = this.ui,
+        hooks: List<HookSpec> = this.hooks,
     ): PackManifest = PackManifest(
         schemaVersion = schemaVersion,
         id = id,
@@ -365,6 +644,9 @@ class PackManifest(
         mcpTools = mcpTools,
         apiRoutes = apiRoutes,
         selfTests = selfTests,
+        ttsEngines = ttsEngines,
+        ui = ui,
+        hooks = hooks,
     )
 
     override fun equals(other: Any?): Boolean =
@@ -383,7 +665,10 @@ class PackManifest(
             network == other.network &&
             mcpTools == other.mcpTools &&
             apiRoutes == other.apiRoutes &&
-            selfTests == other.selfTests
+            selfTests == other.selfTests &&
+            ttsEngines == other.ttsEngines &&
+            ui == other.ui &&
+            hooks == other.hooks
 
     override fun hashCode(): Int {
         var result = schemaVersion
@@ -401,6 +686,9 @@ class PackManifest(
         result = 31 * result + mcpTools.hashCode()
         result = 31 * result + apiRoutes.hashCode()
         result = 31 * result + selfTests.hashCode()
+        result = 31 * result + ttsEngines.hashCode()
+        result = 31 * result + ui.hashCode()
+        result = 31 * result + hooks.hashCode()
         return result
     }
 
@@ -430,4 +718,12 @@ object PackArchiveSpec {
     const val MAX_MANIFEST_CHARS: Int = 1_048_576
     const val MAX_USERSCRIPT_HEADER_LINES: Int = 512
     const val MAX_USERSCRIPT_HEADER_LINE_CHARS: Int = 4_096
+
+    /**
+     * Import-time byte cap for one declared UI icon file. Pixel dimensions
+     * are not checked on import: the parser is side-effect free and the JVM
+     * path has no image decoder, so the rendering host enforces them before
+     * display.
+     */
+    const val MAX_ICON_FILE_BYTES: Long = 524_288L
 }

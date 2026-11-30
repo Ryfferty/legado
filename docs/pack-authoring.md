@@ -1,0 +1,616 @@
+# 扩展包作者教程：从选形态到发布链接
+
+本文是给扩展包作者的**全流程教程**：选形态 → 写 manifest 与命令 → 本地验证 → 构建 ZIP → 在 App 导入 →
+自检 → 与书源/订阅源/朗读/界面联动 → 发布链接。
+
+规范与运行时的权威描述分别在 `docs/pack-spec.md`（包格式/manifest）与 `docs/pack-api.md`
+（运行时可调用面）。本文只使用仓库当前已落码的能力，并明确标出**未运行验证**的部分。
+
+配套示范：
+
+- 演示包：`sample-packs/demo-source-tools/`（纯离线 JS 包，含 `demo-source-tools.zip`）
+- 示范书源集：`sample-packs/demo-sources/`（JS 书源 / 规则书源 / RSS 源各一个）
+
+---
+
+## 1. 选形态
+
+### 1.1 运行时形态
+
+| 形态 | 运行方式 | 能做什么 | 不能假设什么 |
+| --- | --- | --- | --- |
+| JS | 独立 Rhino 沙箱，跨边界只有 `__packApi` 原语 | 纯计算、JSON/文本加工、`java.engineCall` 目标、`pack://` 命令、TTS（返回 Base64 音频） | 没有文件 API、Android Context、ClassLoader；不能写包内 `data/`；DEX/native 可做的事它不能做 |
+| DEX | 进程内 `DexClassLoader`，入口实现 `PackEntry` | 使用 Java 库、读写包内 `data/`、实现任意命令 | **进程内可信代码**，没有与 JS 同等的沙箱隔离；崩溃/卡死只能隔离并如实报告 |
+| native | 进程内 `dlopen`（file/memfd），导出 ABI-1 符号 | 复用 C/C++ 库、自定义高性能实现、写 `data/` | 同为进程内可信代码；需按 ABI 提供 `.so`；memfd 仅 API 30+，低版本请求 memfd 是显式失败，不回退 |
+
+选择建议（仅建议，不是规范）：
+
+- 先用 JS 能做完的，不要引入 DEX/native；
+- 需要现成 Java 库或包内文件写回时再选 DEX；
+- 需要现成 C/C++ 库或 JNI 级性能时再选 native；
+- 三种形态可以在一个 ZIP 包里组合，命令按组件 id 引用。
+
+### 1.2 包格式
+
+| 格式 | 适用 | 限制 |
+| --- | --- | --- |
+| 单文件 JS（`// ==Pack==` 头） | 只有 JS 组件、无图标/页面文件 | 不能声明 DEX/native；不能声明 `ui`（无文件可引用）；仍可用 `@ttsEngine`/`@contentHook` 头键；头键与正文有行数/长度上限 |
+| ZIP（根条目 `pack.json`） | JS/DEX/native 任意组合、`ui` 图标与页面、需要随包资源 | `pack.json` 必须在 ZIP 根目录，不能包一层目录；条目名走 `RelativePath` 规则 |
+
+本教程的演示包用 ZIP：它既能演示 manifest 全字段写法，也方便演示“构建”这一步。
+
+---
+
+## 2. 写 manifest 与命令
+
+### 2.1 最小目录
+
+```text
+demo-source-tools/
+  pack.json     # ZIP 根条目，严格 JSON
+  main.js       # JS 组件入口
+```
+
+`pack.json`（节选自 `sample-packs/demo-source-tools/pack.json`）：
+
+```json
+{
+    "schemaVersion": 1,
+    "id": "demo-source-tools",
+    "name": "演示书源工具箱",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "packLib": ">=1.0.0 <2.0.0",
+    "description": "纯离线示范包……",
+    "author": "Legado Pack Samples",
+    "capabilities": ["SOURCE_COMMANDS", "SELF_TEST"],
+    "components": [
+        { "id": "main", "type": "js", "entry": "main.js" }
+    ],
+    "commands": [
+        {
+            "name": "search",
+            "component": "main",
+            "description": "按 keyword/page 返回离线示例书籍",
+            "source": true
+        }
+    ],
+    "selfTests": [
+        { "name": "search-default", "command": "search", "timeoutMs": 5000 }
+    ]
+}
+```
+
+要点：
+
+- **严格 JSON**：重复字段、未知字段、浮点数当整数都会以 `MANIFEST_INVALID` 拒绝；
+- `id` 是永久标识：`[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*`，不得为 Windows 保留名；
+- `versionCode` 用于覆盖升级，必须从 1 起严格递增；
+- `packLib` 是版本门，推荐 `">=1.0.0 <2.0.0"`；
+- `components` 与 `commands` 不能为空；命令必须引用已声明组件；
+- 能力只是声明：使用 `mcpTools`/`apiRoutes`/`selfTests`/`ttsEngines`/`ui`/`hooks`/`source:true` 命令时，
+  必须同时声明对应能力，否则 manifest 校验直接拒绝；
+- 不声明 `network` 就是“无网络”，包内 HTTP 原语会拒绝一切请求。
+
+### 2.2 JS 命令协议
+
+`main.js` 在包 worker 上执行一次，必须定义：
+
+```js
+globalThis.__packExports = {
+    search: function (arg) {
+        // arg 是 JSON.parse 后的值；空参数为 null
+        return { keyword: arg && arg.keyword ? String(arg.keyword) : "", books: [] };
+    }
+};
+```
+
+- 命令名与 `__packExports` 属性一一对应；
+- 入参是唯一一个 JSON 值（对象/数组/标量/null）；空字符串表示 `null`；
+- 返回值必须可 JSON 序列化：函数、循环引用、Java 对象、超过 1,048,576 字符或 64 层深度的值会被拒绝；
+- 抛异常即调用失败；错误会变成类型化诊断，不会静默变成 `undefined`/空串；
+- **自检调用参数为空**：`selfTest` 执行命令时 `argJson=""`，命令必须能处理 `null`（演示包的 `search`
+  在空参数时返回全部示例书）。
+
+### 2.3 向书源导出命令
+
+普通书源 JS、JS 书源函数、订阅源规则通过 `java.engineCall` 调包时，命令必须：
+
+1. 声明 `"source": true`；
+2. manifest 声明能力 `SOURCE_COMMANDS`。
+
+命令没有 `source:true` 时，书源侧桥接调用报 `[PERMISSION_DENIED]`；声明了 `source:true` 却没有
+`SOURCE_COMMANDS` 能力时，manifest 校验阶段直接拒绝。只给宿主自己用的命令（TTS/UI/hooks/自检）不需要
+`source:true`。
+
+### 2.4 可选段：TTS / UI / hooks
+
+这三类都是“声明元数据 + 命令实现”的挂载，导入/启用不执行代码：
+
+- `ttsEngines`：朗读引擎。命令收到 `{"text","speechRate"}`，返回 `{"audioBase64"}` 或
+  `{"file"}`；需要能力 `TTS`。契约见 `docs/pack-api.md` §6。
+- `ui`：按钮/图标/发现页栏/页面。点击与取数由宿主以 `DirectCommand` 调用命令；需要能力 `UI`。
+  契约见 `docs/pack-api.md` §11，字段见 `docs/pack-spec.md` §12。
+- `hooks`：内容净化挂点。每个 hook 绑定一个命令，宿主在阅读净化链里调用；需要能力
+  `CONTENT_HOOK`。详见本文 §7.6。
+
+---
+
+## 3. 本地验证（可执行）
+
+App 导入校验是最终权威；在打包前可以先做下面这些**本机检查**。它们不能替代 Gradle 构建/单测/设备验收。
+
+### 3.1 JS 语法
+
+```bash
+node --check sample-packs/demo-source-tools/main.js
+node --check sample-packs/demo-sources/demo.engine-source.js
+```
+
+通过时无输出。本教程交付时实际执行并确认两个文件均通过。
+
+### 3.2 JSON 语法
+
+```bash
+python3 - <<'PY'
+import json
+paths = [
+    "sample-packs/demo-source-tools/pack.json",
+    "sample-packs/demo-sources/demo.rule-source.json",
+    "sample-packs/demo-sources/demo.rss-source.json",
+]
+for path in paths:
+    json.load(open(path, encoding="utf-8"))
+print(len(paths), "JSON files parse OK")
+PY
+```
+
+Windows 上如果 `python3`/`python` 指向应用商店占位符，请改用你本机 Python 3 的绝对路径；PowerShell
+不支持 `<<` heredoc，可把脚本存成 `check_json.py` 后执行 `python check_json.py`。本教程交付时用本机
+Anaconda Python 3.13 执行上面的等价脚本，输出为 `3 JSON files parse OK`。
+
+### 3.3 命令逻辑冒烟（Node 模拟）
+
+下面脚本把 `main.js` 放进 `vm` 沙箱，直接调用 `__packExports`，并检查 `pack://` 地址里的 JSON。
+保存为 `harness.js` 后执行 `node harness.js sample-packs/demo-source-tools/main.js`：
+
+```js
+const fs = require('fs');
+const vm = require('vm');
+const sandbox = {};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox);
+const ex = sandbox.__packExports;
+
+function argOf(url) {
+    const i = String(url).indexOf('?arg=');
+    if (i < 0) throw new Error('missing arg: ' + url);
+    return JSON.parse(decodeURIComponent(url.substring(i + 5)));
+}
+
+const search = ex.search(null);
+if (search.total !== 2) throw new Error('search(null) failed');
+const book = ex.book(argOf(search.books[0].bookUrl));
+const chapters = ex.chapters(argOf(book.tocUrl));
+const raw = ex.chapter(argOf(chapters[0].url));
+const polished = ex.polish({ text: raw.text });
+if (!polished.html.startsWith('<p>')) throw new Error('polish failed');
+const detail = ex.reviews({ action: 'detail', paraIndex: 1 });
+if (!JSON.parse(detail.items[0].content).text) throw new Error('review protocol failed');
+console.log('harness OK', search.total, chapters.length, polished.paragraphs);
+```
+
+上面是精简版脚本（只打印一行 `harness OK …`）。本教程交付时另跑了覆盖全部 8 个命令与 `pack://` arg
+解码的扩展版脚本，实际输出：
+
+```text
+pack harness OK: search, book, chapters, chapter, polish, feed, article, reviews
+search(null).total=2, search("入门").total=1
+chapters=3, polish.paragraphs=3, feed.items=2
+review summary items=2, detail items=2, first content.text=第一段写得很稳，离线也能有段评。
+```
+
+另外用 Node 直接执行了 `demo.engine-source.js` 的 `search/getBookInfo/getChapters/getContent/getReviewSummary/
+getReviewDetail`（以桩替换 `java.engineCall` 指向同一份 `__packExports`），输出：
+
+```text
+js source harness OK: books=1, chapters=3, commands=search,book,chapters,chapter,polish,reviews,reviews
+```
+
+这些检查证明示例数据与协议形状自洽，**不证明** manifest 能通过宿主解析器、不证明 Rhino 沙箱能执行该脚本、
+也不证明 App 内导入与阅读可用。
+
+### 3.4 manifest 结构自检（可选，非宿主校验）
+
+```python
+import json
+
+m = json.load(open("sample-packs/demo-source-tools/pack.json", encoding="utf-8"))
+allowed = {
+    "schemaVersion", "id", "name", "version", "versionCode", "packLib",
+    "description", "author", "capabilities", "network", "components",
+    "commands", "mcpTools", "apiRoutes", "selfTests", "ttsEngines", "ui", "hooks",
+}
+assert set(m) <= allowed, set(m) - allowed
+caps = set(m["capabilities"])
+components = {c["id"] for c in m["components"]}
+commands = {c["name"]: c for c in m["commands"]}
+for command in m["commands"]:
+    assert command["component"] in components
+    if command.get("source"):
+        assert "SOURCE_COMMANDS" in caps
+for case in m["selfTests"]:
+    assert case["command"] in commands
+print("manifest structural check OK")
+```
+
+本机实际输出：
+
+```text
+manifest structural check OK: demo-source-tools 8 commands, 2 self-tests
+```
+
+这只是作者侧的结构自查（字段名、组件/命令引用、能力门），**不校验** id 正则、版本门语义、网络策略、
+路径包含性、UI 图标/页面文件；这些以宿主 `PackManifestParser`/导入器为准。
+
+### 3.5 本地检查覆盖不到什么
+
+- manifest 的语义校验（组件引用、能力门、路径包含性、UI 图标/页面存在性）由宿主导入器执行；
+- JS 沙箱可用的全局对象与原语由宿主 Rhino 运行时决定，Node 通过不代表 Rhino 通过；
+- DEX/native 的装载、ABI、memfd 行为必须用对应构建与设备验证；
+- 自检、超时、配额、红牌展示只有 App 内才能验收。
+
+---
+
+## 4. 构建 ZIP（实际执行）
+
+### 4.1 Windows PowerShell
+
+在 `sample-packs/demo-source-tools/` 下执行：
+
+```powershell
+Compress-Archive -Path pack.json,main.js -DestinationPath demo-source-tools.zip -Force
+```
+
+### 4.2 Linux / macOS / Git Bash（有 `zip` 时）
+
+```bash
+cd sample-packs/demo-source-tools
+zip -X demo-source-tools.zip pack.json main.js
+```
+
+### 4.3 校验
+
+```bash
+unzip -l sample-packs/demo-source-tools/demo-source-tools.zip
+sha256sum sample-packs/demo-source-tools/demo-source-tools.zip
+```
+
+本教程交付时实际执行（PowerShell 构建）的输出：
+
+```text
+Archive:  demo-source-tools.zip
+  Length      Date    Time    Name
+---------  ---------- -----   ----
+     2365  2026-11-28 22:52   pack.json
+    12932  2026-11-28 23:22   main.js
+---------                     -------
+    15297                     2 files
+ef230a75508458b1d0d9de743362da298ab6f12aba978b5c42b629dfde77139c *demo-source-tools.zip
+```
+
+构建要点：
+
+- `pack.json` 必须是 ZIP 根条目；不要打包成 `demo-source-tools/pack.json`；
+- ZIP 条目名必须符合 `RelativePath`（`/` 分隔、无 `..`、无反斜杠、无盘符）；
+- 导入器只支持 STORED/DEFLATE 两种压缩方法；
+- 升级时改 `version` 与递增 `versionCode`，其余字段按需更新；权限变化会要求重新确认。
+
+---
+
+## 5. 在 App 导入（操作指引）
+
+以下步骤需要先有一个包含扩展包框架的宿主构建（本教程交付时**未执行** Gradle 构建）。
+
+1. 构建并安装宿主：
+
+   ```bash
+   cd legado
+   ./gradlew :app:assembleAppDebug
+   ```
+
+   本仓库的工具链环境变量（JDK/SDK/Gradle 缓存位置）见工作区根 `AGENTS.md`。
+
+2. 打开 **设置 → 其它设置 → 扩展包管理**。
+3. 右上角菜单 → **本地导入**，选择 `demo-source-tools.zip`（导入器接受 `.zip`/`.pack`/`.js`）。
+4. 在导入确认对话框核对：
+   - 包标识、名称、版本、`packLib`；
+   - 能力与命令列表（`source:true` 会标注“书源可调用”）；
+   - 网络策略（本包“无网络”）；
+   - DEX/native 可信代码警告（本包没有）；
+   - `network=open` 必须勾选同意才能安装（本包没有）；写工具默认不勾选。
+5. 点“安装”。此阶段只发布 manifest 元数据，不执行包代码。
+6. 回到列表，打开右侧开关**启用**包。
+7. 首次被书源/自检/路由调用时才加载 `main.js`。
+
+当前版本的导入入口只有**本地文件**（SAF）；没有 URL 导入、仓库索引或包签名校验。发布链接的用法见 §8。
+
+---
+
+## 6. 自检
+
+1. 扩展包管理列表 → 条目右侧菜单 → **运行自检**；
+2. 报告按 runId 展示用例状态、耗时、输出与诊断；
+3. 演示包声明了两个用例：
+   - `search-default`：以空参数调用 `search`，应 PASS；
+   - `reviews-summary`：以空参数调用 `reviews`（默认 summary），应 PASS。
+4. 菜单 → **查看自检报告** 可在不执行包代码的情况下重新读取最近一次报告。
+
+自检的边界：
+
+- 只执行 manifest `selfTests` 声明的命令，参数固定为空；不要写依赖外部参数的用例；
+- PASS 只代表该命令在当次调用中成功返回；不代表所有命令、所有书源联动都可用；
+- 失败/超时/返回非法会进诊断；红牌会使包标记 BROKEN，需要修复或重新导入；
+- 自检与普通调用一样受懒加载、超时与 worker 队列约束。
+
+---
+
+## 7. 联动用法
+
+### 7.1 `java.engineCall`（同步取包结果）
+
+书源规则 JS、JS 书源函数、订阅源规则 JS 都可以用（下面的 `key`/`page` 来自 JS 书源函数参数或
+`AnalyzeUrl` 的 `@js:` 绑定；普通规则 JS 没有这两个绑定，请改用当前规则里实际存在的变量或常量）：
+
+```js
+var json = java.engineCall("demo-source-tools", "search",
+    JSON.stringify({ keyword: key, page: page }));
+var data = JSON.parse(json);
+```
+
+契约（实现：`app/src/main/java/io/legado/app/help/pack/PackSourceBridge.kt`）：
+
+- `arg` 必须是 JSON 字符串；空/省略表示 `null`；
+- 返回值是包命令的 JSON 文本（`String?`），不是 Java 对象；
+- 调用身份由宿主计算（`PackCaller.Source`），脚本不能伪造；
+- 准入六层：非主线程、源身份、包状态、`source:true` 导出、`expectedRef`、JSON 参数；
+- 包状态/权限/超时等失败是带 `[CODE]` 的异常文本：`PACK_NOT_FOUND`、`PACK_DISABLED`、
+  `NEEDS_RESTART`、`PERMISSION_DENIED`、`TIMEOUT` 等；命令不存在、参数不是合法 JSON 等前置校验会直接
+  抛 `IllegalArgumentException`/`IllegalStateException`，同样不会静默返回空；
+- 不向包传递书源 Cookie 或请求头；
+- **不能在主线程调用**；规则引擎/JS 书源都在后台线程执行，正常用法不受影响。
+
+示例：`sample-packs/demo-sources/demo.engine-source.js` 的 `search` / `getContent` / 段评函数；
+`sample-packs/demo-sources/demo.rule-source.json` 的正文加工规则。
+
+### 7.2 `requiredPacks`（书源依赖声明）
+
+只有**书源**（`BookSource`）有这个可选字段：
+
+```json
+{
+  "bookSourceUrl": "https://demo.invalid/demo-rule-source",
+  "bookSourceName": "离线示范·规则书源",
+  "requiredPacks": ["demo-source-tools"]
+}
+```
+
+- 导入时只提示“未安装/已禁用/需重启/id 非法”，**不阻断导入**；
+- 运行时 `engineCall` 报 `[PACK_NOT_FOUND]` 时，如果当前书源声明了该包，错误文本会附加安装指引；
+- 订阅源/HTTP TTS 没有该字段，错误文本与旧版一致；
+- JS 书源的 `config.requiredPacks` 同样生效（JS 源导入后也是 `BookSource`）；
+- 它只是提示与错误增强，不是访问控制；真正的准入仍是包状态 + `source:true`。
+
+### 7.3 `pack://` 路由（把包结果当抓取响应）
+
+开启 **设置 → 其它设置 → 「pack:// 路由」**（默认关闭）后，书源/订阅源可以把抓取 URL 写成：
+
+```text
+pack://<包id>/<命令>?arg=<URL 编码的 JSON>
+```
+
+示例（规则书源的搜索）：
+
+```json
+"searchUrl": "@js:'pack://demo-source-tools/search?arg=' + encodeURIComponent(JSON.stringify({keyword:key,page:page}))"
+```
+
+要点：
+
+- `@js:` 在 URL 分析阶段执行，`key`/`page` 是既有绑定；用 `encodeURIComponent` 编码 JSON，避免 `,{`
+  被当成 UrlOption 后缀；
+- 解析只接受 `<包id>/<命令>` 两段路径；只允许一个 `arg=`；`#`、非法百分号/UTF-8 都是
+  `[PACK_ROUTE_INVALID]`；
+- 与 `engineCall` 共用同一准入链与 `source:true` 导出声明；不传 Cookie/请求头；
+- 返回的 JSON 文本作为响应体进入既有规则链；规则链里的 baseUrl 是 `http://localhost/`；
+- **只支持文本出口**：封面/图片/音频/上传/字节流会得到 `[PACK_ROUTE_TEXT_ONLY]`，不回落 OkHttp；
+- 总开关关闭时 `AnalyzeUrl` 走原路径，书源行为与未引入该 scheme 前一致；
+- 错误码：`[PACK_ROUTE_DISABLED]`、`[PACK_ROUTE_INVALID]`、`[PACK_ROUTE_TEXT_ONLY]`，其余复用
+  `engineCall` 的错误码。
+
+示例：`demo.rule-source.json` 的搜索/详情/目录/段评，`demo.rss-source.json` 的列表与文章链接。
+
+### 7.4 `ui` 挂载
+
+manifest：
+
+```json
+"capabilities": ["UI"],
+"ui": {
+  "buttons": [{ "id": "demo_button", "title": "演示按钮", "command": "ui_button" }],
+  "bars":    [{ "id": "demo_bar", "title": "演示栏", "command": "ui_bar" }],
+  "pages":   [{ "id": "demo_page", "title": "演示页", "command": "ui_page" }]
+}
+```
+
+- 每类 ≤16 项；`id` 跨类唯一；`title` ≤256；命令必须已声明；
+  **`id` 为 `[a-z][a-z0-9_-]{0,63}`**（不以 `_`/`-` 结尾，不含点号等分隔符）；
+- `buttons` 收到 `{}`，可返回 `{"message":"..."}`；`bars` 返回
+  `{"entries":[{"title":"...","page":"<同包 ui.pages id>"}]}`；
+- `pages` 两种模式：`command` 表单页（`{"action":"schema"}` / `{"action":"submit","values":{...}}`）
+  或 `path` 包内 HTML（WebView 打开，外网/越界 file 请求被拦截）；
+- 声明只是元数据，不授予权限；卸载/停用随注册快照撤销；陈旧引用在准入阶段失败；
+- `ui.icons` 在扩展包管理列表行渲染（每包展示声明的第一个图标）：文件必须为
+  `png`/`webp`/`jpg`、≤512 KB，且**任一边 ≤512 px**——像素尺寸在显示前由宿主
+  校验（`PackUiMounts.MAX_ICON_DIMENSION_PX`），超限/缺失/不可解码会在状态行
+  以红牌文本呈现，图标不显示。
+
+完整命令协议见 `docs/pack-api.md` §11。
+
+### 7.5 `ttsEngines`（朗读引擎）
+
+manifest：
+
+```json
+"capabilities": ["TTS"],
+"ttsEngines": [{ "name": "demo-tts", "command": "tts_speak", "description": "演示引擎" }]
+```
+
+- 命令必须已在 `commands` 中声明，不需要 `source:true`；
+- 选择值为 `pack:<packId>:<engineName>`，出现在朗读引擎选择列表；
+- 命令收到 `{"text":"...","speechRate":<整数>}`；
+- 必须且只能返回 `{"audioBase64":"..."}` 或 `{"file":"<包内 data/ 相对路径>"}`，可选 `format`；
+- JS 包只能用 `audioBase64`，受 1,048,576 字符 JSON 上限约束（约 786 KiB 音频），长段需切分；
+- `file` 仅 DEX/native 等能写 `data/` 的运行时可用，路径越界/不存在/超 16 MiB 都是红牌；
+- 单段超时按 30s 硬上限申请，worker 队列容量为 1，宿主按段串行调用；
+- 失败会红牌并暂停朗读，**不会**静默回落系统 TTS。
+
+完整契约见 `docs/pack-api.md` §6。
+
+### 7.6 `hooks`（内容净化挂点）
+
+manifest：
+
+```json
+"capabilities": ["CONTENT_HOOK"],
+"hooks": [{ "name": "demo-clean", "command": "content_hook", "description": "演示净化" }]
+```
+
+- 每个包最多 8 个 hook，名字唯一，命令必须已声明；不需要 `source:true`；
+- 声明进入 `PackPermissionSet.digest()`（按 `name:command` 对）：升级时新增/改名/改指向会改变权限摘要，
+  用户需要重新确认，包不能在确认后悄悄加挂点；
+- 宿主在**阅读链路**的净化阶段调用：`ContentProcessor.getContent` 的替换规则链与 HTML 占位还原之后、
+  标题重加与分段之前；hook 看到的是已去重复标题、已重分段、已简繁转换、`adaptSpecialStyle` 开启时
+  含还原 HTML 片段的纯文本；只作用于 `ReadBook.processChapterContent`，不进入章节缓存写回、导出、
+  Web 正文、搜索文本与编辑正文，hook 输出永不落盘；
+- 调用身份 `PackCaller.Host` + `DirectCommand`，入参 `{"content":"<当章正文>"}`，返回必须是
+  `{"content":"<处理后正文>"}`（非空字符串）；
+- 串行顺序：包按 id 稳定排序，包内 hook 按声明顺序；前一个输出是后一个输入；
+- 状态：ENABLED 与 BROKEN 参与（成功即自愈），DISABLED/NEEDS_RESTART 跳过；没有任何包声明 hook 时
+  返回 `null`，`getContent` 与原版行为一致；
+- 失败＝红牌：诊断进日志并 toast，正文保留该次调用前的文本，后续包继续，不把错误文本写进正文；
+- 入参/返回受 1,048,576 字符 JSON 上限约束（含 JSON 转义）：入参超长时该 hook 不执行并报
+  `IMPORT_LIMIT_EXCEEDED`，返回非法/超长按红牌处理；
+- 超时：单次默认 10s、硬上限 30s；worker 队列容量为 1，与同包其他调用串行；
+- 注意：hook 对**所有书籍**的阅读正文生效（没有按书源过滤的字段），启用前请确认这是你想要的行为。
+
+完整命令契约见 `docs/pack-api.md` §12。
+
+状态说明：本工作树中 `app/src/main/java/io/legado/app/help/pack/PackContentHook.kt`、
+`ContentProcessor.kt` 的 `contentHook` 参数与 `ReadBook.kt` 的调用点均已落码；本批**未运行**构建与测试。
+演示包**没有**声明 hooks，避免安装后影响所有书籍正文。
+
+### 7.7 联动方式怎么选
+
+| 需求 | 用法 |
+| --- | --- |
+| 规则/JS 里同步取一段结构化数据 | `java.engineCall` |
+| 让包结果直接作为一次抓取响应（搜索页、详情页、目录、段评页、RSS 列表） | `pack://` |
+| 声明书源依赖、改善缺包提示 | `requiredPacks` |
+| 阅读菜单按钮、发现页栏、设置里的扩展页面 | `ui` |
+| 让包提供朗读引擎 | `ttsEngines` |
+| 对阅读正文做统一净化 | `hooks` |
+
+---
+
+## 8. 发布链接
+
+当前版本没有仓库索引、没有包签名校验、也没有 App 内 URL 导入。发布链接的职责只是**分发文件**：
+
+1. 递增 `versionCode`，重新构建 ZIP；
+2. 计算 SHA-256：
+
+   ```bash
+   sha256sum demo-source-tools.zip
+   ```
+
+3. 把 ZIP 上传到稳定地址（例如 GitHub Releases 的 release asset、对象存储或静态站点）；
+4. 在发布说明里给出：
+   - 直接下载链接；
+   - SHA-256；
+   - `id`、`version`、`versionCode`、`packLib`；
+   - 能力/网络/是否含 DEX/native；
+   - 导入步骤与依赖（如“需先开启 pack:// 路由”）；
+5. 使用者下载后走 §5 的本地导入。
+
+建议：
+
+- 同时发布源码（`pack.json` + 脚本/DEX 源码），便于审查；
+- 含 DEX/native 的包必须明确写“进程内可信代码，无同等沙箱隔离”；
+- 升级保持同一个 `id`，`versionCode` 单调递增；权限变化会让用户重新确认；
+- 不要声称链接“一键安装”——当前必须下载后本地导入；
+- 不要声称有签名/仓库信任链——当前代码没有这些机制，来源与校验和由发布者自行维护。
+
+---
+
+## 9. 常见错误与排查
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| `MANIFEST_INVALID`，指向未知字段 | manifest 写了当前版本不支持的字段（如拼错的 `hook`/`ui` 子字段） | 对照 `docs/pack-spec.md` 字段表；未知字段一律删除 |
+| `MANIFEST_INVALID`，能力门 | 用了 `source:true`/`selfTests`/`ttsEngines`/`ui`/`hooks` 但没声明对应能力 | 补 `SOURCE_COMMANDS`/`SELF_TEST`/`TTS`/`UI`/`CONTENT_HOOK` |
+| `PACKLIB_INCOMPATIBLE` | `packLib` 与宿主框架版本不匹配 | 改为 `">=1.0.0 <2.0.0"` 或按宿主版本调整 |
+| `PACK_NOT_FOUND` | 包未安装，或 id 写错 | 安装包；书源可加 `requiredPacks` 获得安装指引 |
+| `PACK_DISABLED` / `NEEDS_RESTART` | 包被停用/需重启 | 启用；必要时重启进程 |
+| `PERMISSION_DENIED` | 命令没有 `source:true`，或书源调了未导出命令 | 在 manifest 命令上加 `"source": true` 并声明 `SOURCE_COMMANDS` |
+| `PACK_ROUTE_DISABLED` | 总开关未开 | 设置 → 其它设置 → 打开「pack:// 路由」 |
+| `PACK_ROUTE_TEXT_ONLY` | 用 pack:// 取图片/音频/上传/字节流 | 一期只支持文本响应；这些出口改用真实 URL |
+| `PACK_ROUTE_INVALID` | URL 路径/arg/百分号编码不合法，或带 `,{...}` 选项 | 用 `encodeURIComponent(JSON.stringify(...))` 生成 arg |
+| 自检失败但命令手测正常 | 自检参数为空，命令未处理 `null` | 命令对空参数给默认值 |
+| `TIMEOUT` | 命令超过单次上限 | 拆分任务/减少计算；超时是红牌，不静默降级 |
+| JS 包返回大对象失败 | 超过 1,048,576 字符或 64 层深度 | 分页/裁剪；TTS 按句切分 |
+
+---
+
+## 10. 交付检查清单
+
+- [ ] `pack.json` 是严格 JSON，`schemaVersion:1`，`id` 合法且稳定；
+- [ ] `versionCode` 已递增；`packLib` 与目标宿主匹配；
+- [ ] 每个命令引用已声明组件；JS 入口定义了对应 `__packExports`；
+- [ ] 需要书源调用的命令有 `source:true` 且声明 `SOURCE_COMMANDS`；
+- [ ] 每个可选段都有对应能力声明（`MCP_TOOLS`/`API_ROUTES`/`SELF_TEST`/`TTS`/`UI`/`CONTENT_HOOK`）；
+- [ ] 未声明 `network` 时包内没有任何网络调用；声明 `open` 时有 `reason` 并准备导入告知；
+- [ ] 所有包内路径是 `RelativePath`，不越出包目录；
+- [ ] 自检覆盖最小路径，且能处理空参数；
+- [ ] ZIP 根条目是 `pack.json`，没有多包一层目录；
+- [ ] 已在本机跑过 `node --check`/JSON 解析/命令冒烟（如适用）；
+- [ ] 已在目标宿主执行导入、启用、自检；涉及书源/订阅/TTS/UI/hooks 的，逐项做联动验收；
+- [ ] 发布说明含 SHA-256、版本、能力、网络与 DEX/native 风险提示。
+
+---
+
+## 11. 本教程的执行记录
+
+**已实际执行（2026-11-28，本机）**：
+
+```text
+node --check sample-packs/demo-source-tools/main.js            -> 通过
+node --check sample-packs/demo-sources/demo.engine-source.js   -> 通过
+Python json.load(pack.json, demo.rule-source.json, demo.rss-source.json) -> 3 JSON files parse OK
+Node 包命令冒烟（8 个命令 + pack:// arg 解码）                -> pack harness OK
+Node JS 书源函数冒烟（search/getBookInfo/getChapters/
+  getContent/getReviewSummary/getReviewDetail）                -> js source harness OK
+Python manifest 结构自检（字段/引用/能力门）                  -> 8 commands, 2 self-tests
+PowerShell Compress-Archive 构建 demo-source-tools.zip         -> 成功
+unzip -l                                                       -> 根条目 pack.json + main.js
+sha256sum                                                      -> ef230a75508458b1d0d9de743362da298ab6f12aba978b5c42b629dfde77139c
+```
+
+**未执行**：
+
+- `./gradlew :app:assembleAppDebug`、`:app:testAppDebugUnitTest`、`:app:lintAppDebug`；
+- App 内导入、启用、自检、书源搜索/阅读、订阅阅读、段评、TTS、UI、hooks 实测；
+- DEX/native 编译与设备装载。
+
+因此本文的 App 步骤是操作指引，不是已验收结果；manifest 语义与运行时行为以宿主构建后的实际表现为准。

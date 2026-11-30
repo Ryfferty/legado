@@ -123,26 +123,87 @@ X-Legado-Token = 设置中配置的令牌（访问令牌保护开启时）
 }
 ```
 
-服务提供 13 个工具：`save_source`、`debug_source`、`list_sources`、`get_source`、`delete_sources`、
-`get_http_logs`、`get_http_log`、`set_http_log_recording`、`get_cookies`、`set_cookie`、
-`clear_cookies`、`eval_js`、`check_source`。书源写入、删除、调试、日志开关、Cookie 持久层写入和清理、
-脚本求值及批量校验均可能修改应用状态；`check_source` 会按当前应用配置更新书源分组、错误备注和响应时间。
-校验期间若书源被删除或重新保存，该项会标记为未完成，旧校验结果不会覆盖新记录。
+服务按需运行：启动后若连续 30 分钟没有新的 MCP 请求且没有正在处理的请求，会自动停止，
+效果与手动关闭一致；之后需要重新打开“MCP 服务”开关才能再次连接。空闲时间可在
+“设置 > 其他设置 > MCP 空闲自动停止”中调整，设为 0 表示常驻、不自动停止。
+请求处理期间（包括 `debug_source`、`eval_js`、`check_source` 等长任务）不会触发自动停止；
+GET 事件流连接只刷新活动时间，不计为正在处理的请求，保持打开也不会阻止空闲停止；
+未通过 `X-Legado-Token` 校验的请求也不会延长空闲时间。应用不会在系统开机时自动启动 MCP 服务。
+
+服务内置 17 个工具：书源与调试相关 13 个——`save_source`、`debug_source`、`list_sources`、`get_source`、
+`delete_sources`、`get_http_logs`、`get_http_log`、`set_http_log_recording`、`get_cookies`、`set_cookie`、
+`clear_cookies`、`eval_js`、`check_source`；书架与阅读只读 4 个——`get_bookshelf`、`get_reading_progress`、
+`search_books`、`get_book_content`。除内置工具外，服务基线还会注册 8 个宿主扩展包管理/自检工具——
+`pack_list`、`pack_info`、`pack_selftest`、`pack_selftest_report`、`pack_tool_permissions`、
+`pack_set_write_tool`、`pack_set_enabled`、`pack_uninstall`——以及扩展包 manifest `mcpTools` 声明的动态工具；
+这些工具同样受 `X-Legado-Token` 保护。书源写入、删除、调试、日志开关、Cookie 持久层写入和清理、
+脚本求值及批量校验均可能修改应用状态；`check_source` 按当前应用校验配置执行校验，结果只写回
+`book_source_check_states` 中的校验状态、错误详情与校验时间，以及 `book_sources.respondTime`，
+不修改书源分组或备注。校验期间若书源被删除或重新保存，该项会标记为未完成，旧校验结果不会覆盖新记录。
 客户端取消 MCP 请求不会中止已经启动的应用内校验，可在应用的校验通知中手动停止。
+全部内置工具、宿主扩展包管理工具与扩展包工具使用同一个结构化封套：
+结果同时放在 `content` 文本块（整条 JSON 字符串）和
+`structuredContent` 中，形如 `{"code":"OK","data":null,"message":"...","isError":false}`。成功时 `code` 为
+`OK`、`isError` 为 `false`；失败时 `isError` 为 `true`，`code` 为稳定错误码：`INVALID_REQUEST`（参数缺失或非法）、
+`NOT_FOUND`（书源或记录不存在）、`BUSY`（调试或校验通道被占用）、`SERVICE_UNAVAILABLE`（校验服务未启动）、
+`TIMEOUT`（脚本求值或书源调试超时）、`SCRIPT_ERROR`（脚本执行抛错）、`INTERNAL`（其他内部错误）。`message` 保留原有
+可读说明；书源与调试相关 13 个工具暂不填充 `data`（固定为 `null`），书架与阅读工具在 `data` 中返回结构化对象。
+包工具调用结果另含 `requestId` 与 `elapsedMs`。旧版返回纯文本的客户端需要改为读取封套，`content[0].text`
+现在是整条 JSON。
 书源全文、未脱敏 Cookie 与已脱敏 HTTP 日志仍可能包含敏感业务数据，请只向可信客户端开放服务。
 `debug_source` 返回的调试输出不会脱敏，也可能包含请求参数、书源正文或其他敏感内容。
 调试期间会发送 `notifications/message` 日志；请求 `_meta.progressToken` 时还会同步发送
 `notifications/progress`。通知超时或客户端不支持通知不会影响最终的完整有界日志结果。
+调试达到超时时间时工具返回 `TIMEOUT`（`isError=true`），`message` 中保留已收到的有界部分日志，不会伪装成成功。
 `check_source` 也会在每个书源得到明确结果后发送日志和可选进度通知，最终汇总仍以该次校验会话的结果快照为准。
+调试通道锁按 MCP 客户端会话隔离：同一会话内 `debug_source`、`eval_js`、`check_source` 共用一条通道并保持互斥，
+并发调用的后来者立即返回 `BUSY`；不同会话各自持有独立通道，一个会话的调试不会再让其他会话收到 `BUSY`。
+应用内 `Debug` 调试引擎同样按会话隔离：每个 MCP 客户端会话拥有独立的调试运行，两个会话的
+`debug_source`/`eval_js` 可以真正同时执行；日志按书源 URL 路由，不同书源的并发调试日志互不干扰。
+同一书源（包括都未绑定书源 URL 的 `eval_js`）被多个会话同时调试时，该书的普通日志行会同时送达这些会话；
+但调试的终止信号（解析完成或解析出错的日志行）只定向送达产生该事件的会话本身：一个会话的调试结束或失败，
+不会提前完成或取消另一会话仍在执行的调试，后者会继续运行到自身的完成事件，或超时后按超时契约返回
+`TIMEOUT` 与已收到的部分日志。应用内不经调试会话发出的完成/失败信号（例如自动任务在书源上跑完时发出的完成
+日志行）同样不会送达任何 MCP 会话的调试运行，即使书源相同；这类信号只会送达正在查看同源的应用自身调试界面
+（与历史单通道引擎的投递一致），因此自动任务与 MCP 调试互不干扰。
+应用自身的调试入口（书源/RSS 调试界面、调试 WebSocket）仍占用唯一的旧通道：任一 MCP 会话调试运行期间，
+应用自身调试入口返回“占用中”；反之，应用自身调试运行期间 MCP 调试返回 `BUSY`。自动任务不注册调试运行、
+不占用调试通道，只按上述规则发出日志行。
+通道按需创建、调用结束即释放，获取不等待，因此没有跨会话排队造成的死锁或饿死。
+`check_source` 受应用校验服务本身限制，同一时刻只运行一批校验（另一批进行中返回 `BUSY`），
+但允许与 MCP 会话的调试运行并存（应用自身调试运行期间仍返回 `BUSY`），不再因其他 MCP 会话正在调试而返回 `BUSY`。
 `get_cookies` 返回持久层与会话层合并后的未脱敏 Cookie；`set_cookie` 只合并写入持久层，
 同名会话 Cookie 在当前会话中仍优先；`clear_cookies` 会同时清理持久层、会话层和 WebView Cookie。
 `eval_js` 可在应用书源环境执行任意 JavaScript，令牌等同于书源脚本执行权限；求值结果和 `java.log`
 输出不会脱敏，也可能访问网络、Cookie、缓存及已绑定书源的数据。传入书源 URL 只绑定其运行时身份，
 不会自动执行该书源的 `mainJs`。
 
+扩展包 manifest `mcpTools` 动态注册的工具也支持进度：请求携带 `_meta.progressToken` 时，每次调用会发送
+开始和结束两条 `notifications/message`（logger 为 `legado.pack_tool`）以及对应的 `notifications/progress`
+（`progress` 依次为 1、2，`total` 为 2，`message` 与日志行相同）；未携带 `progressToken` 时不会产生
+任何额外通知。当前扩展包运行时没有逐行进度事件，因此进度只表示调用开始和结束，最终结果仍以工具返回的
+`{code,data,message,isError}` 封套为准；通知超时或丢失不影响包工具的执行与返回值。
+
+后 4 个书架与阅读工具是严格本地只读工具：只查询 Room 数据库和本地章节缓存，不访问在线书源、
+不写数据库、不修改书架、阅读进度或搜索缓存，返回统一为 `{code,data,message,isError}` 结构化封套。
+`get_bookshelf` 只列书架上非临时书，支持 `search`、`limit`（1..200，默认 50）和 `offset`；
+`get_reading_progress` 省略 `url` 时取书架最近阅读的书，返回持久化章节位置、按
+`max(totalChapterNum, 本地章节数)` 计算的 `progressPercent`、本机累计阅读时长 `readTimeMs` 与阅读记录开关状态；
+`search_books` 省略 `url` 时匹配书架书名/作者，提供 `url` 时匹配该书本地章节目录标题，
+不做在线书源搜索；`get_book_content` 只返回已持久化的章节缓存，缓存未命中返回 `NOT_FOUND` 且不联网抓取。
+它只读取缓存文件本身，不修复 EPUB 缓存、不物化本地书章节，也不触发 WebDAV 或远端书籍恢复下载；
+本地书章节只有在已有缓存文件时才可读取（EPUB 在应用内阅读时会自动物化缓存），工具不会主动生成缓存。
+这 4 个工具是单次本地查询，不发送进度通知；它们只在 MCP 服务启动后随服务注册，未启动时不暴露。
+
 服务还会将应用内置 Markdown 帮助文档作为只读 resources 暴露，URI 格式为 `legado://help/<文件名>`，
 例如 `legado://help/jsHelp` 和 `legado://help/ruleHelp`。客户端可先列出 resources，再按 URI 读取；
 返回内容使用 UTF-8 和 `text/markdown`，不会修改应用状态。
+
+MCP 不新增 WebSocket 通道：该端点本身是 Streamable HTTP，进度与日志通知经 SDK 的 SSE 事件流下发；
+另开 WS 会形成第二套握手鉴权面，并绕开现有的 Host/Origin 校验。上文
+`ws://127.0.0.1:1235/bookSourceDebug` 等 WebSocket 属于 Web 服务（监听 Web 端口 + 1），
+与 MCP 端口（默认 `1236`）、`/mcp` 路径和 `X-Legado-Token` 鉴权相互独立，不承载 MCP 通知。
+客户端需要保持 GET SSE 事件流才能实时收到 `notifications/progress`；事件流不可用时以工具结果为准。
 
 #### 获取替换规则
 

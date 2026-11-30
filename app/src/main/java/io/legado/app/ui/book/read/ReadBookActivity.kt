@@ -51,6 +51,7 @@ import io.legado.app.help.HighlightStyle
 import io.legado.app.help.HighlightStyles
 import io.legado.app.help.IntentData
 import io.legado.app.help.TTS
+import io.legado.app.help.pack.PackUiMounts
 import io.legado.app.help.book.BookHelp
 import io.legado.app.help.book.ContentProcessor
 import io.legado.app.help.book.isAudio
@@ -167,6 +168,7 @@ import io.legado.app.utils.sysScreenOffTime
 import io.legado.app.utils.throttle
 import io.legado.app.utils.toastOnUi
 import io.legado.app.utils.visible
+import io.legado.pack.api.PackUiSpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers.Default
 import kotlinx.coroutines.Dispatchers.IO
@@ -295,6 +297,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         PopupAction(this)
     }
     private var readerOverflowPopup: PopupAction? = null
+    private var packUiMountsSynced: Boolean = false
     override val isInitFinish: Boolean get() = viewModel.isInitFinish
     override val isScroll: Boolean get() = binding.readView.isScroll
     private val isAutoPage get() = binding.readView.isAutoPage
@@ -716,6 +719,27 @@ class ReadBookActivity : BaseReadBookActivity(),
                 ReadBook.syncProgress({ progress -> sureNewProgress(progress) })
             }
         }
+        syncPackUiMounts()
+    }
+
+    /**
+     * 扩展包挂载首访同步: 冷启动进入阅读页时触发一次仅元数据的注册恢复
+     * (参照 McpToolServer 启动先例), 之后溢出菜单每次弹出都按快照现读。
+     * 无包快速路径(磁盘上没有包目录)不构造 manager, 不做目录扫描, 未装
+     * 扩展的阅读页与原版一致。
+     */
+    private fun syncPackUiMounts() {
+        if (packUiMountsSynced) return
+        packUiMountsSynced = true
+        lifecycleScope.launch {
+            val hasMounts = withContext(IO) {
+                PackUiMounts.awaitSnapshot()
+                PackUiMounts.readerButtons().isNotEmpty()
+            }
+            if (hasMounts) {
+                refreshReaderMenu()
+            }
+        }
     }
 
     override fun onPostResume() {
@@ -861,8 +885,21 @@ class ReadBookActivity : BaseReadBookActivity(),
             }
             .forEach { primaryItems += it }
 
+        // 扩展包动态扩展区: 仅当已启用包声明了 ui 按钮时出现, 不进入用户配置;
+        // 停用/卸载随注册快照原子消失, 下次弹出即不再渲染。value 携带渲染时的
+        // PackRef 编码, 点击时校验仍是同一修订, 陈旧引用不重定向到新注册
+        val packButtonItems = PackUiMounts.readerButtons().mapNotNull { entry ->
+            (entry.spec as? PackUiSpec.Button)?.let { spec ->
+                PopupAction.PopupActionItem(
+                    title = spec.title,
+                    value = ACTION_READER_PACK_PREFIX + PackUiMounts.encodeMountRef(entry)
+                )
+            }
+        }
+
         val popupItems = buildList {
             addAll(primaryItems.map(::toReaderPopupItem))
+            addAll(packButtonItems)
             if (moreItems.isNotEmpty()) {
                 add(
                     PopupAction.PopupActionItem(
@@ -888,6 +925,9 @@ class ReadBookActivity : BaseReadBookActivity(),
             when {
                 action == ACTION_READER_MORE -> showReaderMoreMenu(anchor, menu)
                 action == ACTION_READER_CONFIG -> showReaderMenuConfig()
+                action.startsWith(ACTION_READER_PACK_PREFIX) -> invokeReaderPackButton(
+                    action.removePrefix(ACTION_READER_PACK_PREFIX)
+                )
                 action.startsWith(ACTION_READER_ITEM_PREFIX) -> action
                     .removePrefix(ACTION_READER_ITEM_PREFIX)
                     .toIntOrNull()
@@ -898,6 +938,24 @@ class ReadBookActivity : BaseReadBookActivity(),
             if (readerOverflowPopup === popup) readerOverflowPopup = null
         }
         popup.showAsDropDown(anchor, 0, 4.dpToPx())
+    }
+
+    /**
+     * 扩展包阅读菜单按钮: 以渲染时编码的 PackRef 校验当前快照后直调包命令,
+     * 陈旧引用(已停用/卸载/升级产生新修订)在校验阶段拒绝, 不重定向到新注册;
+     * 结果红牌/提示文本均以 toast 呈现。
+     */
+    private fun invokeReaderPackButton(encoded: String) {
+        val entry = PackUiMounts.resolveRenderedMount(encoded)
+        val button = entry?.spec as? PackUiSpec.Button
+        if (entry == null || button == null) {
+            toastOnUi(R.string.pack_ui_mount_missing)
+            return
+        }
+        lifecycleScope.launch {
+            val result = PackUiMounts.invokeHostCommand(entry, button.command, "{}")
+            PackUiMounts.resultToastText(result)?.let(::toastOnUi)
+        }
     }
 
     @SuppressLint("RestrictedApi")
@@ -3469,6 +3527,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         private const val ACTION_READER_ITEM_PREFIX = "readerItem:"
         private const val ACTION_READER_MORE = "readerMore"
         private const val ACTION_READER_CONFIG = "readerConfig"
+        private const val ACTION_READER_PACK_PREFIX = "readerPack:"
         private const val ACTION_HIGHLIGHT_STYLE = "highlightStyle"
         private const val ACTION_HIGHLIGHT_NOTE = "highlightNote"
         private const val ACTION_HIGHLIGHT_CREATE_RULE = "highlightCreateRule"

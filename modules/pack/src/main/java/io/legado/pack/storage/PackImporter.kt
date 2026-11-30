@@ -9,6 +9,7 @@ import io.legado.pack.api.PackException
 import io.legado.pack.api.PackImportHint
 import io.legado.pack.api.PackManifest
 import io.legado.pack.api.PackResourceLimits
+import io.legado.pack.api.PackUiSpec
 import io.legado.pack.api.RevisionId
 import io.legado.pack.manifest.ManifestParseResult
 import io.legado.pack.manifest.ManifestValidationContext
@@ -79,6 +80,7 @@ internal class PackImporter(
             stagingDir = parsed.stagingDir
             val manifest = parsed.manifest
             validateComponentFiles(manifest, parsed.stagingDir)
+            validateUiFiles(manifest, parsed.stagingDir)
             val preview = ImportPreview(
                 token = token,
                 manifest = manifest,
@@ -285,6 +287,62 @@ internal class PackImporter(
                         message = "component '${component.id}' file '${relative.value}' is missing",
                         path = relative.value,
                         details = mapOf("component" to component.id, "kind" to component.kind.wire),
+                    ),
+                )
+            }
+        }
+    }
+
+    /**
+     * Import-time validation of declared UI assets. Icon files and WebView
+     * pages are pack-relative paths: they must resolve inside staging, exist,
+     * and icons must stay within [PackArchiveSpec.MAX_ICON_FILE_BYTES].
+     *
+     * Pixel dimensions are deliberately not checked here — the manifest
+     * parser is side-effect free and the JVM import path has no image
+     * decoder; the rendering host validates them before display.
+     */
+    private fun validateUiFiles(manifest: PackManifest, staging: File) {
+        val root = staging.canonicalFile
+        val rootPath = root.path
+        manifest.ui.all().forEach { spec ->
+            val relative = when (spec) {
+                is PackUiSpec.Icon -> spec.path
+                is PackUiSpec.Page -> spec.path ?: return@forEach
+                else -> return@forEach
+            }
+            val file = File(root, relative.value).canonicalFile
+            if (file.path != rootPath && !file.path.startsWith(rootPath + File.separator)) {
+                throw PackException(
+                    PackDiagnostic(
+                        code = PackErrorCode.COMPONENT_MISSING,
+                        message = "UI '${spec.id}' path escapes the pack",
+                        path = relative.value,
+                        details = mapOf("ui" to spec.id, "kind" to spec.kind.wire),
+                    ),
+                )
+            }
+            if (!file.isFile) {
+                throw PackException(
+                    PackDiagnostic(
+                        code = PackErrorCode.COMPONENT_MISSING,
+                        message = "UI '${spec.id}' file '${relative.value}' is missing",
+                        path = relative.value,
+                        details = mapOf("ui" to spec.id, "kind" to spec.kind.wire),
+                    ),
+                )
+            }
+            if (spec is PackUiSpec.Icon && file.length() > PackArchiveSpec.MAX_ICON_FILE_BYTES) {
+                throw PackException(
+                    PackDiagnostic(
+                        code = PackErrorCode.IMPORT_LIMIT_EXCEEDED,
+                        message = "UI icon '${spec.id}' exceeds " +
+                            "${PackArchiveSpec.MAX_ICON_FILE_BYTES} bytes",
+                        path = relative.value,
+                        details = mapOf(
+                            "ui" to spec.id,
+                            "bytes" to file.length().toString(),
+                        ),
                     ),
                 )
             }

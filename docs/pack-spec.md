@@ -7,7 +7,10 @@
 - 标识/版本/网络：`api/PackIds.kt`、`api/PackVersion.kt`、`api/NetworkPolicy.kt`
 - 存储布局：`api/PackStorageLayout.kt`
 
-规范状态：**manifest 解析与校验逻辑已在源码中实现并有单元测试文件**（`modules/pack/src/test/...`），但本轮未执行任何构建或测试（见文末“未实现/未验证”）。
+规范状态：**manifest 解析与校验逻辑已在源码中实现并有单元测试文件**（`modules/pack/src/test/...`）；2026-11-29 工作流统一门禁已执行并通过（debug 变体，见文末 §17）。
+
+配套资料：从零写包的全流程教程见 `docs/pack-authoring.md`；可导入示例见 `sample-packs/`（其中
+`demo-source-tools/` + `demo-sources/` 演示 `java.engineCall`、`pack://`、`requiredPacks` 与评论协议字段）。
 
 ## 1. 包格式
 
@@ -41,6 +44,9 @@
 | `mcpTools` | 数组 | 否 | 需能力 `MCP_TOOLS`，见 §8 |
 | `apiRoutes` | 数组 | 否 | 需能力 `API_ROUTES`，见 §9 |
 | `selfTests` | 数组 | 否 | 需能力 `SELF_TEST`，见 §10 |
+| `ttsEngines` | 数组 | 否 | 需能力 `TTS`，见 §11 |
+| `ui` | 对象 | 否 | 需能力 `UI`，见 §12 |
+| `hooks` | 数组 | 否 | 需能力 `CONTENT_HOOK`，见 §13 |
 
 JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字段、非约定类型、浮点数当整数、未知字段都是红牌错误 `MANIFEST_INVALID`。解析是纯函数：不执行 JS、不读 ZIP、不加载类、不碰文件系统。
 
@@ -54,9 +60,11 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 
 ## 4. capabilities
 
-可选值（`PackCapability`，精确大写）：`KV`、`HTTP`、`CRYPTO`、`LOG`、`MCP_TOOLS`、`API_ROUTES`、`SOURCE_COMMANDS`、`SELF_TEST`、`SCHEDULER`。
+可选值（`PackCapability`，精确大写）：`KV`、`HTTP`、`CRYPTO`、`LOG`、`MCP_TOOLS`、`API_ROUTES`、`SOURCE_COMMANDS`、`SELF_TEST`、`TTS`、`UI`、`CONTENT_HOOK`、`SCHEDULER`。
 
-能力只是**声明**：不声明对应能力却使用对应功能（mcpTools/apiRoutes/selfTests/source 导出命令）在 manifest 校验阶段即被拒绝。能力与运行时配额由宿主执行层落实。
+能力只是**声明**：不声明对应能力却使用对应功能（mcpTools/apiRoutes/selfTests/ttsEngines/ui/hooks/source 导出命令）在 manifest 校验阶段即被拒绝。能力与运行时配额由宿主执行层落实。
+
+书源侧 `pack://` URL 路由（见 `docs/pack-api.md` §10）同样只调用声明了 `SOURCE_COMMANDS` 且 `source:true` 的命令，不新增能力值、不新增 manifest 字段。
 
 ## 5. network
 
@@ -95,6 +103,10 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 
 命令与具体运行时的入口映射：JS → `__packExports[command]`；DEX → `PackEntry.invoke(command,…)`；native → `invoke(handle,command,…)`。见 `docs/pack-api.md`。
 
+书源侧可用书源 JSON 的可选字段 `requiredPacks`（包 id 字符串数组）声明依赖：导入时只提示缺失/禁用、不阻断导入；运行时 `java.engineCall` 报 `PACK_NOT_FOUND` 会附带安装指引（见 `docs/pack-api.md` §9）。配套示例：`sample-packs/demo-sources/` 的 JS 书源与规则书源都声明了该字段。
+
+书源侧还可将抓取 URL 直接写成 `pack://<包id>/<命令>?arg=<URL编码的JSON>`（宿主总开关默认关闭），复用命令的 `source:true` 导出声明与 `SOURCE_COMMANDS` 能力，不新增 manifest 字段；调用准入与 `java.engineCall` 完全一致（见 `docs/pack-api.md` §10）。
+
 ## 8. mcpTools
 
 | 字段 | 必填 | 约束 |
@@ -117,16 +129,98 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 
 字段：`name`、`command`（引用命令）、可选 `timeoutMs`（1–60000）。自检只在显式 `selfTest` 调用时执行；报告绑定 runId 可单独查询。
 
-## 11. 单文件 JS 包头
+## 11. ttsEngines（朗读引擎）
 
-头键（`// @key value`，未知键拒绝）：`id`、`name`、`version`、`versionCode`、`packLib`、`description`、`author`、`capability`（可重复）、`network`（`none` | `patterns:<逗号列表>` | `open` | `open:<reason>`）、`command`（可重复：`<name> [source]`，自动绑定组件 `main`）、`mcpTool`（可重复：`<name> <command> [write|read] [schema-json]`）、`apiRoute`（可重复：`<name> <GET|POST> <command> [write]`）、`selfTest`（可重复：`<name> <command> [timeoutMs]`）。
+字段（`TtsEngineSpec`，`api/PackManifest.kt`）：
+
+| 字段 | 必填 | 约束 |
+| --- | --- | --- |
+| `name` | 是 | `[a-z][a-z0-9_-]{0,63}`，不以 `_`/`-` 结尾，包内唯一 |
+| `command` | 是 | 必须引用已声明命令；宿主以 `PackCaller.Host` + `DirectCommand` 直调，不需要 `source:true` |
+| `description` | 否 | ≤512 |
+
+要点：
+
+- 声明 `ttsEngines` 必须同时声明能力 `TTS`，否则 manifest 校验即红牌。
+- 声明只是登记元数据：导入/启用/选择引擎都不执行包代码；首次朗读合成才加载组件。
+- 宿主把已启用且声明了 `ttsEngines` 的包列进朗读引擎选择列表，选择值为 `pack:<packId>:<engineName>`（pack id 与引擎名都不含冒号）。
+- 每次合成调用带 `{"text": "...", "speechRate": <整数>}`，单次超时按框架硬上限 30s 申请；命令必须返回 `{"audioBase64": "..."}` 或 `{"file": "<包内 data/ 相对路径>"}`，可选 `format`（默认 `mp3`）。`audioBase64` 受 1,048,576 字符 JSON 上限约束（约 786 KiB 音频），长段请自行切分；`file` 仅 DEX/native 等能写 `data/` 的运行时可用，路径越界即红牌。
+- 包被停用、卸载、引擎被移除或合成失败时，宿主显式报错并暂停朗读，**绝不静默回落系统 TTS**。
+- 完整命令契约见 `docs/pack-api.md` §6。
+- 样例现状：`sample-packs/` 目前**没有** TTS 示例包（未提供 `hello-tts`）；本段只是已落码的 manifest 契约，
+  不代表仓库自带可直接出声的引擎实现。
+
+## 12. ui（声明式 UI 挂载）
+
+`ui` 对象最多四个可选数组（`PackUi`，`api/PackManifest.kt`）；未知字段拒绝。声明 `ui`（任一数组非空）必须同时声明能力 `UI`。
+
+```json
+"ui": {
+  "buttons": [ {"id": "...", "title": "...", "command": "..."} ],
+  "icons":   [ {"id": "...", "path": "icons/main.png"} ],
+  "bars":    [ {"id": "...", "title": "...", "command": "..."} ],
+  "pages":   [ {"id": "...", "title": "...", "command": "..."} 或 {"id": "...", "title": "...", "path": "page/help.html"} ]
+}
+```
+
+| 数组 | 字段 | 约束 |
+| --- | --- | --- |
+| `buttons` | `id`、`title`、`command` | 自定义按钮（如阅读菜单）；点击时执行 `command` |
+| `icons` | `id`、`path` | 包内静态图标（渲染用，从不执行） |
+| `bars` | `id`、`title`、`command` | 发现页栏；`command` 返回该栏条目 |
+| `pages` | `id`、`title`、`command` 或 `path` | 宿主页面；`command` 为自描述表单页（宿主渲染），`path` 为包内 HTML（宿主 WebView 打开）。**二者必须且只能声明其一** |
+
+通用约束（`PackUiSpec`）：
+
+- 每类数组**各 ≤16 项**（`MAX_PER_KIND`）。
+- `ui` 段内自由文本（`title`）≤256 且非空；`id` 与 `command` 沿用既有更严格式：`id` 为 `[a-z][a-z0-9_-]{0,63}`（不以 `_`/`-` 结尾），`command` 为命令名格式。
+- `id` 在**整个 `ui` 段内跨类唯一**（含 icons/pages）。
+- `command` 必须引用已声明命令；页面 `path`、图标 `path` 为包内相对路径（`RelativePath` 规则同 §6）。
+- 图标格式：扩展名必须为 `png`/`webp`/`jpg`；导入时校验文件存在、不越出包目录、单文件 ≤512 KB（`PackArchiveSpec.MAX_ICON_FILE_BYTES`）。**像素尺寸不在导入时校验**（manifest 解析是纯函数、JVM 导入路径无图像解码器），由渲染层显示前校验：任一边 ≤512 px（`PackUiMounts.MAX_ICON_DIMENSION_PX`，边界解码判定），超限/缺失/不可解码都以红牌文本拒绝，不渲染也不静默缩放。当前渲染面为扩展包管理列表行（`PackManageAdapter`，声明了 `ui.icons` 的包展示第一个图标）。
+- 页面 `path` 文件在导入时校验存在与包内包含性；不限制扩展名，宿主以 WebView 打开并自行做脚本/文件访问/网络隔离。**页面网络按包 `network` 声明分档**（三档与包运行时网络原语共用 `NetworkPolicy`，但页面只获得「声明域上的 connect 类」这一项能力）：`none`（缺省）由 `blockNetworkLoads`（网络层，WebSocket 仅经该开关的 `WillInterceptWebSocket` 路径拒绝）加 `connect-src 'none'` CSP 双层禁网；`patterns` 必须放行网络层（否则白名单 WS 也建不了连），WS 由宿主 CSP `connect-src` 的显式 `http/https/ws/wss` 域源约束——CSP 响应头覆盖文档首字节，HTML meta 作字节级兜底，`frame-src`/`object-src 'none'` 关闭嵌套文档；`open` 必须已显式确认任意网络，页面 connect 类放行 `ws: wss: http: https:`。声明了 `network` 的包，页面主文档一律由宿主构造响应：只有 `.html`/`.htm` 按 HTML 执行，其他扩展名按纯文本提供、不执行脚本（避免无 meta 注入的 XHTML/SVG 文档绕过 connect-src）；未声明时非 HTML 主文档仍交回 file 加载，网络层全禁。机制与验证状态见 `docs/pack-api.md` §11/§13。
+
+挂载语义（框架侧已实现）：
+
+- `ui` 声明**只是元数据，不是权限**：不进入 `PackPermissionSet.digest()`，不给包任意 UI 或宿主权限。导入/启用/停用/卸载与启动恢复全部经 `PackRegistry.replaceAll` 发布原子注册快照，`PackUiRegistry`（`registry/PackUiRegistry.kt`）作为 sink 从中派生只读 UI 快照——卸载/禁用包其挂载项随同一次快照消失，不存在逐项残留窗口。
+- `PackUiRegistry.snapshot()` 为宿主唯一只读查询入口：按包（`byPack`）、按类（`byKind`）、按 (packId, uiId)（`find`）查询；条目携带注册时的 `PackRef`，界面侧发起点击必须用带该 ref 的调用（如 `PackEntryPoint.DirectCommand` + `PackCaller.Host`），陈旧引用（已禁用/升级/卸载）在准入阶段失败，绝不重定向到新 revision。
+- 派生过程只读 manifest 元数据：不执行包代码、不读文件、不做网络 I/O；图标/页面文件只在宿主真正渲染时才按声明路径解析。
+- 持久化：导入暂存与 `current.json` 里的 canonical manifest JSON（`ManifestJsonCodec`）包含 `ui` 段；无 `ui` 的包编码不变（字节兼容）。
+- 样例现状：`demo-source-tools` 演示包**未声明** `ui`；它只演示书源侧联动，不附带界面挂载命令。
+
+## 13. hooks（内容 hook）
+
+`hooks` 数组声明宿主内容环节的挂点（`HookSpec`，`api/PackManifest.kt`）；一期只挂**一个环节：章节正文净化**。
+
+| 字段 | 必填 | 约束 |
+| --- | --- | --- |
+| `name` | 是 | `[a-z][a-z0-9_-]{0,63}`，不以 `_`/`-` 结尾，包内唯一 |
+| `command` | 是 | 必须引用已声明命令；宿主以 `PackCaller.Host` + `DirectCommand` 直调，不需要 `source:true` |
+| `description` | 否 | ≤512 |
+
+要点：
+
+- 声明 `hooks`（非空）必须同时声明能力 `CONTENT_HOOK`，否则 manifest 校验即红牌；每包最多 8 个（`HookSpec.MAX_PER_PACK`）。
+- 声明只是登记元数据：导入/启用不执行包代码，首次命中挂点才加载组件。
+- 声明进入 `PackPermissionSet.digest()`（按 `name:command` 对）：升级时新增/改名/改指向 hook 都会改变 permissionHash，必须重新确认，包不能在用户确认后悄悄加挂点。canonical digest 版本随之升为 `pack-permissions/v2`（含 `hooks` 行），旧版本构建持久化的授权哈希一律视为过期（fail-closed）。
+- 挂点行为：阅读正文经 `ContentProcessor.getContent` 的净化/替换规则链并还原特殊样式占位后、重新加标题与分段之前，启用包的 hook 按**包 id 稳定排序、包内按声明顺序**串行调用，前一个 hook 的输出是后一个的输入；入参/返回固定为 `{"content": "..."}`（完整命令契约见 `docs/pack-api.md` §12）。
+- 失败语义：调用错误/超时/返回结构非法按红牌诊断（进 AppLog 并提示用户），**正文保留原文**，绝不静默吞错，也不把错误文本写进正文。
+- 作用域：只影响阅读链路（`ReadBook.processChapterContent`，朗读与资源刷新同链路）；不进入章节缓存写回、导出、Web 正文、搜索文本与编辑正文——包停用/卸载后下一次加载即撤销，不污染落盘正文。
+- 未声明 hook 的包零影响；未安装任何包（或无启用且声明 hook 的包）时净化链行为与原版一致。
+- 样例现状：`demo-source-tools` 演示包**未声明** `hooks`——hook 会对启用期间所有书籍的阅读正文生效，
+  演示包刻意不启用；最小声明示例见 `docs/pack-authoring.md` §7.6。
+
+## 14. 单文件 JS 包头
+
+头键（`// @key value`，未知键拒绝）：`id`、`name`、`version`、`versionCode`、`packLib`、`description`、`author`、`capability`（可重复）、`network`（`none` | `patterns:<逗号列表>` | `open` | `open:<reason>`）、`command`（可重复：`<name> [source]`，自动绑定组件 `main`）、`mcpTool`（可重复：`<name> <command> [write|read] [schema-json]`）、`apiRoute`（可重复：`<name> <GET|POST> <command> [write]`）、`selfTest`（可重复：`<name> <command> [timeoutMs]`）、`ttsEngine`（可重复：`<name> <command> [description]`）、`contentHook`（可重复：`<name> <command> [description]`，语义同 §13 的 `hooks` 条目）。
+
+**不支持 `ui`**：单文件包没有可引用的图标/页面文件，`@ui` 头键会被当作未知键拒绝（与 DEX/native 同样不可表示）；需要 UI 挂载请使用 ZIP 包格式。
 
 头之后必须是非空 JS 正文（导入器存为 `main.js`）。
 
-## 12. 导入语义与存储
+## 15. 导入语义与存储
 
 - 导入/启用**只登记元数据**；`prepareImport` 只读取/暂存/校验，不编译 JS、不加载 DEX、不 `dlopen`；首次 `invoke`/`selfTest` 才初始化组件（`api/PackLifecycle.kt` `PackManager` 契约）。
-- 权限确认绑定 manifest 派生的 `PackPermissionSet.digest()`（SHA-256）；`network=open` 必须显式确认；工具/路由授权必须在 `PackGrant.toolPermissions/routePermissions` 中显式 `true`，声明本身不等于授权（`api/PackPermissions.kt`）。
+- 权限确认绑定 manifest 派生的 `PackPermissionSet.digest()`（SHA-256，canonical 版本 `pack-permissions/v2`，含内容 hook 声明）；`network=open` 必须显式确认；工具/路由授权必须在 `PackGrant.toolPermissions/routePermissions` 中显式 `true`，声明本身不等于授权（`api/PackPermissions.kt`）。
 - 落盘布局（`api/PackStorageLayout.kt`）：宿主提供 packsRoot（正常为 `File(context.filesDir, "packs")`），
   ```
   <packsRoot>/<packId>/
@@ -137,7 +231,7 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
   ```
 - 每包文件、KV、cookie、日志、HTTP 客户端互相隔离；卸载撤销注册并输出残留报告（`UninstallReport`：`residualPaths`、`loadedCodeStillResident`、`needsRestart`、`clean`）。
 
-## 13. 最佳实践（建议，非强制）
+## 16. 最佳实践（建议，非强制）
 
 - `versionCode` 从 1 起严格递增；升级包不要复用旧 revision 内容。
 - 网络优先 `patterns` 而非 `open`；`open` 必须写清 `reason`。
@@ -145,8 +239,14 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 - 写工具保持幂等并在 `description` 说明副作用。
 - 自检覆盖每个导出命令的最小输入/输出。
 
-## 14. 未实现 / 未验证
+## 17. 未实现 / 未验证
 
-- 本轮**未执行**任何 Gradle 构建、单元测试、Lint 或设备验收；`modules/pack` 与 app 的接线（`settings.gradle:70` include、`app/build.gradle:307` 依赖）仅做了源码 grep 核实，未编译验证。
-- `modules/pack` 的 Rhino/OkHttp/JNI/NDK 构建依赖按交接文档仍未统一核对；样例中的 DEX 与 native 二进制未编译。
+- 验证状态（2026-11-29 第 3 轮同步）：工作流统一门禁已执行并通过（debug 变体）——`app` JVM 单测 2251 用例 0 失败、`modules:pack` debug JVM 单测 271 用例 0 失败、连接设备测试 40 用例 0 失败、`lintAppDebug` 0 errors（1045 warnings），`modules/pack` 与 app 的接线（`settings.gradle:70` include、`app/build.gradle:307` 依赖）已随构建与测试实际编译；本文本次同步未另行运行 Gradle。release 变体与设备上的示例包导入/搜索/阅读不在本次验证声明内（见下）。
+- `ui` 段（§12）**框架侧已实现**：manifest 解析/校验、canonical 编码、导入期图标/页面文件校验、`PackUiRegistry` 快照与 `PackHost.uiRegistry` 只读入口，并附 JVM 单测文件（解析校验/快照原子性/卸载撤销/编码往返）；相关 JVM 单测随工作流统一门禁执行并通过（`PackUiRegistryTest` 15 用例等，0 失败）。
+- 2026-11-30 第 4 轮（页面白名单 WS）：`PackPageNetworkIsolation.cspFor`（三档 `NetworkPolicy` → CSP）、`PackUiMounts.networkPolicy`（只认与渲染 ref 同一修订的 manifest，缺失/不一致 fail-closed）与 `PackWebPageActivity` 的「CSP 响应头 + HTML meta」双通道已落码，JVM/设备断言已更新；**本轮按调度要求未运行 Gradle/JVM/设备测试**，新断言待统一门禁执行（前几轮门禁结果对应旧版「页面一律禁网」，不覆盖 `patterns`/`open` 路径）。
+- `ui` **界面侧已落码**（随工作流统一门禁执行并通过）：阅读菜单动态区（内置项与用户配置不动，`ui.buttons` 追加显示）、发现页栏位（`ui.bars`，快照版本驱动重建）、设置 → 其它设置 → 「扩展页面」入口（`ui.pages` 列表）与页面两模板（表单自描述渲染/包内 WebView 页，外网与越界资源一律空响应拦截，页面网络按包 `network` 分档：`none` 网络层全禁 + `connect-src 'none'`，`patterns` 只放行声明域的 connect 类（WS 白名单），`open` 需显式确认后放行 connect 类——2026-11-29 P1 修复，2026-11-30 第 4 轮补白名单契约，机制与验证状态见 `docs/pack-api.md` §13）、扩展包管理列表行图标（`ui.icons` 第一个图标，显示前完成像素尺寸校验，超限/缺失/不可解码红牌呈现）；点击/取数经 `PackRef` 绑定的 `DirectCommand` + `PackCaller.Host` 准入，界面保存渲染时 ref 并在交互时校验，陈旧引用不重定向到新 revision。协议细节见 `docs/pack-api.md` §11。剩余：导入确认对话框展示 UI 声明未实现。旧宿主（不含 `ui` 支持的构建）导入含 `ui` 的包会以未知字段红牌拒绝，不会静默丢段。
+- `ttsEngines`（§11）**框架侧与应用侧均已实现**：manifest 解析/校验/canonical 编码、朗读引擎选择值 `pack:<packId>:<engineName>`、专用 `PackReadAloudService`（宿主直调 `DirectCommand` → 音频落缓存临时文件 → ExoPlayer）、失败红牌与系统 TTS 防误入，并附 JVM 单测（解析/拒绝/单文件头/不可变/编码往返/选择值/响应格式）；相关 JVM 单测随工作流统一门禁执行并通过（`PackTtsEnginesTest` 7 用例、`PackTtsSelectionDispatchTest` 4 用例，0 失败）。仍有限制：JS 包只能用 `audioBase64`（受 1 MiB JSON 上限约束），长段需按句切分；未提供 `sample-packs/hello-tts` 示例，界面行也未展示引擎 `description`。
+- `hooks`（§13）**框架侧与应用侧均已落码**（随工作流统一门禁执行并通过）：manifest 解析/校验/能力门、`name:command` 进权限 digest、canonical 编码往返、`PackContentHook` 运行器（`manager.list()` 快照筛选 + `DirectCommand` 阻塞调用、默认 10s 超时、红牌失败保留原文）、`ContentProcessor.getContent` 可选 `contentHook` 参数挂点与 `ReadBook.processChapterContent` 接线，并附 JVM 单测（解析/能力门/上限/digest/编码往返/运行器顺序与失败语义/源契约；`PackContentHookTest` 10 用例、`ContentHookMountContractTest` 4 用例，0 失败）。已知边界：搜索文本、替换预览、导出、Web 正文与编辑正文**不经过** hook（阅读与搜索/预览的文本口径可能不一致，锚点失配需重新定位）；包启停/卸载后已排版的 `TextChapter` 不自动回滚，需重新加载章节；导入确认对话框暂无 hook 专属分区（声明经权限 digest 与能力 diff 变化触发重新确认）。
+- `modules/pack` 的 Rhino/OkHttp/JNI/NDK 构建依赖按交接文档仍未统一核对；`hello-dex`/`hello-native` 的 zip 已随仓库提供，本批未重新编译或设备复验。
+- `sample-packs/demo-source-tools/` 与 `sample-packs/demo-sources/` 本批只做了本机 Node 语法/命令冒烟、JSON 解析与 ZIP 条目校验，**未在 App 内导入、搜索或阅读验收**；书源规则/评论协议字段的最终行为以构建后的宿主为准。教程 `docs/pack-authoring.md` 记录了实际执行的命令与输出。
 - 网络配额、worker 数、日志 100MB 落盘上限等执行层机制的实现细节在 `manager/`、`primitives/`、`diagnostics/`，本文未逐一复核，规范只固化 manifest 层契约。
