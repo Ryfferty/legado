@@ -10,6 +10,7 @@ import io.legado.pack.api.PackImportHint
 import io.legado.pack.api.PackManifest
 import io.legado.pack.api.PackResourceLimits
 import io.legado.pack.api.PackUiSpec
+import io.legado.pack.api.PackValidationStep
 import io.legado.pack.api.RevisionId
 import io.legado.pack.manifest.ManifestParseResult
 import io.legado.pack.manifest.ManifestValidationContext
@@ -48,6 +49,12 @@ internal class PackImporter(
     private val layout: io.legado.pack.api.PackStorageLayout,
     private val limits: PackResourceLimits,
     private val validationContext: ManifestValidationContext,
+    /**
+     * Cleanup I/O seam. Production uses [PackCleanupFileOps.Default]; tests
+     * inject failures to cover the red-card branches that cannot be forced
+     * portably with permissions/open handles.
+     */
+    private val cleanupFileOps: PackCleanupFileOps = PackCleanupFileOps.Default,
 ) {
 
     private val random = SecureRandom()
@@ -58,36 +65,49 @@ internal class PackImporter(
         baseRevision: RevisionId?,
         baseEpoch: Long?,
         checkCancelled: () -> Unit = {},
+        trace: ImportValidationTrace? = null,
     ): PreparedPack {
+        trace?.expect(PackValidationStep.INPUT, PackValidationStep.FORMAT)
         ensureRoots()
         val token = newToken()
         val incoming = File(layout.packsRoot, PackStore.INCOMING_DIR)
-        if (!incoming.exists() && !incoming.mkdirs() && !incoming.isDirectory) {
-            throw AtomicFiles.ioFailure("cannot create import directory", incoming)
-        }
         val tempFile = File(incoming, "$token.import")
         var stagingDir: File? = null
         var packId: io.legado.pack.api.PackId? = null
         try {
-            copyInput(input, tempFile, checkCancelled)
+            trace.step(PackValidationStep.INPUT) {
+                createIncomingFile(tempFile)
+                copyInput(input, tempFile, checkCancelled)
+            }
             checkCancelled()
-            val format = detectFormat(tempFile)
+            val format = trace.step(PackValidationStep.FORMAT) { detectFormat(tempFile) }
             val parsed = when (format) {
-                PackFormat.ZIP -> prepareZip(tempFile, token, checkCancelled)
-                PackFormat.USERSCRIPT -> prepareUserScript(tempFile, token, checkCancelled)
+                PackFormat.ZIP -> {
+                    trace?.expect(*ZIP_VALIDATION_STEPS)
+                    prepareZip(tempFile, token, checkCancelled, trace)
+                }
+
+                PackFormat.USERSCRIPT -> {
+                    trace?.expect(*USERSCRIPT_VALIDATION_STEPS)
+                    prepareUserScript(tempFile, token, checkCancelled, trace)
+                }
             }
             packId = parsed.manifest.id
             stagingDir = parsed.stagingDir
             val manifest = parsed.manifest
-            validateComponentFiles(manifest, parsed.stagingDir)
-            validateUiFiles(manifest, parsed.stagingDir)
+            trace.step(PackValidationStep.COMPONENTS) {
+                validateComponentFiles(manifest, parsed.stagingDir)
+            }
+            trace.step(PackValidationStep.UI_ASSETS) {
+                validateUiFiles(manifest, parsed.stagingDir)
+            }
             val preview = ImportPreview(
                 token = token,
                 manifest = manifest,
                 contentSha256 = parsed.contentSha256,
                 warnings = parsed.warnings,
             )
-            return PreparedPack(
+            val prepared = PreparedPack(
                 preview = preview,
                 stagingDir = parsed.stagingDir,
                 manifestJson = parsed.manifestJson,
@@ -96,16 +116,20 @@ internal class PackImporter(
                 baseEpoch = baseEpoch,
                 preExistingPack = layout.currentFile(manifest.id).isFile,
             )
+            // Success path: the input temp file is no longer needed once the
+            // content is staged. Record a failed delete in the report instead
+            // of discarding File.delete()'s Boolean; `trace.recordCleanup`
+            // appends, so the later staging discard result is preserved too.
+            deleteIncomingTemp(tempFile)?.let { diagnostic ->
+                trace?.recordCleanup(listOf(diagnostic))
+            }
+            return prepared
         } catch (e: CancellationException) {
-            cleanupStaging(packId, stagingDir)
-            tempFile.delete()
+            recordPrepareCleanup(trace, packId, stagingDir, tempFile)
             throw e
         } catch (e: Exception) {
-            cleanupStaging(packId, stagingDir)
-            tempFile.delete()
+            recordPrepareCleanup(trace, packId, stagingDir, tempFile)
             throw e
-        } finally {
-            tempFile.delete()
         }
     }
 
@@ -179,21 +203,30 @@ internal class PackImporter(
         archive: File,
         token: String,
         checkCancelled: () -> Unit,
+        trace: ImportValidationTrace?,
     ): ParsedStaging {
-        val entries = PackZipArchive.listEntries(archive, limits)
-        val manifestText = PackZipArchive.readManifest(archive, limits.maxManifestChars, limits)
-        val parsed = PackManifestParser(validationContext).parseJson(manifestText)
-        val manifest = when (parsed) {
-            is ManifestParseResult.Valid -> parsed.manifest
-            is ManifestParseResult.Invalid -> throw PackException(parsed.diagnostics.first())
+        val entries = trace.step(PackValidationStep.ARCHIVE_STRUCTURE) {
+            PackZipArchive.listEntries(archive, limits)
         }
-        // The when above throws on Invalid, so `parsed` is Valid here.
-        val warnings = parsed.warnings
+        val manifestText = trace.step(PackValidationStep.ARCHIVE_MANIFEST) {
+            PackZipArchive.readManifest(archive, limits.maxManifestChars, limits)
+        }
+        val valid = parseWithTrace(trace, PackValidationStep.MANIFEST) {
+            PackManifestParser(validationContext).parseJson(manifestText)
+        }
+        val manifest = valid.manifest
+        val warnings = valid.warnings
         val staging = createStagingDir(manifest.id, token)
+        trace?.recordStaging(staging)
         try {
-            PackZipArchive.extract(archive, entries, staging, limits, checkCancelled)
-            checkCancelled()
-            val digest = ContentHasher.digestDirectory(staging)
+            trace.step(PackValidationStep.ARCHIVE_EXTRACT) {
+                PackZipArchive.extract(archive, entries, staging, limits, checkCancelled)
+                checkCancelled()
+            }
+            val digest = trace.step(PackValidationStep.CONTENT_DIGEST) {
+                ContentHasher.digestDirectory(staging)
+            }
+            trace?.recordContentSha256(digest)
             return ParsedStaging(
                 manifest = manifest,
                 manifestJson = ManifestJsonCodec.encode(manifest),
@@ -212,41 +245,47 @@ internal class PackImporter(
         sourceFile: File,
         token: String,
         checkCancelled: () -> Unit,
+        trace: ImportValidationTrace?,
     ): ParsedStaging {
-        val source = try {
-            decodeUtf8(AtomicFiles.readBytes(sourceFile, limits.maxPackBytes, sourceFile.name))
-        } catch (e: CharacterCodingException) {
-            throw PackException(
-                PackDiagnostic(
-                    code = PackErrorCode.MANIFEST_INVALID,
-                    message = "single-file pack is not valid UTF-8",
-                    path = PackArchiveSpec.SINGLE_FILE_JS_ENTRY,
-                ),
-                e,
-            )
+        val valid = parseWithTrace(trace, PackValidationStep.USERSCRIPT) {
+            val source = try {
+                decodeUtf8(AtomicFiles.readBytes(sourceFile, limits.maxPackBytes, sourceFile.name))
+            } catch (e: CharacterCodingException) {
+                throw PackException(
+                    PackDiagnostic(
+                        code = PackErrorCode.MANIFEST_INVALID,
+                        message = "single-file pack is not valid UTF-8",
+                        path = PackArchiveSpec.SINGLE_FILE_JS_ENTRY,
+                    ),
+                    e,
+                )
+            }
+            checkCancelled()
+            PackManifestParser(validationContext).parseUserScript(source)
         }
-        checkCancelled()
-        val parsed = PackManifestParser(validationContext).parseUserScript(source)
-        val manifest = when (parsed) {
-            is ManifestParseResult.Valid -> parsed.manifest
-            is ManifestParseResult.Invalid -> throw PackException(parsed.diagnostics.first())
-        }
-        // The when above throws on Invalid, so `parsed` is Valid here.
-        val body = parsed.singleFileBody ?: throw PackException(
+        val manifest = valid.manifest
+        val body = valid.singleFileBody ?: throw PackException(
             PackDiagnostic(
                 code = PackErrorCode.MANIFEST_INVALID,
                 message = "single-file pack has no JavaScript body",
                 path = PackArchiveSpec.SINGLE_FILE_JS_ENTRY,
             ),
         )
-        val warnings = parsed.warnings
+        val warnings = valid.warnings
         val staging = createStagingDir(manifest.id, token)
+        trace?.recordStaging(staging)
         try {
-            val main = File(staging, PackArchiveSpec.SINGLE_FILE_JS_ENTRY)
-            AtomicFiles.writeBytes(main, body.toByteArray(Charsets.UTF_8))
+            trace.step(PackValidationStep.ARCHIVE_EXTRACT) {
+                val main = File(staging, PackArchiveSpec.SINGLE_FILE_JS_ENTRY)
+                AtomicFiles.writeBytes(main, body.toByteArray(Charsets.UTF_8))
+            }
             val manifestJson = ManifestJsonCodec.encode(manifest)
-            val digest = ContentHasher.digestUserscript(manifestJson, body)
-            checkCancelled()
+            val digest = trace.step(PackValidationStep.CONTENT_DIGEST) {
+                val computed = ContentHasher.digestUserscript(manifestJson, body)
+                checkCancelled()
+                computed
+            }
+            trace?.recordContentSha256(digest)
             return ParsedStaging(
                 manifest = manifest,
                 manifestJson = manifestJson,
@@ -258,6 +297,42 @@ internal class PackImporter(
             AtomicFiles.deleteRecursively(staging)
             cleanupEmptyPackDirBestEffort(manifest.id)
             throw e
+        }
+    }
+
+    /**
+     * Parses a manifest (ZIP JSON or single-file header) through [trace].
+     *
+     * Without a trace this keeps the historical contract: the first diagnostic
+     * of an [ManifestParseResult.Invalid] is thrown as a [PackException]. With a
+     * trace, every diagnostic the parser collected is recorded on the step, so
+     * the validation report can show all field errors at once instead of only
+     * the first one.
+     */
+    private fun parseWithTrace(
+        trace: ImportValidationTrace?,
+        step: PackValidationStep,
+        parse: () -> ManifestParseResult,
+    ): ManifestParseResult.Valid {
+        val result: ManifestParseResult = if (trace == null) {
+            parse()
+        } else {
+            trace.stage(step, ::manifestValidationDiagnostics) {
+                when (val parsed = parse()) {
+                    is ManifestParseResult.Valid -> parsed
+                    is ManifestParseResult.Invalid ->
+                        throw ImportValidationRejection(parsed.diagnostics)
+                }
+            }
+        }
+        return when (result) {
+            is ManifestParseResult.Valid -> {
+                trace?.recordManifest(result.manifest)
+                trace?.recordWarnings(result.warnings)
+                result
+            }
+
+            is ManifestParseResult.Invalid -> throw PackException(result.diagnostics.first())
         }
     }
 
@@ -419,6 +494,149 @@ internal class PackImporter(
     }
 
     /**
+     * Creates the shared `.incoming` directory and this import's temp file
+     * under [incomingLock]. Holding the lock while the temp file exists means
+     * [discardEmptyIncomingDir] can only delete the directory when no import
+     * is between "check the directory" and "create my temp file", so the
+     * zero-install validation path can remove the shared directory without
+     * racing a concurrent import.
+     */
+    private fun createIncomingFile(tempFile: File) {
+        val incoming = tempFile.parentFile
+            ?: throw AtomicFiles.ioFailure("import file has no parent", tempFile)
+        synchronized(incomingLock) {
+            if (!incoming.exists() && !incoming.mkdirs() && !incoming.isDirectory) {
+                throw AtomicFiles.ioFailure("cannot create import directory", incoming)
+            }
+            try {
+                if (!tempFile.createNewFile() && !tempFile.isFile) {
+                    throw AtomicFiles.ioFailure("cannot create import file", tempFile)
+                }
+            } catch (e: IOException) {
+                throw AtomicFiles.ioFailure("cannot create import file: ${e.message}", tempFile, e)
+            }
+        }
+    }
+
+    /**
+     * Removes the empty shared `.incoming` directory. Only used after a
+     * validation run so that "validate only" leaves no filesystem trace; a
+     * concurrent import keeps the directory alive through its temp file.
+     *
+     * Returns the residual diagnostics instead of hiding failures: a directory
+     * that cannot be enumerated or an empty directory that cannot be removed is
+     * an IO red card. A non-empty directory is left for its concurrent/importer
+     * owner and is not this run's residue.
+     */
+    fun discardEmptyIncomingDir(): List<PackDiagnostic> {
+        synchronized(incomingLock) {
+            val incoming = File(layout.packsRoot, PackStore.INCOMING_DIR)
+            if (!incoming.isDirectory) return emptyList()
+            val children = cleanupFileOps.listFiles(incoming)
+                ?: return listOf(
+                    PackDiagnostic(
+                        code = PackErrorCode.IO_FAILED,
+                        message = "cannot enumerate import directory",
+                        path = PackStore.INCOMING_DIR,
+                    ),
+                )
+            if (children.isNotEmpty()) return emptyList()
+            if (cleanupFileOps.delete(incoming) || !incoming.exists()) return emptyList()
+            return listOf(
+                PackDiagnostic(
+                    code = PackErrorCode.IO_FAILED,
+                    message = "cannot remove empty import directory",
+                    path = PackStore.INCOMING_DIR,
+                ),
+            )
+        }
+    }
+
+    /**
+     * Failure-path cleanup for a validation trace. The regular import path
+     * keeps the historical best-effort behavior; with a trace the residue is
+     * collected as a typed IO red card instead of being dropped.
+     */
+    private fun recordPrepareCleanup(
+        trace: ImportValidationTrace?,
+        packId: io.legado.pack.api.PackId?,
+        stagingDir: File?,
+        tempFile: File,
+    ) {
+        if (trace == null) {
+            try {
+                cleanupStaging(packId, stagingDir)
+            } finally {
+                cleanupFileOps.delete(tempFile)
+            }
+            return
+        }
+        // A failure inside prepareZip/prepareUserScript returns before the
+        // outer variables are assigned; the trace records the pack id and the
+        // staging directory as soon as they exist so residue is still checked.
+        val trackedId = packId ?: trace.manifest?.id
+        val trackedStaging = stagingDir ?: trace.stagingDir
+        val diagnostics = runCatching { cleanupStagingTracked(trackedId, trackedStaging) }
+            .getOrElse { listOf(validationDiagnostics(it).first()) }
+            .toMutableList()
+        deleteIncomingTemp(tempFile)?.let { diagnostics += it }
+        trace.recordCleanup(diagnostics)
+    }
+
+    private fun cleanupStagingTracked(
+        id: io.legado.pack.api.PackId?,
+        staging: File?,
+    ): List<PackDiagnostic> {
+        if (staging == null) {
+            if (id != null) {
+                return runCatching { cleanupEmptyPackDir(id) }
+                    .exceptionOrNull()
+                    ?.let { listOf(diagnosticOf(it, id)) }
+                    ?: emptyList()
+            }
+            return emptyList()
+        }
+        val diagnostics = ArrayList<PackDiagnostic>(1)
+        if (staging.exists() && !AtomicFiles.deleteRecursively(staging)) {
+            val residual = AtomicFiles.residualPaths(staging)
+            diagnostics += PackDiagnostic(
+                code = PackErrorCode.IO_FAILED,
+                message = "cannot discard import staging during validation; " +
+                    "${residual.size} entries remain",
+                path = "staging/${staging.name}",
+                details = mapOf(
+                    "residualCount" to residual.size.toString(),
+                    "residual" to residual.take(ResidualDetailLimit).joinToString(","),
+                ),
+            )
+        }
+        id?.let {
+            runCatching { cleanupEmptyPackDir(it) }.onFailure { error ->
+                diagnostics += diagnosticOf(error, it)
+            }
+        }
+        return diagnostics
+    }
+
+    private fun diagnosticOf(
+        error: Throwable,
+        id: io.legado.pack.api.PackId,
+    ): PackDiagnostic = (error as? PackException)?.diagnostic ?: PackDiagnostic(
+        code = PackErrorCode.IO_FAILED,
+        message = "cannot reclaim the empty pack skeleton: ${error.message}",
+        path = id.value,
+    )
+
+    private fun deleteIncomingTemp(tempFile: File): PackDiagnostic? {
+        if (cleanupFileOps.delete(tempFile) || !tempFile.exists()) return null
+        return PackDiagnostic(
+            code = PackErrorCode.IO_FAILED,
+            message = "cannot remove interrupted import file",
+            path = tempFile.name,
+        )
+    }
+
+    /**
      * Failure-path variant of [cleanupEmptyPackDir]: the original import error
      * must remain the reported one, so a skeleton-reclaim failure during error
      * cleanup is not allowed to mask it. The residue stays on disk for the
@@ -539,3 +757,48 @@ internal class PackImporter(
         private const val ResidualDetailLimit = 8
     }
 }
+
+/**
+ * File-system operations used by import cleanup. Production delegates to
+ * [File.delete]/[File.listFiles]; tests inject deterministic failures so the
+ * "cleanup failure is a red card" branches are covered on every platform.
+ */
+internal interface PackCleanupFileOps {
+
+    fun delete(file: File): Boolean
+
+    fun listFiles(directory: File): Array<File>?
+
+    companion object {
+        val Default: PackCleanupFileOps = object : PackCleanupFileOps {
+            override fun delete(file: File): Boolean = file.delete()
+
+            override fun listFiles(directory: File): Array<File>? = directory.listFiles()
+        }
+    }
+}
+
+/**
+ * Serializes creation of `.incoming` + this import's temp file against
+ * [PackImporter.discardEmptyIncomingDir]: the directory is only removed while
+ * it is empty and no prepare is between its existence check and file creation.
+ */
+private val incomingLock = Any()
+
+private val ZIP_VALIDATION_STEPS = arrayOf(
+    PackValidationStep.ARCHIVE_STRUCTURE,
+    PackValidationStep.ARCHIVE_MANIFEST,
+    PackValidationStep.MANIFEST,
+    PackValidationStep.ARCHIVE_EXTRACT,
+    PackValidationStep.CONTENT_DIGEST,
+    PackValidationStep.COMPONENTS,
+    PackValidationStep.UI_ASSETS,
+)
+
+private val USERSCRIPT_VALIDATION_STEPS = arrayOf(
+    PackValidationStep.USERSCRIPT,
+    PackValidationStep.ARCHIVE_EXTRACT,
+    PackValidationStep.CONTENT_DIGEST,
+    PackValidationStep.COMPONENTS,
+    PackValidationStep.UI_ASSETS,
+)

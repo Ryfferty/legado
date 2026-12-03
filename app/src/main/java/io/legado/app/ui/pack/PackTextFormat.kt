@@ -1,7 +1,9 @@
 package io.legado.app.ui.pack
 
 import android.content.Context
+import android.net.Uri
 import io.legado.app.R
+import io.legado.app.help.pack.PackDownloadInfo
 import io.legado.pack.api.ComponentSpec
 import io.legado.pack.api.ImportPreview
 import io.legado.pack.api.NetworkPolicy
@@ -10,6 +12,9 @@ import io.legado.pack.api.PackDiagnostic
 import io.legado.pack.api.PackInfo
 import io.legado.pack.api.PackManifest
 import io.legado.pack.api.PackState
+import io.legado.pack.api.PackValidationReport
+import io.legado.pack.api.PackValidationStatus
+import io.legado.pack.api.PackValidationStep
 import io.legado.pack.api.SelfTestReport
 import io.legado.pack.api.SelfTestStatus
 import io.legado.pack.api.UninstallReport
@@ -53,10 +58,31 @@ object PackTextFormat {
     fun timeText(epochMs: Long): String =
         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM).format(Date(epochMs))
 
-    /** 导入确认对话框: manifest + 权限摘要 + 内容指纹/警告。 */
-    fun importSummary(context: Context, preview: ImportPreview): String {
+    /**
+     * 导入确认对话框: manifest + 网络下载来源/原始字节摘要 + 权限摘要 +
+     * 内容指纹/警告。
+     *
+     * [download] 非空表示内容来自受限下载器（URL/粘贴/扫码/深链）：
+     * 分别展示初始与重定向后的来源主机，以及下载字节 SHA-256。它和
+     * [ImportPreview.contentSha256]（`pack-content/v1` 内容树摘要）是两种
+     * 不同口径，必须各自带标签展示，不能互相替代或比对。
+     */
+    fun importSummary(
+        context: Context,
+        preview: ImportPreview,
+        download: PackDownloadInfo? = null,
+    ): String {
         return buildString {
             append(manifestSummary(context, preview.manifest))
+            if (download != null) {
+                appendLine(
+                    label(context, R.string.pack_field_source_initial, sourceHost(download.sourceUrl))
+                )
+                appendLine(
+                    label(context, R.string.pack_field_source_final, sourceHost(download.finalUrl))
+                )
+                appendLine(label(context, R.string.pack_field_download_sha, download.sha256))
+            }
             appendLine(label(context, R.string.pack_field_content_sha, preview.contentSha256.value))
             if (preview.warnings.isNotEmpty()) {
                 appendLine(label(context, R.string.pack_field_warnings))
@@ -66,6 +92,10 @@ object PackTextFormat {
             }
         }
     }
+
+    /** 来源只展示主机（重定向前后对比）；解析失败时回退完整地址便于人工核对。 */
+    private fun sourceHost(url: String): String =
+        Uri.parse(url).host?.takeIf { it.isNotBlank() } ?: url
 
     /** 已安装包详情。 */
     fun manifestDetail(context: Context, info: PackInfo): String {
@@ -215,6 +245,66 @@ object PackTextFormat {
             incoming.version,
             incoming.versionCode,
         )
+    }
+
+    /** 仅验证报告: 逐项状态 + 每项错误码, 并说明未覆盖的运行期项目。 */
+    fun validationReportText(context: Context, report: PackValidationReport): String {
+        return buildString {
+            report.manifest?.let { manifest -> append(manifestSummary(context, manifest)) }
+            report.contentSha256?.let {
+                appendLine(label(context, R.string.pack_field_content_sha, it.value))
+            }
+            appendLine(label(context, R.string.pack_validate_result_title))
+            report.items.forEach { item ->
+                appendLine(
+                    context.getString(
+                        R.string.pack_validate_item_line,
+                        context.getString(validationStatusRes(item.status)),
+                        context.getString(validationStepRes(item.step)),
+                    )
+                )
+                item.diagnostics.forEach { diagnostic ->
+                    appendLine("  ${diagnosticText(context, diagnostic)}")
+                }
+            }
+            if (report.warnings.isNotEmpty()) {
+                appendLine(label(context, R.string.pack_field_warnings))
+                report.warnings.forEach { warning ->
+                    appendLine("  ${diagnosticText(context, warning)}")
+                }
+            }
+            appendLine()
+            appendLine(
+                context.getString(
+                    if (report.passed) {
+                        R.string.pack_validate_summary_pass
+                    } else {
+                        R.string.pack_validate_summary_fail
+                    },
+                )
+            )
+            appendLine(context.getString(R.string.pack_validate_not_covered))
+        }
+    }
+
+    private fun validationStatusRes(status: PackValidationStatus): Int = when (status) {
+        PackValidationStatus.PASS -> R.string.pack_validate_status_pass
+        PackValidationStatus.FAIL -> R.string.pack_validate_status_fail
+        PackValidationStatus.NOT_RUN -> R.string.pack_validate_status_not_run
+    }
+
+    private fun validationStepRes(step: PackValidationStep): Int = when (step) {
+        PackValidationStep.INPUT -> R.string.pack_validate_step_input
+        PackValidationStep.FORMAT -> R.string.pack_validate_step_format
+        PackValidationStep.ARCHIVE_STRUCTURE -> R.string.pack_validate_step_archive_structure
+        PackValidationStep.ARCHIVE_MANIFEST -> R.string.pack_validate_step_archive_manifest
+        PackValidationStep.MANIFEST -> R.string.pack_validate_step_manifest
+        PackValidationStep.ARCHIVE_EXTRACT -> R.string.pack_validate_step_archive_extract
+        PackValidationStep.USERSCRIPT -> R.string.pack_validate_step_userscript
+        PackValidationStep.COMPONENTS -> R.string.pack_validate_step_components
+        PackValidationStep.UI_ASSETS -> R.string.pack_validate_step_ui
+        PackValidationStep.CONTENT_DIGEST -> R.string.pack_validate_step_content_digest
+        PackValidationStep.STAGING_CLEANUP -> R.string.pack_validate_step_staging_cleanup
     }
 
     fun selfTestReportText(context: Context, report: SelfTestReport): String {

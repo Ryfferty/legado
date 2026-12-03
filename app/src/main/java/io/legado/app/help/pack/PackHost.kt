@@ -185,12 +185,25 @@ object PackHost {
     /**
      * Management-surface entry for enabling a declared write tool. Read tools
      * and undeclared names are rejected by [PackToolPermissionStore].
+     *
+     * With the production [HostPackManager] the toggle goes through
+     * [HostPackManager.setWriteToolEnabled]: it resolves the install identity
+     * and writes the store under the manager's reload gate, so it cannot
+     * observe the new identity of an auto-reload between the delegate's
+     * publication and the write-tool migration (that window would otherwise
+     * let the migration revoke the just-written grant as a stale entry).
+     * A plain test-injected [PackManager] has no gate and keeps the
+     * read-then-write form, matching [commitDevReloadImport]'s fallback.
      */
     fun setPackWriteToolEnabled(
         id: PackId,
         toolName: String,
         enabled: Boolean,
     ): Boolean {
+        val host = manager as? HostPackManager
+        if (host != null) {
+            return host.setWriteToolEnabled(id, toolName, enabled)
+        }
         val info = manager.info(id) ?: return false
         return toolPermissions.setWriteToolEnabled(
             info.ref,
@@ -198,6 +211,33 @@ object PackHost {
             toolName,
             enabled,
         )
+    }
+
+    /**
+     * Auto-reload commit entry: the production manager
+     * ([HostPackManager.commitImportForReload]) migrates the write-tool
+     * authorization from the host's live state in one critical section shared
+     * with the manual toggles, instead of re-seeding from the reload grant
+     * snapshot — a write tool the user disabled while the reload was in
+     * flight stays disabled, and one they enabled stays enabled. The new
+     * install identity the delegate publishes mid-commit also stays invisible
+     * to [setPackWriteToolEnabled] until the migration completed (the reload
+     * gate in [HostPackManager]), so a toggle landing between publication and
+     * migration cannot be revoked by the migration as a stale grant.
+     *
+     * A manager injected through [installForTest] has no such path and falls
+     * back to the plain [PackManager.commitImport]; tests that need the real
+     * migration construct [HostPackManager] around their own delegate and
+     * store, exactly like the production wiring.
+     */
+    suspend fun commitDevReloadImport(
+        previewToken: String,
+        grant: PackGrant,
+        currentInstall: PackInfo,
+    ): PackInfo {
+        val host = manager as? HostPackManager
+            ?: return manager.commitImport(previewToken, grant)
+        return host.commitImportForReload(previewToken, grant, currentInstall)
     }
 
     internal fun installForTest(
@@ -259,6 +299,55 @@ internal class HostPackManager(
     private val permissions: PackToolPermissionStore,
 ) : PackManager by delegate {
 
+    /**
+     * Serializes the auto-reload's install-identity publication with the
+     * manual write-tool toggles; see [commitImportForReload].
+     */
+    private val reloadGate = Any()
+
+    /**
+     * Pack id -> the installation a reload commit is currently replacing.
+     * An entry exists from before the delegate commit starts until the
+     * write-tool migration ends: while it exists, [info] still reports that
+     * installation and [setWriteToolEnabled] still writes under its
+     * identity.
+     */
+    private val reloadPending = LinkedHashMap<PackId, PackInfo>()
+
+    /**
+     * While a reload commit for [id] is in flight, the delegate has usually
+     * already published the new install identity — [DefaultPackManager]
+     * updates its records before it finishes the old-runtime cleanup and
+     * returns. The host must not let its permission surfaces observe that
+     * new identity before the write-tool migration re-seeded the store: a
+     * manual toggle landing in that window would bind the grant to the new
+     * identity, and the migration — still reading the previous identity —
+     * would revoke it as a stale entry, leaving the user's just-enabled
+     * tool off. Reporting the pending installation keeps every host surface
+     * on one identity until the reload's commit *and* migration are done.
+     */
+    override fun info(id: PackId): PackInfo? {
+        val pendingInstall = synchronized(reloadGate) { reloadPending[id] }
+        if (pendingInstall != null) {
+            return pendingInstall
+        }
+        return delegate.info(id)
+    }
+
+    /**
+     * Manual write-tool toggle under the reload gate: the identity it
+     * resolves and the store write cannot be split by an auto-reload's
+     * migration. [PackHost.setPackWriteToolEnabled] routes here for the
+     * production manager; an injected plain [PackManager] has no gate and
+     * keeps the read-then-write form, exactly like
+     * [PackHost.commitDevReloadImport]'s documented test fallback.
+     */
+    fun setWriteToolEnabled(id: PackId, toolName: String, enabled: Boolean): Boolean =
+        synchronized(reloadGate) {
+            val install = reloadPending[id] ?: delegate.info(id) ?: return@synchronized false
+            permissions.setWriteToolEnabled(install.ref, install.manifest, toolName, enabled)
+        }
+
     override suspend fun commitImport(previewToken: String, grant: PackGrant): PackInfo {
         val info = delegate.commitImport(previewToken, grant)
         // The import dialog's explicit write checks are the initial grant.
@@ -278,6 +367,76 @@ internal class HostPackManager(
                 )
             }
         return info
+    }
+
+    /**
+     * Auto-reload commit. The install itself is the ordinary delegate commit
+     * (baseline and permission-hash validation unchanged), but the write-tool
+     * authorization is *not* re-seeded from [grant]: the grant's write flags
+     * are a snapshot from when the reload started, and the user can flip a
+     * write tool in the management surface while the reload's prepare/commit
+     * is in flight — a flip that does not move the install ref, so the
+     * reloader's ref check cannot see it. Seeding from the snapshot would
+     * silently resurrect that revocation (docs/pack-authoring.md §5.2).
+     *
+     * The delegate publishes the new install identity before it returns (and
+     * before it finishes its old-runtime cleanup), so `info()` can already
+     * observe the new ref while this method still has to migrate the store
+     * from the previous identity. That publication window is closed by the
+     * reload gate ([reloadPending]): from before the delegate commit until
+     * the migration ends, [info] reports the previous installation and
+     * [setWriteToolEnabled] writes under its identity, in the same monitor
+     * the migration runs in. A manual toggle therefore either completes
+     * before the migration — it lands in the live set the migration reads —
+     * or resolves the already-migrated new identity after it; neither can be
+     * revoked as a stale grant by the migration itself.
+     *
+     * Read tools and the permission hash still come from [grant]; management
+     * toggles only ever apply to write tools.
+     *
+     * [currentInstall] is the installation the reloader verified as its own
+     * last commit right before calling this. Migration failures share
+     * [commitImport]'s fail-closed contract: the pack is reloaded, no write
+     * tool is granted, and the exception surfaces to the reload flow.
+     */
+    suspend fun commitImportForReload(
+        previewToken: String,
+        grant: PackGrant,
+        currentInstall: PackInfo,
+    ): PackInfo {
+        val id = currentInstall.ref.id
+        synchronized(reloadGate) {
+            check(id !in reloadPending) {
+                "a reload commit for pack ${id.value} is already in flight"
+            }
+            // Arm the identity gate before the delegate can publish: from
+            // here on, the host surfaces resolve this installation until the
+            // migration below re-seeds the store.
+            reloadPending[id] = currentInstall
+        }
+        try {
+            val info = delegate.commitImport(previewToken, grant)
+            // Migration and disarm share one gate hold with the manual toggle
+            // path: a toggle either acquired the gate before this block — it
+            // wrote the previous identity and the migration reads that live
+            // state — or waits on the gate and resolves the new identity
+            // afterwards. No toggle can land between the two.
+            synchronized(reloadGate) {
+                try {
+                    permissions.migrateWriteToolsForReload(
+                        previousRef = currentInstall.ref,
+                        previousManifest = currentInstall.manifest,
+                        ref = info.ref,
+                        manifest = info.manifest,
+                    )
+                } finally {
+                    reloadPending.remove(id)
+                }
+            }
+            return info
+        } finally {
+            synchronized(reloadGate) { reloadPending.remove(id) }
+        }
     }
 
     override suspend fun setEnabled(id: PackId, enabled: Boolean): PackResult {

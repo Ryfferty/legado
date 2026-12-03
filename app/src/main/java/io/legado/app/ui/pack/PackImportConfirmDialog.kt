@@ -65,7 +65,11 @@ class PackImportConfirmDialog : BaseDialogFragment(R.layout.pack_dialog_import_c
         val state = viewModel.importUiStateLiveData.value ?: return
         val preview = state.preview
         val manifest = preview.manifest
-        binding.tvSummary.text = PackTextFormat.importSummary(requireContext(), preview)
+        binding.tvSummary.text = PackTextFormat.importSummary(
+            requireContext(),
+            preview,
+            state.download,
+        )
         if (state.existing == null) {
             binding.tvUpgradeLine.setText(R.string.pack_new_install)
         } else {

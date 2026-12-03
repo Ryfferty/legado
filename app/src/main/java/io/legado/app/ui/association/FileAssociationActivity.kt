@@ -1,5 +1,6 @@
 package io.legado.app.ui.association
 
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -16,6 +17,7 @@ import io.legado.app.lib.permission.Permissions
 import io.legado.app.lib.permission.PermissionsCompat
 import io.legado.app.ui.autoTask.ImportAutoTaskDialog
 import io.legado.app.ui.file.HandleFileContract
+import io.legado.app.ui.pack.PackManageActivity
 import io.legado.app.utils.buildMainHandler
 import io.legado.app.utils.isContentScheme
 import io.legado.app.utils.showDialogFragment
@@ -72,6 +74,22 @@ class FileAssociationActivity :
             binding.rotateLoading.gone()
             startActivity<OnLineImportActivity> {
                 data = it
+            }
+            finish()
+        }
+        viewModel.packImportLive.observe(this) { uri ->
+            binding.rotateLoading.gone()
+            // 与深链入口共用扩展包管理页的 prepareImport -> 确认对话框管线；
+            // 当前 URI 的临时读权限属于本应用 UID，同应用页面可直接读取。
+            startActivity<PackManageActivity> {
+                action = Intent.ACTION_VIEW
+                data = uri
+                // 分享 URI 的读授权原属于本 Activity；转发给确认页时显式
+                // 续授，避免本页 finish 后授权回收造成导入读流失败。
+                if (uri.isContentScheme()) {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    clipData = ClipData.newRawUri("pack", uri)
+                }
             }
             finish()
         }

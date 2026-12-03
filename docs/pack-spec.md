@@ -220,6 +220,7 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 ## 15. 导入语义与存储
 
 - 导入/启用**只登记元数据**；`prepareImport` 只读取/暂存/校验，不编译 JS、不加载 DEX、不 `dlopen`；首次 `invoke`/`selfTest` 才初始化组件（`api/PackLifecycle.kt` `PackManager` 契约）。
+- 宿主可对同一输入执行 `validateImport`（仅验证）：复用 `prepareImport` 的暂存/校验并返回逐项 `PackValidationReport`（每项 通过/失败+错误码/未执行），返回前总是丢弃暂存；不登记预览、不写元数据、不更新注册表。`discardImport(token)` 幂等丢弃未提交预览（未知/已提交 token 为 no-op），清理失败以 `IO_FAILED` 红牌上报，不静默降级。
 - 权限确认绑定 manifest 派生的 `PackPermissionSet.digest()`（SHA-256，canonical 版本 `pack-permissions/v2`，含内容 hook 声明）；`network=open` 必须显式确认；工具/路由授权必须在 `PackGrant.toolPermissions/routePermissions` 中显式 `true`，声明本身不等于授权（`api/PackPermissions.kt`）。
 - 落盘布局（`api/PackStorageLayout.kt`）：宿主提供 packsRoot（正常为 `File(context.filesDir, "packs")`），
   ```

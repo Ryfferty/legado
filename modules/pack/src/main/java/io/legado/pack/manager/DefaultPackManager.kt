@@ -35,6 +35,8 @@ import io.legado.pack.api.PackRuntimeProvider
 import io.legado.pack.api.PackState
 import io.legado.pack.api.PackStorageLayout
 import io.legado.pack.api.PackTimeoutException
+import io.legado.pack.api.PackValidationReport
+import io.legado.pack.api.PackValidationStep
 import io.legado.pack.api.RelativePath
 import io.legado.pack.api.RevisionId
 import io.legado.pack.api.SelfTestCaseResult
@@ -59,7 +61,9 @@ import io.legado.pack.registry.PackRegistry
 import io.legado.pack.registry.RegistrationResult
 import io.legado.pack.runtime.isResidentLoadFailure
 import io.legado.pack.storage.ContentHasher
+import io.legado.pack.storage.ImportValidationTrace
 import io.legado.pack.storage.ManifestJsonCodec
+import io.legado.pack.storage.PackCleanupFileOps
 import io.legado.pack.storage.PackFormat
 import io.legado.pack.storage.PackHex
 import io.legado.pack.storage.PackInstallLedger
@@ -68,6 +72,7 @@ import io.legado.pack.storage.PackStore
 import io.legado.pack.storage.PreparedPack
 import io.legado.pack.storage.StoredPack
 import io.legado.pack.storage.AtomicFiles
+import io.legado.pack.storage.validationDiagnostics
 import io.legado.pack.manifest.ManifestValidationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -97,19 +102,41 @@ import kotlin.concurrent.withLock
  *   (NEEDS_RESTART) instead of spawning replacement threads;
  * * every primitive and every result delivery re-checks the revision epoch.
  */
-class DefaultPackManager(
+class DefaultPackManager internal constructor(
     private val environment: PackHostEnvironment,
     private val registry: PackRegistry,
-    private val limits: PackResourceLimits = PackResourceLimits(),
-    private val executionPolicy: PackExecutionPolicy = PackExecutionPolicy(),
+    private val limits: PackResourceLimits,
+    private val executionPolicy: PackExecutionPolicy,
     /**
      * Optional host-owned dynamic write-tool authority. The import-time
      * [PackGrant] cannot observe later write toggles; a host that keeps a
      * separate write-grant store can pass a predicate here so manager
      * admission and the host UI agree. Defaults to no dynamic grant.
      */
-    private val dynamicWriteToolGrant: ((PackRef, PackManifest, String) -> Boolean)? = null,
+    private val dynamicWriteToolGrant: ((PackRef, PackManifest, String) -> Boolean)?,
+    cleanupFileOps: PackCleanupFileOps,
 ) : PackManager, AutoCloseable {
+
+    /**
+     * Production constructor. The cleanup I/O seam stays on the internal
+     * primary constructor so tests in this module can force deterministic
+     * staging/`.incoming` delete failures without exposing a test hook in the
+     * public API.
+     */
+    constructor(
+        environment: PackHostEnvironment,
+        registry: PackRegistry,
+        limits: PackResourceLimits = PackResourceLimits(),
+        executionPolicy: PackExecutionPolicy = PackExecutionPolicy(),
+        dynamicWriteToolGrant: ((PackRef, PackManifest, String) -> Boolean)? = null,
+    ) : this(
+        environment,
+        registry,
+        limits,
+        executionPolicy,
+        dynamicWriteToolGrant,
+        PackCleanupFileOps.Default,
+    )
 
     private val layout = PackStorageLayout(environment.packsRoot)
     private val validationContext = ManifestValidationContext(
@@ -118,7 +145,7 @@ class DefaultPackManager(
         maxContentChars = limits.maxManifestChars,
     )
     private val store = PackStore(layout, validationContext)
-    private val importer = PackImporter(layout, limits, validationContext)
+    private val importer = PackImporter(layout, limits, validationContext, cleanupFileOps)
 
     /**
      * Admission epochs stay monotonic across an uninstall/reinstall of the
@@ -253,6 +280,153 @@ class DefaultPackManager(
         withContext(Dispatchers.IO) {
             mutationLock.withLock { commitImportLocked(previewToken, grant) }
         }
+
+    /**
+     * Validate-only import: the same staging/validation pass as
+     * [prepareImport], but no preview token is published and the staging is
+     * discarded before the report is returned. A discard failure is reported
+     * as an IO red card inside the report (and the diagnostics store) instead
+     * of being swallowed; a cancellation still propagates after cleanup. The
+     * same `STAGING_CLEANUP` item also covers the input temp file and the
+     * shared `.incoming` directory, so those failures cannot be hidden either.
+     *
+     * A cancelled caller never receives the report, so every cleanup failure
+     * this run collected (including the importer's staging/input-temp residue
+     * recorded on the trace) is persisted to the diagnostics store before the
+     * cancellation propagates; otherwise a cancellation that races a failed
+     * delete would leave residue with no red card anywhere.
+     */
+    override suspend fun validateImport(
+        input: InputStream,
+        hint: PackImportHint,
+    ): PackValidationReport = withContext(Dispatchers.IO) {
+        ensureOpen()
+        val job = kotlinx.coroutines.currentCoroutineContext()[Job]
+        val checkCancelled = {
+            if (job != null && !job.isActive) {
+                throw CancellationException("pack import validation cancelled")
+            }
+        }
+        val trace = ImportValidationTrace()
+        var prepared: PreparedPack? = null
+        try {
+            prepared = importer.prepare(
+                input = input,
+                hint = hint,
+                baseRevision = null,
+                baseEpoch = null,
+                checkCancelled = checkCancelled,
+                trace = trace,
+            )
+        } catch (e: CancellationException) {
+            // The importer already reclaimed its staging and temp file and
+            // recorded any residue on the trace; the shared `.incoming`
+            // directory is reclaimed here. There is no report on this path,
+            // so consume both sources and persist them as red cards instead
+            // of dropping them together with the cancelled validation.
+            val cleanupFailures = ArrayList<PackDiagnostic>(trace.cleanupFailures())
+            runCatching { importer.discardEmptyIncomingDir() }
+                .onSuccess { cleanupFailures += it }
+                .onFailure { error -> cleanupFailures += validationDiagnostics(error).first() }
+            persistCleanupFailures(cleanupFailures)
+            throw e
+        } catch (e: Exception) {
+            if (!trace.hasFailure) {
+                trace.recordUnattributedFailure(validationDiagnostics(e).first())
+            }
+        }
+        val cleanupFailures = ArrayList<PackDiagnostic>()
+        try {
+            prepared?.let { cleanupFailures += discardValidatedStaging(it) }
+            // The shared `.incoming` directory and the input temp file are part
+            // of the zero-residue contract too: merge their cleanup diagnostics
+            // into the same STAGING_CLEANUP item instead of discarding the
+            // return value.
+            cleanupFailures += importer.discardEmptyIncomingDir()
+        } finally {
+            // Record and persist before the post-cleanup cancellation checks:
+            // a caller cancelled on those checks would never see the report,
+            // so the complete cleanup set (including input-temp failures the
+            // importer recorded on its success path) must already be durable.
+            trace.recordCleanup(cleanupFailures)
+            persistCleanupFailures(trace.cleanupFailures())
+        }
+        ensureOpen()
+        checkCancelled()
+        trace.build()
+    }
+
+    /**
+     * Persists validation cleanup failures to the diagnostics store. Used on
+     * the success path and, crucially, on cancellation paths where the
+     * validation report is never returned.
+     */
+    private fun persistCleanupFailures(diagnostics: List<PackDiagnostic>) {
+        diagnostics.forEach { diagnostic ->
+            diagnosticsStore.record(
+                null,
+                null,
+                diagnostic.code,
+                diagnostic.message,
+                diagnostic.path,
+                diagnostic.details,
+            )
+        }
+    }
+
+    /**
+     * Cleanup failures accumulated on the trace so far. The report builder is
+     * the existing public view of that item; reading it here keeps the trace
+     * contract unchanged.
+     */
+    private fun ImportValidationTrace.cleanupFailures(): List<PackDiagnostic> =
+        build().item(PackValidationStep.STAGING_CLEANUP)?.diagnostics ?: emptyList()
+
+    /**
+     * Public token-level discard for an uncommitted preview. The token map is
+     * the only lookup: an unknown/expired/committed token is a no-op and can
+     * never resolve to an installed revision. Runs under [mutationLock] so a
+     * concurrent commit either removes the token first (discard no-op) or
+     * fails [PackErrorCode.INVALID_REQUEST] after the staging is gone.
+     */
+    override suspend fun discardImport(previewToken: String) {
+        withContext(Dispatchers.IO) {
+            ensureOpen()
+            mutationLock.withLock {
+                val prepared = synchronized(stateLock) { previews.remove(previewToken) }
+                    ?: return@withLock
+                try {
+                    importer.discard(prepared)
+                } catch (e: Exception) {
+                    val diagnostic = validationDiagnostics(e).first()
+                    diagnosticsStore.record(
+                        null,
+                        null,
+                        diagnostic.code,
+                        diagnostic.message,
+                        diagnostic.path,
+                        diagnostic.details,
+                    )
+                    throw e
+                }
+            }
+        }
+    }
+
+    /**
+     * Discards the staged validation content and returns the failure instead
+     * of hiding it. The caller records it on the trace and persists it; the
+     * return-value contract keeps the persistence valid on cancellation paths
+     * too.
+     */
+    private fun discardValidatedStaging(prepared: PreparedPack): List<PackDiagnostic> {
+        return try {
+            importer.discard(prepared)
+            emptyList()
+        } catch (e: Exception) {
+            listOf(validationDiagnostics(e).first())
+        }
+    }
 
     private fun commitImportLocked(previewToken: String, grant: PackGrant): PackInfo {
         ensureOpen()

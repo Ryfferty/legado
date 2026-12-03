@@ -212,6 +212,83 @@ class PackToolPermissionStore(
         }
 
     /**
+     * Atomic write-tool migration for an auto reload commit.
+     *
+     * The reload path must not re-seed the new installation from the grant
+     * snapshot taken when the reload started: the user can flip a write tool
+     * in the management surface while the reload's prepare/commit is in
+     * flight, and that flip only touches this store — the install ref does
+     * not move, so no ref check can intercept it. This method therefore does
+     * the whole migration inside the same monitor as [setWriteToolEnabled] /
+     * [removePack], so a concurrent manual toggle is strictly ordered against
+     * it instead of racing through the gap between "read the live state" and
+     * "re-seed the new install":
+     *
+     * 1. read the tools currently enabled for the *previous* installation
+     *    ([previousRef]/[previousManifest], with all binding checks —
+     *    revision, epoch, permission digest, revocation generation);
+     * 2. revoke every persisted grant for the pack (journal first, same
+     *    fail-closed ladder as [removePack]);
+     * 3. re-seed the surviving set under the new installation's identity,
+     *    keeping only names the new manifest still declares as write tools.
+     *
+     * A toggle that completes before step 1 is already reflected in the set
+     * that gets migrated; a toggle that runs after the method returns applies
+     * to the new entry. Neither can be silently overwritten by the reload.
+     *
+     * Seeding a set that is not empty shares [setWriteToolEnabled]'s failure
+     * contract: a failing grants-file write rolls the seed back and throws,
+     * leaving the freshly reloaded pack without any write tool (the journal
+     * revocation from step 2 is already durable, so a restart cannot revive
+     * the old grant either).
+     *
+     * @return the tool names that remain enabled on the new installation.
+     */
+    fun migrateWriteToolsForReload(
+        previousRef: PackRef,
+        previousManifest: PackManifest,
+        ref: PackRef,
+        manifest: PackManifest,
+    ): Set<String> = synchronized(lock) {
+        require(previousRef.id == ref.id) { "reload migration must keep the pack id" }
+        loadLocked()
+        val packKey = ref.id.value
+        // Step 1 inside the lock: the live set bound to the previous install.
+        val live = enabledWriteTools(previousRef, previousManifest)
+        // Step 2: revoke whatever is persisted for this pack, so a stale
+        // on-disk entry can never be revived by a repeating admission epoch.
+        if (entries.containsKey(packKey) || packKey in undurableRevocations) {
+            revokeLocked(packKey)
+        }
+        // Step 3: seed the survivors under the new identity; a tool the new
+        // manifest no longer declares (or no longer marks as write) is not
+        // carried over.
+        val writeToolNames = manifest.mcpTools.asSequence()
+            .filter { it.isWrite }
+            .map { it.name }
+            .toSet()
+        val seed = live.filterTo(LinkedHashSet()) { it in writeToolNames }
+        if (seed.isNotEmpty()) {
+            entries[packKey] = Entry(
+                revision = ref.revision.value,
+                epoch = ref.epoch,
+                permissionHash = manifest.permissions.digest(),
+                generation = nextGenerationLocked(packKey),
+                tools = seed.toSet(),
+            )
+            try {
+                persistLocked()
+            } catch (error: Exception) {
+                // Fail closed: the revocation above is already durable, so the
+                // reloaded pack simply starts without write tools.
+                entries.remove(packKey)
+                throw error
+            }
+        }
+        seed
+    }
+
+    /**
      * Called after import/disable/enable/uninstall so a reinstalled pack cannot
      * inherit an old grant. The revocation is durable when this returns
      * normally; if no durable record could be produced it throws and the pack

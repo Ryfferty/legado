@@ -123,6 +123,8 @@ data class PackImportHint(
  * Contract:
  * * `prepareImport` only reads/stages/validates; it never compiles JS, loads
  *   DEX classes, dlopen()s native code or calls a package entry point.
+ * * `validateImport` runs that same pass and always discards the staging before
+ *   returning a per-step report; it never registers a preview or metadata.
  * * `commitImport` and `setEnabled` only publish metadata/registration.
  * * The first `invoke`/`selfTest` initializes the component on its own worker.
  * * `setEnabled(false)` and `uninstall` reject new calls, revoke grants and
@@ -141,6 +143,33 @@ interface PackManager {
     ): ImportPreview
 
     suspend fun commitImport(previewToken: String, grant: PackGrant): PackInfo
+
+    /**
+     * Runs the full [prepareImport] staging/validation pass, returns a
+     * step-by-step [PackValidationReport] and **always discards the staging**
+     * before returning. It never registers a preview token, writes metadata,
+     * updates the registry or executes package code.
+     *
+     * The importer stays fail-fast: the rejecting step is reported as
+     * [PackValidationStatus.FAIL] with every diagnostic it produced, and steps
+     * that were not reached are reported as [PackValidationStatus.NOT_RUN]
+     * instead of being silently omitted. A staging-discard failure is a typed
+     * IO red card in [PackValidationReport.items], not a silent fallback.
+     */
+    suspend fun validateImport(
+        input: InputStream,
+        hint: PackImportHint = PackImportHint(),
+    ): PackValidationReport
+
+    /**
+     * Discards an uncommitted [prepareImport] preview by token.
+     *
+     * Idempotent: an unknown, expired or already committed token is a no-op and
+     * must never delete an installed revision, metadata or grant. The discard
+     * only removes the staging token directory (and an empty pack skeleton once
+     * no other token is left); failures are surfaced as a typed IO red card.
+     */
+    suspend fun discardImport(previewToken: String)
 
     suspend fun setEnabled(id: PackId, enabled: Boolean): PackResult
 

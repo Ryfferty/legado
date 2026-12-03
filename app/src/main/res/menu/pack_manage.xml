@@ -8,4 +8,34 @@
         android:title="@string/pack_import_local"
         app:showAsAction="never" />
 
+    <item
+        android:id="@+id/menu_pack_import_online"
+        android:icon="@drawable/ic_import"
+        android:title="@string/pack_import_online"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_pack_import_paste"
+        android:icon="@drawable/ic_import"
+        android:title="@string/pack_import_paste"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_pack_import_qr"
+        android:icon="@drawable/ic_scan"
+        android:title="@string/pack_import_qr"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_pack_validate_local"
+        android:icon="@drawable/ic_import"
+        android:title="@string/pack_validate_local"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_pack_import_dev_folder"
+        android:icon="@drawable/ic_folder_open"
+        android:title="@string/pack_import_dev_folder"
+        app:showAsAction="never" />
+
 </menu>

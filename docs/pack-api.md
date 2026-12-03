@@ -49,6 +49,8 @@ globalThis.__packExports = {
 
 **沙箱边界**：JS 在独立 Rhino ContextFactory 中运行，Java 类访问 deny-all；不向 JS 暴露 `PackContext`、Android Context、File、流、ClassLoader 或任何 Java 对象/代理。不放宽既有书源 `RhinoClassShutter`。
 
+**失败语义**：原语/权限/限额/超时等框架失败由桥接层包装为 `SandboxAbort`（`java.lang.Error`）传播，包内 `try/catch` **无法捕获**，整次调用以对应错误码失败，不会继续执行后续原语，也不会因包代码吞掉异常而返回正常结果（`JsPackRuntimeProviderTest.undeclaredPrimitiveFailsWithoutExposingJavaException`）。作者不应把 `try { __packApi.kvGet(...) } catch (e) {}` 当作能力探测手段；能力必须在 manifest 中声明。
+
 ## 3. HTTP 消息（`PackJsHttpProtocol.kt`）
 
 请求对象（JS 纯对象 → JSON 字符串）：

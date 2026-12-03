@@ -426,6 +426,18 @@
                 <data android:scheme="legado" />
                 <data android:scheme="yuedu" />
             </intent-filter>
+            <!-- fork 专用 scheme：只登记扩展包深链，不改变 legado/yuedu 既有匹配 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+
+                <data
+                    android:host="import"
+                    android:path="/pack"
+                    android:scheme="legado-ryz" />
+            </intent-filter>
         </activity>
         <!-- 验证码输入 -->
         <activity
@@ -527,6 +539,10 @@
                 <data android:pathAdvancedPattern=".*\\.[jJ][sS]" />
                 <data android:pathPattern=".*\\.js" />
                 <data android:pathPattern=".*\\.JS" />
+                <!-- pack：.pack.js/.pack.zip 已由上面的 JS/ZIP 规则匹配，这里只补裸 .pack -->
+                <data android:pathAdvancedPattern=".*\\.[pP][aA][cC][kK]" />
+                <data android:pathPattern=".*\\.pack" />
+                <data android:pathPattern=".*\\.PACK" />
                 <!-- EPUB -->
                 <data android:pathAdvancedPattern=".*\\.[eE][pP][uU][bB]" />
                 <data android:pathPattern=".*\\.epub" />

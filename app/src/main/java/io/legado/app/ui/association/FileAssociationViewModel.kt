@@ -15,6 +15,7 @@ import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.HighlightRuleFile
 import io.legado.app.model.localBook.LocalBook
 import io.legado.app.model.jsSource.JsSourceConfig
+import io.legado.app.help.pack.PackContentProbe
 import io.legado.app.help.storage.Restore
 import io.legado.app.help.storage.selectedBackupFileNames
 import io.legado.app.ui.main.bookshelf.importBookshelfJson
@@ -44,6 +45,9 @@ class FileAssociationViewModel(application: Application, private val savedState:
         set(value) { savedState["choosingLocalBookDirectory"] = value }
     private var stagingDirectory: File? = null
     val onLineImportLive = MutableLiveData<Uri>()
+
+    /** 内容探测为扩展包的文件；界面据此进入既有导入确认管线。 */
+    val packImportLive = MutableLiveData<Uri>()
     val openBookLiveData = MutableLiveData<Book>()
     val notSupportedLiveData = MutableLiveData<Pair<Uri, String>>()
     val importingData = MutableLiveData(false)
@@ -107,6 +111,18 @@ class FileAssociationViewModel(application: Application, private val savedState:
     fun dispatchSharedUris(uris: List<Uri>) {
         execute {
             require(uris.isNotEmpty() && uris.all { it.isContentScheme() })
+            // 多选分享绕过 dispatchFile：必须同样先探测，避免包被当成书籍/书源。
+            val packDocs = uris.map { FileDoc.fromUri(it, false) }.filter { isPackContent(it) }
+            if (packDocs.isNotEmpty()) {
+                if (uris.size == 1) {
+                    packImportLive.postValue(packDocs.single().uri)
+                } else {
+                    errorLive.postValue(
+                        context.getString(R.string.pack_import_multiple_unsupported)
+                    )
+                }
+                return@execute
+            }
             prepareLocalBooks(uris, false)
         }.onError { reportSharedImportError(it) }
     }
@@ -137,7 +153,50 @@ class FileAssociationViewModel(application: Application, private val savedState:
         errorLive.value = context.getString(R.string.wrong_format)
     }
 
+    /**
+     * 内容优先于扩展名：导入器按内容决定格式，路由层也必须先看内容，否则
+     * `.pack.js` 会在用户确认安装前被 `jsFileRegex` 当成书源 JS 交给
+     * `JsSourceConfig.extract` 执行；pack ZIP 也会被拆成书籍/备份。这里只做
+     * 提示，manifest 与文件合法性仍由导入器在 prepareImport 阶段判定。
+     * 探测超限（[PackContentProbe.Kind.AMBIGUOUS]）同样按候选包处理，
+     * 不能因为没在扫描上限内看到包头就执行文件正文。
+     */
+    private fun isPackContent(fileDoc: FileDoc): Boolean {
+        fileDoc.asFile()?.let { file ->
+            return PackContentProbe.probeFile(file) != PackContentProbe.Kind.OTHER
+        }
+        val input = fileDoc.openInputStream().getOrNull() ?: return false
+        val kind = runCatching {
+            input.use { PackContentProbe.probeStream(it) }
+        }.getOrDefault(PackContentProbe.Kind.AMBIGUOUS)
+        return when (kind) {
+            PackContentProbe.Kind.ZIP -> hasRootPackManifest(fileDoc)
+            PackContentProbe.Kind.USERSCRIPT -> true
+            // 探测超限/读取失败不是“确定非包”：导入器可能接受包头位于
+            // 扫描上限之后的合法包，必须交给扩展包确认管线而不是书源导入。
+            PackContentProbe.Kind.AMBIGUOUS -> true
+            PackContentProbe.Kind.OTHER -> false
+        }
+    }
+
+    /**
+     * 内容 URI 不能直接用 `java.util.zip.ZipFile` 读中央目录，沿用本类备份
+     * 识别已在用的 libarchive 列表接口（只读目录，不解压条目）。文件名不是
+     * zip/rar/7z 时给探测副本一个归档后缀，接口按名字选格式；URI 与内容不变。
+     */
+    private fun hasRootPackManifest(fileDoc: FileDoc): Boolean = runCatching {
+        val archiveView = if (ArchiveUtils.isArchive(fileDoc.name)) fileDoc
+        else fileDoc.copy(name = "pack-probe.zip")
+        ArchiveUtils.getArchiveFilesName(archiveView) {
+            it == PackContentProbe.ZIP_MANIFEST_ENTRY
+        }.isNotEmpty()
+    }.getOrDefault(false)
+
     private suspend fun dispatchFile(fileDoc: FileDoc, shared: Boolean = false) {
+        if (isPackContent(fileDoc)) {
+            packImportLive.postValue(fileDoc.uri)
+            return
+        }
         if (fileDoc.name.matches(AppPattern.archiveFileRegex)) {
             val backupNames = selectedBackupFileNames { true }.toSet()
             val entries = if (fileDoc.name.endsWith(".zip", true)) {

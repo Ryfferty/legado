@@ -1,11 +1,14 @@
 package io.legado.pack.storage
 
+import io.legado.pack.api.PackDiagnostic
 import io.legado.pack.api.PackErrorCode
 import io.legado.pack.api.PackException
 import io.legado.pack.api.PackId
 import io.legado.pack.api.PackImportHint
 import io.legado.pack.api.PackResourceLimits
 import io.legado.pack.api.PackStorageLayout
+import io.legado.pack.api.PackValidationStatus
+import io.legado.pack.api.PackValidationStep
 import io.legado.pack.manager.PackFixtures
 import io.legado.pack.manifest.ManifestValidationContext
 import org.junit.Assert.assertEquals
@@ -29,7 +32,10 @@ import java.io.FileInputStream
  * * a foreign staging token present at check time keeps the skeleton alive;
  * * a staging directory that cannot be deleted is a typed IO red card, not a
  *   swallowed Boolean (only enforceable where an open handle blocks
- *   deletion; otherwise the test is skipped via an assumption).
+ *   deletion; otherwise the test is skipped via an assumption);
+ * * input temp-file and empty `.incoming` cleanup failures are surfaced into
+ *   the validation trace as IO red cards, using injected file operations so
+ *   the branches are deterministic on every platform.
  */
 class PackImporterDiscardTest {
 
@@ -37,10 +43,14 @@ class PackImporterDiscardTest {
     @JvmField
     val temp = TemporaryFolder()
 
-    private fun importer(root: File): PackImporter = PackImporter(
+    private fun importer(
+        root: File,
+        cleanupFileOps: PackCleanupFileOps = PackCleanupFileOps.Default,
+    ): PackImporter = PackImporter(
         PackStorageLayout(root),
         PackResourceLimits(),
         ManifestValidationContext(),
+        cleanupFileOps,
     )
 
     private fun prepare(root: File, id: String): PreparedPack {
@@ -180,6 +190,118 @@ class PackImporterDiscardTest {
             assertTrue(e.diagnostic.message.contains("cannot discard import staging"))
         } finally {
             lock.close()
+        }
+    }
+
+    @Test
+    fun `validation trace merges staging and incoming cleanup diagnostics`() {
+        val trace = ImportValidationTrace()
+        trace.recordCleanup(
+            listOf(
+                PackDiagnostic(
+                    code = PackErrorCode.IO_FAILED,
+                    message = "staging residue",
+                    path = "staging/token",
+                ),
+            ),
+        )
+        trace.recordCleanup(
+            listOf(
+                PackDiagnostic(
+                    code = PackErrorCode.IO_FAILED,
+                    message = "incoming residue",
+                    path = ".incoming",
+                ),
+            ),
+        )
+
+        val cleanup = trace.build().item(PackValidationStep.STAGING_CLEANUP)
+        assertEquals(PackValidationStatus.FAIL, cleanup?.status)
+        assertEquals(2, cleanup?.diagnostics?.size)
+        assertEquals(
+            setOf("staging residue", "incoming residue"),
+            cleanup!!.diagnostics.map { it.message }.toSet(),
+        )
+    }
+
+    @Test
+    fun `discardEmptyIncomingDirReportsAnUnlistableDirectory`() {
+        val root = temp.newFolder("packs")
+        assertTrue(File(root, ".incoming").mkdirs())
+        val ops = object : PackCleanupFileOps {
+            override fun delete(file: File): Boolean = file.delete()
+            override fun listFiles(directory: File): Array<File>? = null
+        }
+
+        val diagnostics = importer(root, ops).discardEmptyIncomingDir()
+
+        assertEquals(1, diagnostics.size)
+        assertEquals(PackErrorCode.IO_FAILED, diagnostics.single().code)
+        assertTrue(diagnostics.single().isRedCard)
+        assertTrue(File(root, ".incoming").isDirectory)
+    }
+
+    @Test
+    fun `discardEmptyIncomingDirReportsAnEmptyDirectoryThatCannotBeRemoved`() {
+        val root = temp.newFolder("packs")
+        assertTrue(File(root, ".incoming").mkdirs())
+        val ops = object : PackCleanupFileOps {
+            override fun delete(file: File): Boolean = false
+            override fun listFiles(directory: File): Array<File>? = directory.listFiles()
+        }
+
+        val diagnostics = importer(root, ops).discardEmptyIncomingDir()
+
+        assertEquals(1, diagnostics.size)
+        assertEquals(PackErrorCode.IO_FAILED, diagnostics.single().code)
+        assertTrue(diagnostics.single().isRedCard)
+        assertTrue(File(root, ".incoming").isDirectory)
+    }
+
+    @Test
+    fun `discardEmptyIncomingDirLeavesNonEmptyDirectoryToItsOwner`() {
+        val root = temp.newFolder("packs")
+        val incoming = File(root, ".incoming").apply { mkdirs() }
+        val foreign = File(incoming, "other.import").apply { writeText("concurrent import") }
+
+        val diagnostics = importer(root).discardEmptyIncomingDir()
+
+        assertTrue(diagnostics.isEmpty())
+        assertTrue(foreign.isFile)
+    }
+
+    @Test
+    fun `prepareRecordsInputTempCleanupFailureInTheValidationReport`() {
+        val root = temp.newFolder("packs")
+        // Fail only the `.incoming/<token>.import` delete; staging cleanup
+        // must still work so the report isolates the temp-file residue.
+        val ops = object : PackCleanupFileOps {
+            override fun delete(file: File): Boolean =
+                if (file.name.endsWith(".import")) false else file.delete()
+
+            override fun listFiles(directory: File): Array<File>? = directory.listFiles()
+        }
+        val trace = ImportValidationTrace()
+        val prepared = importer(root, ops).prepare(
+            input = ByteArrayInputStream(PackFixtures.userscript(id = "temp-cleanup")),
+            hint = PackImportHint(),
+            baseRevision = null,
+            baseEpoch = null,
+            trace = trace,
+        )
+        try {
+            val cleanup = trace.build().item(PackValidationStep.STAGING_CLEANUP)
+            assertEquals(PackValidationStatus.FAIL, cleanup?.status)
+            assertTrue(
+                cleanup!!.diagnostics.any {
+                    it.code == PackErrorCode.IO_FAILED &&
+                        it.message.contains("interrupted import file")
+                },
+            )
+            assertTrue("the failed temp file is still present", File(root, ".incoming").isDirectory)
+        } finally {
+            prepared.stagingDir.deleteRecursively()
+            File(root, ".incoming").deleteRecursively()
         }
     }
 }
