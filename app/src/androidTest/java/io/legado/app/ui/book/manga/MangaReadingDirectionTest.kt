@@ -536,25 +536,77 @@ class MangaReadingDirectionTest {
     private fun advanceAutomatically(menuId: Int): Pair<Int, Int> {
         val start = currentPage()
         var advanced: Pair<Int, Int>? = null
-        scenario!!.onActivity { setAutomaticMenu(it, menuId, true) }
+        val savedPageSnap = AppConfig.disableHorizontalPageSnap
+        // Detach the page snap while the automatic modes run: stopping the timer right after
+        // the center crosses a page boundary must not pull the reader back to the previous
+        // page (SnapHelper.attachToRecyclerView snaps immediately). The automatic advance is
+        // what this test verifies; snapping is covered by the dedicated paging tests.
+        AppConfig.disableHorizontalPageSnap = true
         try {
-            // Continuous scrolling never becomes idle; stop from the same main-thread observation.
-            waitUntil("automatic menu $menuId advances to a loaded image") {
-                scenario!!.onActivity { activity ->
-                    val page = visiblePage(activity)
-                    if (!activity.ui.recyclerView.isComputingLayout && page != null &&
-                        page.chapterIndex * 4 + page.index > start.first * 4 + start.second &&
-                        imageLoaded(activity, page)) {
-                        advanced = page.chapterIndex to page.index
-                        setAutomaticMenu(activity, menuId, false)
+            scenario!!.onActivity { setAutomaticMenu(it, menuId, true) }
+            try {
+                // Image decoding is asynchronous. Requiring "advanced" and "image loaded" in
+                // the same poll loses every intermediate page when decoding is slower than the
+                // page rate (especially for continuous scrolling), and the scroll then runs off
+                // the book end where visiblePage is null. Capture the first advanced page
+                // instead, stop the timer, and wait for its image below.
+                // The reader also tracks its progress from its scroll callbacks
+                // (WebtoonRecyclerView.onScrolled), which run inside the scroll animation
+                // itself: under load the time-based smooth scroll can outrun this poll's
+                // onActivity round-trips, so every intermediate page may already be gone when
+                // the first poll observes anything. The recorded progress survives that fast
+                // transit, so accept it as the proof of the advance and land on it below.
+                waitUntil("automatic menu $menuId advances beyond ${start.first}/${start.second}") {
+                    scenario!!.onActivity { activity ->
+                        val page = visiblePage(activity)
+                        val recorded = ReadManga.durChapterIndex to ReadManga.durChapterPos
+                        val candidate: Pair<Int, Int> =
+                            page?.let { it.chapterIndex to it.index } ?: recorded
+                        if (!activity.ui.recyclerView.isComputingLayout &&
+                            candidate.first * 4 + candidate.second > start.first * 4 + start.second) {
+                            advanced = candidate
+                            setAutomaticMenu(activity, menuId, false)
+                        }
                     }
+                    advanced != null
                 }
-                advanced != null
+            } finally {
+                scenario?.onActivity { setAutomaticMenu(it, menuId, false) }
             }
+            // Let the in-flight page animation settle, then verify the actual landing page is
+            // still beyond the start and wait for its image to load (awaitPage below).
+            var settled: Pair<Int, Int>? = null
+            awaitActivity("reader settles after automatic menu $menuId") { activity ->
+                val page = visiblePage(activity)
+                if (page != null) {
+                    settled = page.chapterIndex to page.index
+                    true
+                } else {
+                    // Stopping the timer can leave a chapter separator or the end footer
+                    // (not a MangaPage) centered. No image page will ever settle there, so
+                    // stop waiting and land on the page the reader recorded instead.
+                    activity.ui.recyclerView.findCenterViewPosition() != RecyclerView.NO_POSITION
+                }
+            }
+            val landed = settled ?: run {
+                var recorded = ReadManga.durChapterIndex to ReadManga.durChapterPos
+                scenario!!.onActivity { activity ->
+                    recorded = ReadManga.durChapterIndex to ReadManga.durChapterPos
+                    ViewModelProvider(activity)[ReadMangaViewModel::class.java]
+                        .openChapter(recorded.first, recorded.second)
+                }
+                recorded
+            }
+            assertTrue(
+                "automatic menu $menuId must settle beyond ${start.first}/${start.second}, " +
+                    "landed ${landed.first}/${landed.second}",
+                landed.first * 4 + landed.second > start.first * 4 + start.second,
+            )
+            awaitPage(landed.first, landed.second)
+            return landed
         } finally {
-            scenario?.onActivity { setAutomaticMenu(it, menuId, false) }
+            AppConfig.disableHorizontalPageSnap = savedPageSnap
         }
-        return checkNotNull(advanced).also { (chapter, page) -> awaitPage(chapter, page) }
     }
 
     private fun setAutomaticMenu(activity: ReadMangaActivity, id: Int, enabled: Boolean) {

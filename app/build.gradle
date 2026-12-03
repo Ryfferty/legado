@@ -211,6 +211,46 @@ tasks.withType(Test).configureEach {
     } as org.gradle.process.CommandLineArgumentProvider)
 }
 
+// connected 测试任务：禁用 Gradle 状态追踪，并在同一工程目录内串行执行。
+// 实测（2026-12-03）：UTP 运行期间会在 resultsDir 创建并锁定 utp.0.log.lck。
+// 若另一个 Gradle build 同时启动 connected 任务：
+//   1) Gradle 8.14.4 在任务执行前的输出快照会因无法哈希该文件而失败
+//      （Cannot access output property 'resultsDir' ... Failed to create MD5 hash ...）；
+//   2) 即使跳过状态追踪，AGP 的 NonIncrementalTask.cleanUpTaskOutputs 清空 resultsDir
+//      时仍会因文件被占用抛 FileSystemException。
+// 因此：1) 按 Gradle 错误信息自身的建议声明 doNotTrackState；2) 用工程级文件锁让并发
+// connected 构建排队，后来者等前一个测试任务结束后再执行，避免共享 resultsDir/设备互相破坏。
+def connectedTestLockFile = rootProject.file('.gradle/connected-android-test.lock')
+def connectedTestLockChannels = [:]
+tasks.matching { it.name.startsWith('connected') && it.name.endsWith('AndroidTest') }.configureEach { t ->
+    doNotTrackState("UTP locks utp.0.log.lck under resultsDir; Gradle cannot hash it while a connected test run is active")
+    doFirst {
+        connectedTestLockFile.parentFile.mkdirs()
+        def channel = java.nio.channels.FileChannel.open(
+                connectedTestLockFile.toPath(),
+                java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.WRITE)
+        try {
+            if (channel.tryLock() == null) {
+                logger.lifecycle("connected test lock busy, waiting: ${connectedTestLockFile}")
+                channel.lock()
+            }
+            connectedTestLockChannels[t.path] = channel
+            logger.lifecycle("connected test lock acquired: ${connectedTestLockFile}")
+        } catch (Throwable e) {
+            channel.close()
+            throw e
+        }
+    }
+}
+gradle.taskGraph.afterTask { task ->
+    def channel = connectedTestLockChannels.remove(task.path)
+    if (channel != null) {
+        channel.close()
+        logger.lifecycle("connected test lock released: ${connectedTestLockFile}")
+    }
+}
+
 dependencies {
     //compileOnly "com.android.tools.build:gradle:$agp_version"
     //noinspection GradleDependency,GradlePackageUpdate
