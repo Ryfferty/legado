@@ -944,6 +944,10 @@ class CodeEditActivity :
     }
 
     override fun finish() {
+        // A second finish (or one delivered after the window is gone) must not run the save
+        // flow: showing the exit confirmation on a dying activity throws BadTokenException and
+        // leaks the dialog window. The first finish already owns the save/confirmation path.
+        if (isDestroyed || isFinishing) return super.finish()
         save(true)
     }
 

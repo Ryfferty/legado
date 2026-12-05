@@ -979,6 +979,24 @@ class TextChapterLayout(
             } else {
                 textLine.addColumns(columns)
             }
+            // Android 15+ keeps half the edge letter spacing in a line's primary positions while
+            // line breaking trims it. A padded paragraph must still report columns inside its
+            // reserved page margins, otherwise the capsule clearance check sees overhanging boxes.
+            if (highlightSpacing.edgePadding(chapterStart + lineStart, chapterStart + lineEnd) > 0f) {
+                val leftLimit = (absStartX + leftInset).toFloat()
+                val rightLimit = (absStartX + layoutWidth - rightInset).toFloat()
+                if (leftLimit <= rightLimit) textLine.columns.forEach { column ->
+                    if (column.start <= column.end) {
+                        if (column.start < leftLimit) column.start = leftLimit
+                        if (column.end > rightLimit) column.end = rightLimit
+                        if (column.end < column.start) column.start = column.end
+                    } else {
+                        if (column.start > rightLimit) column.start = rightLimit
+                        if (column.end < leftLimit) column.end = leftLimit
+                        if (column.start < column.end) column.start = column.end
+                    }
+                }
+            }
             calcTextLinePosition(textPages, textLine, stringBuilder.length)
             paragraphItems.mapSourceLine(lineStart, lineEnd, textLine.chapterPosition)
             inlineImages.forEach { (sourcePosition, imageColumn) ->
