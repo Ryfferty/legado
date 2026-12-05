@@ -2,12 +2,15 @@ package io.legado.app
 
 import cn.hutool.core.lang.JarClassLoader
 import com.script.ScriptBindings
+import com.script.ScriptException
+import com.script.rhino.RhinoClassShutter
 import com.script.rhino.RhinoScriptEngine
 import dalvik.system.DexClassLoader
 import org.intellij.lang.annotations.Language
 import org.junit.Assert
 import org.junit.Test
 import org.htmlunit.corejs.javascript.DefiningClassLoader
+import org.htmlunit.corejs.javascript.EcmaError
 import java.net.URLClassLoader
 
 class AndroidJsTest {
@@ -63,7 +66,31 @@ class AndroidJsTest {
               let x = DefiningClassLoader.getSystemClassLoader()
             }
         """.trimIndent()
-        RhinoScriptEngine.eval(js)
+        // 安全预期：DefiningClassLoader 被 RhinoClassShutter 刻意封禁（见 RhinoClassShutter.kt:91），
+        // 脚本访问必须被拒绝，且拒绝要可识别（ReferenceError 指向被拒类名），而不是让脚本拿到 ClassLoader。
+        val exception = try {
+            RhinoScriptEngine.eval(js)
+            error("Rhino 沙箱应拒绝脚本访问 DefiningClassLoader，实际未被拦截")
+        } catch (error: ScriptException) {
+            error
+        }
+        val cause = exception.cause
+        Assert.assertTrue(
+            "期望 Rhino 以 EcmaError 拒绝脚本访问，实际原因: ${cause?.javaClass?.name}",
+            cause is EcmaError
+        )
+        Assert.assertEquals("ReferenceError", (cause as EcmaError).name)
+        Assert.assertTrue(
+            "拒绝信息应指出被拒类名，实际信息: ${exception.message}",
+            exception.message.orEmpty().contains("DefiningClassLoader")
+        )
+        // 封禁来自 RhinoClassShutter 的策略（类本身对 Java 代码可见，上面已直接调用），不是类缺失。
+        Assert.assertFalse(
+            RhinoClassShutter.visibleToScripts("org.htmlunit.corejs.javascript.DefiningClassLoader")
+        )
+        // 对照：未被封禁的 JDK 类仍可经脚本正常访问，说明拒绝仅针对受保护类。
+        Assert.assertTrue(RhinoClassShutter.visibleToScripts("java.lang.String"))
+        Assert.assertEquals("true", RhinoScriptEngine.eval("Packages.java.lang.String.valueOf(true)"))
     }
 
     @Test

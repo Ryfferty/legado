@@ -1,1 +1,3 @@
 *.pdf binary
+# Digest-pinned reported sample: byte-for-byte, never apply EOL conversion.
+reported_rss_32066159.json -text

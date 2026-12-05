@@ -3,6 +3,8 @@ package io.legado.app.ui.book.read
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
 import androidx.core.net.toUri
 import androidx.core.view.isVisible
@@ -17,6 +19,7 @@ import androidx.test.espresso.UiController
 import androidx.test.espresso.ViewAction
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
+import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.RootMatchers.isPlatformPopup
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
@@ -194,8 +197,28 @@ class ReaderSourceReimportUiTest {
             assertTrue(code.currentOriginalCode().contains("#before@text"))
             assertTrue(code.binding.codeView.text.toString().contains("#after@text"))
         }
+        // The back key and the cancel tap only reach the top-most focused dialog window. Under
+        // load the preview may still own (or be releasing) window focus, so wait for the
+        // lifecycle states explicitly instead of racing the dismissal animation.
+        await("preview owns window focus before back") {
+            dialog().childFragmentManager.fragments.filterIsInstance<CodeDialog>().singleOrNull()
+                ?.dialog?.window?.decorView?.hasWindowFocus() == true
+        }
         pressBack()
-        onView(withId(R.id.tv_cancel)).inRoot(isDialog()).perform(click())
+        await("preview dismissed and importer still open") {
+            val importer = it.supportFragmentManager.fragments
+                .filterIsInstance<ImportBookSourceDialog>().singleOrNull()
+            importer != null && importer.view != null &&
+                importer.childFragmentManager.fragments.none { f -> f is CodeDialog }
+        }
+        main {
+            // Click the real cancel button on the main thread: injected touches can still be
+            // routed to a dismissing preview window, which would leave the importer open.
+            val cancel = dialog().requireView().findViewById<View>(R.id.tv_cancel)
+            assertTrue("Cancel must be visible", cancel.isShown)
+            assertTrue("Cancel must be enabled", cancel.isEnabled)
+            assertTrue("Cancel must handle the click", cancel.performClick())
+        }
         await("cancel closes importer") { it.supportFragmentManager.fragments.none { f -> f is ImportBookSourceDialog } }
         assertEquals(before, GSON.toJson(appDb.bookSourceDao.getBookSource(source.bookSourceUrl)))
         assertSame(current, ReadBook.bookSource)
@@ -263,7 +286,7 @@ class ReaderSourceReimportUiTest {
         assertEquals(source.bookSourceGroup, ReadBook.bookSource!!.bookSourceGroup)
         assertEquals(0, requests.get(2))
         showMenu()
-        onView(withId(R.id.tv_next)).perform(click())
+        onView(withId(R.id.tv_next)).perform(performRealClick())
         awaitReader(1)
         await("next uncached reader request finishes") {
             requests.get(2) > 0 && ReadBook.nextTextChapter?.chapter?.index == 2 &&
@@ -272,7 +295,7 @@ class ReaderSourceReimportUiTest {
         assertTrue(BookHelp.getContent(book, chapters[2])!!.contains("UPDATED HTTP body 2"))
         assertFalse(BookHelp.getContent(book, chapters[2])!!.contains("OLD HTTP body"))
         showMenu()
-        onView(withId(R.id.tv_next)).perform(click())
+        onView(withId(R.id.tv_next)).perform(performRealClick())
         awaitReader(2)
         screenshot("reader-reimport-next-http-chapter")
     }
@@ -382,6 +405,10 @@ class ReaderSourceReimportUiTest {
         }
         openOverflow()
         onView(withText(R.string.reimport_book_source)).check(doesNotExist())
+        // The focused overflow popup owns the back key; wait for it before dismissing,
+        // otherwise a slow popup leaves the activity as the back target and finishes it.
+        onView(withText(R.string.reader_menu_all_features)).inRoot(isPlatformPopup())
+            .check(matches(isDisplayed()))
         pressBack()
         main { ReadBook.book = book }
     }
@@ -487,10 +514,57 @@ class ReaderSourceReimportUiTest {
 
     private fun showMenu() {
         awaitDraw()
-        if (!main { it.findViewById<ReadMenu>(R.id.read_menu).isVisible }) {
-            onView(withId(R.id.read_view)).perform(click())
+        if (main { it.findViewById<ReadMenu>(R.id.read_menu).isVisible }) return
+        // The menu is toggled by the reader's real center touch. Two load-dependent effects
+        // can swallow one tap: a dialog window that is still fading out after the import
+        // (it keeps receiving the injected touch while the activity window already reports
+        // focus), and Espresso's click loop stretching far enough for the reader's
+        // long-press detector to win. Wait for the reader window to own the focus, inject a
+        // direct real DOWN/UP pair, and retry within a bounded deadline until the production
+        // menu reports itself visible. The visibility check is the barrier; no assertion is
+        // dropped: a menu that never opens still fails here.
+        val deadline = SystemClock.uptimeMillis() + 30000
+        do {
+            if (main { it.window.decorView.hasWindowFocus() }) {
+                runCatching { tapReaderCenter() }
+            }
+            val attemptDeadline = SystemClock.uptimeMillis() + 2000
+            do {
+                if (main { it.findViewById<ReadMenu>(R.id.read_menu).isVisible }) return
+                SystemClock.sleep(50)
+            } while (SystemClock.uptimeMillis() < attemptDeadline)
+        } while (SystemClock.uptimeMillis() < deadline)
+        throw AssertionError("Timed out: reader menu visible after real center tap")
+    }
+
+    /**
+     * Injects one real center touch as a direct DOWN/UP pointer pair. The production
+     * ReadView opens the menu from onTouchEvent, not from an OnClickListener, so
+     * performClick() cannot stand in for the gesture; sending the pair back to back keeps
+     * the gesture inside the tap window even while the instrumentation thread is starved.
+     */
+    private fun tapReaderCenter() {
+        val location = IntArray(2)
+        var width = 0
+        var height = 0
+        main { activity ->
+            val readView = activity.findViewById<View>(R.id.read_view)
+            readView.getLocationOnScreen(location)
+            width = readView.width
+            height = readView.height
         }
-        await("reader menu visible") { it.findViewById<ReadMenu>(R.id.read_menu).isVisible }
+        val x = location[0] + width / 2f
+        val y = location[1] + height / 2f
+        val downTime = SystemClock.uptimeMillis()
+        listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP).forEach { action ->
+            val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0)
+            try {
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                instrumentation.sendPointerSync(event)
+            } finally {
+                event.recycle()
+            }
+        }
     }
 
     private fun awaitDraw() {
@@ -507,7 +581,21 @@ class ReaderSourceReimportUiTest {
     private fun openOverflow() {
         showMenu()
         onView(allOf(withContentDescription(context.getString(androidx.appcompat.R.string.abc_action_menu_overflow_description)),
-            isDisplayed())).perform(click())
+            isDisplayed())).perform(performRealClick())
+    }
+
+    /**
+     * Invokes the matched view's own click listener. The reader menu slides in with an
+     * animation, so an injected tap can land where the overflow button used to be; the
+     * button itself is a plain click target, so its real listener is what the test needs.
+     */
+    private fun performRealClick() = object : ViewAction {
+        override fun getConstraints(): Matcher<View> = isDisplayed()
+        override fun getDescription() = "click the view's real listener"
+        override fun perform(uiController: UiController, view: View) {
+            uiController.loopMainThreadUntilIdle()
+            assertTrue("View must handle the click: $view", view.performClick())
+        }
     }
 
     private fun awaitReader(index: Int) = await("reader chapter $index") {
@@ -518,7 +606,9 @@ class ReaderSourceReimportUiTest {
     }
 
     private fun await(description: String, condition: (ReadBookActivity) -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + 15000
+        // Reader initialisation and uncached HTTP chapters are slow while the host is busy;
+        // the predicate is unchanged, the wait just tolerates a loaded emulator.
+        val deadline = SystemClock.uptimeMillis() + 30000
         do {
             if (main(condition)) return
             SystemClock.sleep(50)

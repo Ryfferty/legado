@@ -79,7 +79,13 @@ class ReadPaddingLinkBackupRestoreTest {
         BackupConfig.contentKeys.forEach { BackupConfig.ignoreConfig[it] = true }
         BackupConfig.ignoreConfig[BackupConfig.settingContentKey] = false
         BackupConfig.ignoreConfig["coverConfig"] = true
-        preferences.edit().putBoolean(PreferKey.onlyLatestBackup, true).commit()
+        preferences.edit()
+            .putBoolean(PreferKey.onlyLatestBackup, true)
+            // 显式写入 shareLayout：SharedPreferences 只保存显式写入的键，全新安装
+            // （全量门禁 pm clear 后）该键缺失，备份的偏好快照不会包含它，还原后
+            // 无法把本机 true 覆盖回备份时的默认值 false，导致 shareLayout 还原断言误红。
+            .putBoolean(PreferKey.shareLayout, false)
+            .commit()
     }
 
     @After

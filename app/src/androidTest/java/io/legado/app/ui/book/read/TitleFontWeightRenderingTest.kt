@@ -9,7 +9,9 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
 import android.os.SystemClock
+import android.text.Layout
 import android.text.Spanned
+import android.text.StaticLayout
 import android.text.style.TtsSpan
 import android.view.View
 import android.view.ViewGroup
@@ -1976,9 +1978,16 @@ class TitleFontWeightRenderingTest {
                 val paint = ChapterProvider.contentPaint
                 val image = """<img src="$imageSrc">"""
                 // Leave less than one glyph of spare width before reserving the capsule and review slot.
-                val count = ((ChapterProvider.visibleWidth - paint.measureText("顶上") -
-                    paint.measureText(ChapterProvider.srcReplaceStr)) / paint.measureText("前")).toInt() - 1
-                assertTrue(count > 1)
+                // Measure with the same StaticLayout the chapter uses: Paint.measureText omits the
+                // per-glyph letter spacing Android 15+ applies to laid-out lines.
+                fun baseLineCount(frontCount: Int): Int = StaticLayout(
+                    "前".repeat(frontCount) + ChapterProvider.srcReplaceStr + "顶上",
+                    paint, ChapterProvider.visibleWidth, Layout.Alignment.ALIGN_NORMAL, 0f, 0f, true
+                ).lineCount
+                var count = 2
+                while (count < 200 && baseLineCount(count + 1) <= 1) count++
+                assertTrue("The fixture must fill one line while leaving less than one glyph spare",
+                    count > 1 && baseLineCount(count) == 1 && baseLineCount(count + 1) > 1)
                 val paragraph = "前".repeat(count) + image + "顶上"
                 fun canonical(chapter: TextChapter) = HighlightTextBuilder.build(chapter.pages
                     .flatMap { it.lines }.map { HighlightTextBuilder.LineInput(it.text, it.isParagraphEnd) })
@@ -2011,7 +2020,11 @@ class TitleFontWeightRenderingTest {
                     val caseLabel = "zh=$zhLayout justify=$justify"
                     assertEquals("Canonical text must survive wrapping: $caseLabel", originalText, canonical(spaced))
                     assertEquals("Canonical text must survive removing the style: $caseLabel", originalText, canonical(restored))
-                    assertTrue("Extra measured advance must wrap lines: $caseLabel",
+                    assertTrue("Extra measured advance must wrap lines: $caseLabel " +
+                        "baseLines=${base.pages.sumOf { it.lines.size }} " +
+                        "spacedLines=${spaced.pages.sumOf { it.lines.size }} " +
+                        "spacingCols=${spacing.columns.size} edges=${spacing.paragraphEdges.size} " +
+                        "edgePadding=${spacing.paragraphEdges.firstOrNull()?.padding} count=$count",
                         spaced.pages.sumOf { it.lines.size } > base.pages.sumOf { it.lines.size })
                     assertTrue("Wrapped lines must repaginate: $caseLabel", spaced.pageSize > base.pageSize)
                     fun geometry(chapter: TextChapter) = chapter.pages.flatMap { it.lines }.map { line ->

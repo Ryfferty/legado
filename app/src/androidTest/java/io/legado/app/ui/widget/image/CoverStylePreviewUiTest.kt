@@ -200,7 +200,7 @@ class CoverStylePreviewUiTest {
             settings.onActivity { activity ->
                 val ids = listOf(R.id.cover_preview_short, R.id.cover_preview_long)
                 val titles = listOf("开源阅读", "开源阅读可以看小说、看漫画、听书")
-                val authors = listOf("开源阅读LegadoTeam", "开源阅读")
+                val authors = listOf("开源阅读 (Ryfferty fork)", "开源阅读")
                 val views = ids.map { activity.findViewById<CoverImageView>(it) }
                 if (views.any { it == null || it.width <= 0 || it.drawable == null }) return@onActivity
                 val field = CoverImageView::class.java.getDeclaredField("currentNameBitmap").apply { isAccessible = true }

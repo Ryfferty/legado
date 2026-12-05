@@ -21,6 +21,8 @@ import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.Espresso.pressBack
+import androidx.test.espresso.UiController
+import androidx.test.espresso.ViewAction
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.action.ViewActions.closeSoftKeyboard
 import androidx.test.espresso.action.ViewActions.replaceText
@@ -29,6 +31,7 @@ import androidx.test.espresso.action.ViewActions.pressBack as backAction
 import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.RootMatchers.isDialog
+import androidx.test.espresso.matcher.RootMatchers.isPlatformPopup
 import androidx.test.espresso.matcher.ViewMatchers.hasSibling
 import androidx.test.espresso.matcher.ViewMatchers.isDescendantOfA
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
@@ -53,6 +56,7 @@ import io.legado.app.ui.file.HandleFileContract
 import io.legado.app.ui.widget.TitleBar
 import io.legado.app.utils.GSON
 import io.legado.app.utils.defaultSharedPreferences
+import org.hamcrest.Matcher
 import org.hamcrest.Matchers.allOf
 import org.junit.After
 import org.junit.Assert.*
@@ -91,6 +95,14 @@ class HighlightGroupUiTest {
         dao.insert(*fixtures.toTypedArray())
         scenario = ActivityScenario.launch(HighlightRuleActivity::class.java)
         awaitRules(dao.all)
+        // Espresso resolves views against the focused window only. Under full-suite load the
+        // activity can be RESUMED before its window gains focus, so the first onView(...) of
+        // a test can fail with "No views in hierarchy found" even though awaitRules() found
+        // the real list through the activity. Wait for the activity window that owns the rule
+        // list to actually hold the focus before the test body interacts with it.
+        awaitFocusedWindow("the highlight rule list to own window focus") {
+            it.findViewById<RecyclerView>(R.id.recycler_view) != null
+        }
     }
 
     @After fun cleanUp() {
@@ -102,16 +114,9 @@ class HighlightGroupUiTest {
     @Test fun fontSizeAndNegativeSpacingPersistAndResetThroughTheActualStyleDialog() {
         fun openStyle() {
             onView(allOf(withId(R.id.iv_edit), hasSibling(withText("[Characters] Alice")))).perform(click())
-            await {
-                var loaded = false
-                instrumentation.runOnMainSync {
-                    loaded = WindowInspector.getGlobalWindowViews().any {
-                        it.hasWindowFocus() && it.findViewById<View>(R.id.btn_ok)?.isEnabled == true
-                    }
-                }
-                loaded
-            }
-            onView(withId(R.id.btn_style)).inRoot(isDialog()).perform(click())
+            awaitRuleEditDialogFocus()
+            onView(withId(R.id.btn_style)).inRoot(isDialog()).perform(realClick())
+            awaitStyleSheetFocus()
             instrumentation.runOnMainSync {
                 val sheet = WindowInspector.getGlobalWindowViews().single { it.hasWindowFocus() }
                     .findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
@@ -130,7 +135,8 @@ class HighlightGroupUiTest {
             }
         }
         fun edit(id: Int, value: Int?) {
-            onView(withId(id)).inRoot(isDialog()).perform(scrollTo(), click())
+            onView(withId(id)).inRoot(isDialog()).perform(scrollTo(), realClick())
+            awaitNumberPickerFocus()
             if (value != null) instrumentation.runOnMainSync {
                 val picker = WindowInspector.getGlobalWindowViews().single { it.hasWindowFocus() }
                     .findViewById<NumberPicker>(R.id.number_picker)
@@ -138,11 +144,13 @@ class HighlightGroupUiTest {
                 if (id == R.id.tv_highlight_letter_spacing) assertEquals("-20%", picker.displayedValues[value])
             }
             onView(withId(if (value == null) android.R.id.button3 else android.R.id.button1))
-                .inRoot(isDialog()).perform(click())
+                .inRoot(isDialog()).perform(realClick())
+            awaitStyleSheetFocus()
         }
         fun save() {
             onView(withId(R.id.tv_highlight_font_size)).inRoot(isDialog()).perform(backAction())
-            onView(withId(R.id.btn_ok)).inRoot(isDialog()).perform(click())
+            awaitRuleEditDialogFocus()
+            onView(withId(R.id.btn_ok)).inRoot(isDialog()).perform(realClick())
         }
         openStyle()
         edit(R.id.tv_highlight_font_size, 42)
@@ -174,23 +182,23 @@ class HighlightGroupUiTest {
         fun openStyle() {
             onView(allOf(withId(R.id.iv_edit), hasSibling(withText("[Characters] Alice"))))
                 .perform(click())
-            await {
-                var loaded = false
-                instrumentation.runOnMainSync {
-                    loaded = WindowInspector.getGlobalWindowViews().any {
-                        it.hasWindowFocus() && it.findViewById<View>(R.id.btn_ok)?.isEnabled == true
-                    }
-                }
-                loaded
-            }
-            onView(withId(R.id.btn_style)).inRoot(isDialog()).perform(click())
+            awaitRuleEditDialogFocus()
+            onView(withId(R.id.btn_style)).inRoot(isDialog()).perform(realClick())
+            awaitStyleSheetFocus()
         }
         fun saveStyle() {
             onView(withText(R.string.highlight_bg_color)).inRoot(isDialog()).perform(backAction())
-            onView(withId(R.id.btn_ok)).inRoot(isDialog()).perform(click())
+            // Back closes the focused style sheet; until it releases window focus Espresso
+            // would search the dismissible sheet for the edit dialog's OK button.
+            awaitRuleEditDialogFocus()
+            onView(withId(R.id.btn_ok)).inRoot(isDialog()).perform(realClick())
+        }
+        fun openPicker(row: Int) {
+            onView(withText(margin(row))).inRoot(isDialog()).perform(realClick())
+            awaitNumberPickerFocus()
         }
         openStyle()
-        onView(withText(margin(125))).inRoot(isDialog()).perform(click())
+        openPicker(125)
         instrumentation.runOnMainSync {
             val picker = WindowInspector.getGlobalWindowViews().single { it.hasWindowFocus() }
                 .findViewById<NumberPicker>(R.id.number_picker)
@@ -198,9 +206,10 @@ class HighlightGroupUiTest {
             assertEquals(200, picker.maxValue)
             picker.value = 150
         }
-        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(realClick())
+        awaitStyleSheetFocus()
         onView(withText(margin(150))).inRoot(isDialog()).check(matches(isDisplayed()))
-        onView(withText(R.string.highlight_bg_color)).inRoot(isDialog()).perform(click(), click())
+        onView(withText(R.string.highlight_bg_color)).inRoot(isDialog()).perform(realClick(), realClick())
         onView(withText(margin(150))).inRoot(isDialog()).check(matches(isDisplayed()))
         val bitmap = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
         try {
@@ -212,8 +221,9 @@ class HighlightGroupUiTest {
         scenario!!.recreate()
         awaitRules(dao.all)
         openStyle()
-        onView(withText(margin(150))).inRoot(isDialog()).perform(click())
-        onView(withId(android.R.id.button3)).inRoot(isDialog()).perform(click())
+        openPicker(150)
+        onView(withId(android.R.id.button3)).inRoot(isDialog()).perform(realClick())
+        awaitStyleSheetFocus()
         onView(withText(margin(100))).inRoot(isDialog()).check(matches(isDisplayed()))
         saveStyle()
         await { dao.all.first().styleObj().pillPaddingScale == null }
@@ -221,13 +231,16 @@ class HighlightGroupUiTest {
 
     @Test fun filterRenameMoveAndDeleteUseRealDialogsAndPreserveOtherRules() {
         onView(withContentDescription(androidx.appcompat.R.string.abc_action_menu_overflow_description))
-            .perform(click())
+            .perform(realClick())
         instrumentation.waitForIdleSync()
         val menuBitmap = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
         try {
             File(context.getExternalFilesDir("ui-regression"), "highlight-more-menu.png")
                 .outputStream().use { assertTrue(menuBitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
         } finally { menuBitmap.recycle() }
+        // Back only closes the focused overflow popup; if the popup never opened it would
+        // finish the activity instead. Prove the popup is up before dismissing it.
+        onView(withText(R.string.export_all)).inRoot(isPlatformPopup()).check(matches(isDisplayed()))
         pressBack()
         filter("[Characters]")
         awaitRules(dao.all.filter { it.group == "Characters" })
@@ -240,6 +253,7 @@ class HighlightGroupUiTest {
         onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
         awaitGroup("People")
         screenshot("highlight-group-manager")
+        awaitGroupManageFocus()
         pressBack()
         // Renaming the active group must not leave a stale, empty filter behind.
         awaitRules(dao.all)
@@ -254,6 +268,7 @@ class HighlightGroupUiTest {
         await { dao.all.count { it.group == namedUngrouped } == 3 }
         assertEquals("Quotes", dao.all.single { it.name == "Quote" }.group)
         assertNull(dao.all.single { it.name == "Loose rule" }.group)
+        awaitGroupManageFocus()
         pressBack()
         awaitRules(dao.all)
 
@@ -264,6 +279,7 @@ class HighlightGroupUiTest {
         onView(withId(android.R.id.button2)).inRoot(isDialog()).perform(click())
         choose(context.getString(R.string.no_group))
         await { dao.all.count { it.group == null } == 4 }
+        awaitGroupManageFocus()
         pressBack()
         awaitRules(dao.all)
         filter(context.getString(R.string.no_group))
@@ -277,6 +293,7 @@ class HighlightGroupUiTest {
         await { dao.all.size == 4 }
         assertEquals(fixtures.filter { it.group != "Quotes" }.map { it.uuid }.toSet(),
             dao.all.map { it.uuid }.toSet())
+        awaitGroupManageFocus()
         pressBack()
         awaitRules(dao.all)
         screenshot("highlight-group-after-move-delete")
@@ -345,10 +362,16 @@ class HighlightGroupUiTest {
             ))
             val expected = dao.all.first()
             onView(allOf(withId(R.id.cb_name), withText("[Characters] Alice"))).perform(click())
+            // The selection action bar slides in; a positional tap can miss its more button and
+            // the selection menu would never open.
             onView(allOf(withId(R.id.iv_menu_more), isDescendantOfA(withId(R.id.select_action_bar))))
-                .perform(click())
+                .perform(realClick())
             onView(withText(R.string.export_selection)).perform(click())
-            onView(withText(R.string.upload_url)).inRoot(isDialog()).perform(click())
+            onView(withText(R.string.upload_url)).inRoot(isDialog())
+                .perform(waitForDialogAnimation(), click())
+            // The success dialog can only carry the URL after the picked upload actually
+            // reached the local server; split the two waits so a lost tap fails on the upload.
+            await { uploaded.get() != null }
             await {
                 var shown = false
                 instrumentation.runOnMainSync {
@@ -372,7 +395,7 @@ class HighlightGroupUiTest {
                 File(context.getExternalFilesDir("ui-regression"), "highlight-export-success.png")
                     .outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
             } finally { bitmap.recycle() }
-            onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+            onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(realClick())
             scenario!!.onActivity { assertEquals(url, clipboard.primaryClip?.getItemAt(0)?.text?.toString()) }
         } finally {
             if (previousRule == null) DirectLinkUpload.delConfig() else DirectLinkUpload.putConfig(previousRule)
@@ -428,7 +451,7 @@ class HighlightGroupUiTest {
             }
             ready
         }
-        onView(withText(label)).inRoot(isDialog()).perform(click())
+        onView(withText(label)).inRoot(isDialog()).perform(waitForDialogAnimation(), click())
     }
 
     private fun groupAction(group: String, action: Int) {
@@ -470,8 +493,70 @@ class HighlightGroupUiTest {
     private fun groupDialog(activity: HighlightRuleActivity) =
         activity.supportFragmentManager.fragments.filterIsInstance<HighlightGroupManageDialog>().firstOrNull()
 
+    /**
+     * Waits for a focused app window matching [ready]. Espresso resolves views against the
+     * focused root only, while this screen stacks the rule-edit dialog, the style bottom sheet
+     * and number pickers; searching right after a dismissal can hit the window that is still
+     * releasing focus.
+     */
+    private fun awaitFocusedWindow(description: String, ready: (View) -> Boolean) = awaitState(description) {
+        var focused = false
+        instrumentation.runOnMainSync {
+            focused = WindowInspector.getGlobalWindowViews().any { it.hasWindowFocus() && ready(it) }
+        }
+        focused
+    }
+
+    private fun awaitRuleEditDialogFocus() = awaitFocusedWindow("the rule edit dialog to own window focus") {
+        it.findViewById<View>(R.id.btn_ok)?.isEnabled == true
+    }
+
+    private fun awaitStyleSheetFocus() = awaitFocusedWindow("the highlight style sheet to own window focus") {
+        it.findViewById<View>(R.id.ll_channels) != null
+    }
+
+    private fun awaitNumberPickerFocus() = awaitFocusedWindow("the number picker dialog to own window focus") {
+        it.findViewById<View>(R.id.number_picker) != null
+    }
+
+    private fun awaitGroupManageFocus() = awaitFocusedWindow("the group manage dialog to own window focus") {
+        // The group list can legitimately be empty after deleting every named group, so probe
+        // the dialog container (unique to dialog_recycler_view) instead of a list row.
+        it.findViewById<View>(R.id.drag_handle) != null
+    }
+
+    private fun awaitState(description: String, condition: () -> Boolean) {
+        // Same predicates as before; the window is wider so a loaded emulator can settle.
+        val deadline = SystemClock.uptimeMillis() + 30_000
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (condition()) return
+            SystemClock.sleep(50)
+        }
+        assertTrue("Timed out waiting for $description", condition())
+    }
+
+    /** Clicks through the matched view's own listener so entrance animations cannot move a tap. */
+    private fun realClick() = object : ViewAction {
+        override fun getConstraints(): Matcher<View> = isDisplayed()
+        override fun getDescription() = "click the view's real listener"
+        override fun perform(uiController: UiController, view: View) {
+            uiController.loopMainThreadUntilIdle()
+            assertTrue("View must handle the click: $view", view.performClick())
+        }
+    }
+
+    /** Lets the platform dialog window animation finish before a positional tap is injected. */
+    private fun waitForDialogAnimation() = object : ViewAction {
+        override fun getConstraints(): Matcher<View> = isDisplayed()
+        override fun getDescription() = "wait for the dialog window animation"
+        override fun perform(uiController: UiController, view: View) {
+            uiController.loopMainThreadUntilIdle()
+            uiController.loopMainThreadForAtLeast(350)
+        }
+    }
+
     private fun await(condition: () -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + 15_000
+        val deadline = SystemClock.uptimeMillis() + 30_000
         while (SystemClock.uptimeMillis() < deadline) {
             if (condition()) return
             SystemClock.sleep(50)

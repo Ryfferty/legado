@@ -289,7 +289,16 @@ class SourceManualReplacementUiTest {
             host.ready(code)
             main { assertTrue(code.currentOriginalCode().contains("Edited Seed0")) }
             main { code.binding.cbSourceReplacementPreview.isChecked = false }
-            onView(withId(R.id.menu_fullscreen_edit)).inRoot(isDialog()).perform(click())
+            // Same stabilization as CodeSelectionUiTest: Espresso's injected tap on this heavy
+            // preview dialog first waits for the dialog to go idle and can still be routed to
+            // the SearchView or save icon next to this entry when the toolbar relayouts, so the
+            // editor never launches. Invoke the real toolbar menu item view on the main thread.
+            main {
+                val item = code.binding.toolBar.menu.findItem(R.id.menu_fullscreen_edit)
+                val view = code.binding.toolBar.findViewById<View>(R.id.menu_fullscreen_edit)
+                assertTrue("The fullscreen-edit menu action must run",
+                    item.isEnabled && view != null && view.isShown && view.performClick())
+            }
             var editor: CodeEditor? = null
             await("Manual source editor missing") {
                 main {

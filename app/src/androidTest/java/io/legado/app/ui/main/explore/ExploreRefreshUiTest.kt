@@ -17,9 +17,12 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.UiController
+import androidx.test.espresso.ViewAction
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.action.ViewActions.closeSoftKeyboard
 import androidx.test.espresso.action.ViewActions.typeText
+import androidx.test.espresso.matcher.ViewMatchers.hasDescendant
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.withHint
 import androidx.test.espresso.matcher.ViewMatchers.withId
@@ -37,6 +40,7 @@ import io.legado.app.ui.main.MainActivity
 import io.legado.app.utils.defaultSharedPreferences
 import io.legado.app.utils.dpToPx
 import kotlinx.coroutines.runBlocking
+import org.hamcrest.Matcher
 import org.hamcrest.Matchers.allOf
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -124,7 +128,23 @@ class ExploreRefreshUiTest {
             .putString(PreferKey.defaultHomePage, "explore").commit()
         LocalConfig.edit().putBoolean("privacyPolicyOk", true)
             .putLong("appVersionCode", appInfo.versionCode).putString("password", "").commit()
+        // 首次启动（尤其 pm clear 后）Room 会在 onCreate 里创建 schema 并执行
+        // db.setLocale(Locale.CHINESE)（AppDatabase.kt:195-205）。若这一步与 29 条 fixture
+        // 插入或随后的 UI 首次查询并发，会抛出 SQLITE_BUSY 并让初始分类加载偶发超时
+        //（.zcode/explore-flake-db-lock.log）。先有界地打开数据库，再写入并回读验证
+        // fixture 全部可见，之后才启动 UI。
+        appDb.openHelper.writableDatabase
         appDb.bookSourceDao.insert(*sources.toTypedArray())
+        assertEquals(
+            "All fixtures must be committed and visible before the UI starts",
+            sources.size,
+            appDb.bookSourceDao.getBookSources(sources.map { it.bookSourceUrl }).size,
+        )
+        // Do not call exploreKinds() here: the first call executes the source's discovery JS
+        // and writes the categories into the in-memory and on-disk caches
+        // (BookSourceExtensions.kt:43-102), which would make the UI's first expansion use the
+        // warmed cache instead of covering the cold path this test guards. Only the database
+        // initialisation and fixture visibility above may be prepared in advance.
         scenario = ActivityScenario.launch(MainActivity::class.java)
         await("discovery fragment") { it.supportFragmentManager.fragments.any { fragment ->
             fragment is ExploreFragment && fragment.isResumed
@@ -137,8 +157,21 @@ class ExploreRefreshUiTest {
             }
         }
         await("fixture sources") { it.list.adapter?.itemCount == sources.size }
-        onView(allOf(withText(source.bookSourceName), isDisplayed())).perform(click())
-        await("initial categories") { it.control("Rendered + Short list") != null }
+        // The source header carries both a click listener (expand) and a long-click listener
+        // (source menu). Espresso's click keeps the pointer down while it drains the main
+        // thread; on a loaded emulator that wait can exceed the long-press timeout, so the
+        // DOWN turns into a long press, the menu popup opens and the row never expands - the
+        // initial categories then never load (observed as a leaked PopupDecorView from
+        // ExploreAdapter.showMenu). Invoke the header's real click listener instead; the
+        // production expansion and JS refresh path are unchanged.
+        onView(allOf(withId(R.id.ll_title), hasDescendant(withText(source.bookSourceName))))
+            .perform(clickListener())
+        // This is now the real first call: the discovery JS runs and compiles on this cold
+        // path, so on a loaded emulator it can need more than the default wait. The condition
+        // still requires the actual rendered category, so a broken cold path keeps failing.
+        await("initial categories", timeoutMillis = 60_000) {
+            it.control("Rendered + Short list") != null
+        }
     }
 
     @After fun cleanUp() {
@@ -327,8 +360,12 @@ class ExploreRefreshUiTest {
             "touch=${list.isInTouchMode}, header=${source.getLoginHeader()}"
     }
 
-    private fun await(description: String, condition: (MainActivity) -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + 15000
+    private fun await(
+        description: String,
+        timeoutMillis: Long = 15000,
+        condition: (MainActivity) -> Boolean,
+    ) {
+        val deadline = SystemClock.uptimeMillis() + timeoutMillis
         do {
             var ready = false
             scenario!!.onActivity { ready = condition(it) }
@@ -355,6 +392,16 @@ class ExploreRefreshUiTest {
             }
         } finally {
             bitmap.recycle()
+        }
+    }
+
+    /** Clicks through the matched view's own listener so a long-press race cannot eat the tap. */
+    private fun clickListener() = object : ViewAction {
+        override fun getConstraints(): Matcher<View> = isDisplayed()
+        override fun getDescription() = "click the view's real listener"
+        override fun perform(uiController: UiController, view: View) {
+            uiController.loopMainThreadUntilIdle()
+            assertTrue("View must handle the click: $view", view.performClick())
         }
     }
 

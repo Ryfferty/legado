@@ -497,15 +497,21 @@ class MangaReadingDirectionTest {
         AppConfig.mangaRightToLeft = true
         AppConfig.mangaAutoPageSpeed = 1
         launchReader()
-        val afterAutoPage = advanceAutomatically(R.id.menu_enable_auto_page)
+        advanceAutomatically(R.id.menu_enable_auto_page)
         assertLayout(horizontal = true, rightToLeft = true)
+        // The auto page timer is time based and one page per tick; on a loaded emulator it can
+        // run to the last loaded page before the first poll stops it, and continuous scrolling
+        // could not advance any further from the end of the book. Rewind to the regular first
+        // page (the same position launchReader() opens by default) so the auto-scroll phase
+        // always has content ahead, then reopen the reader from that recorded position.
+        moveTo(1, 1)
         scenario!!.close()
         scenario = null
         ReadManga.executor.submit {}.get(30, TimeUnit.SECONDS)
 
         // The activity initializes its timer from this setting, in pixels per 16 ms for scrolling.
         AppConfig.mangaAutoPageSpeed = 16
-        launchReader(afterAutoPage.first, afterAutoPage.second)
+        launchReader(1, 1)
         advanceAutomatically(R.id.menu_enable_auto_scroll)
         assertLayout(horizontal = true, rightToLeft = true)
         screenshot("manga-direction-auto-scroll")
@@ -573,20 +579,16 @@ class MangaReadingDirectionTest {
             } finally {
                 scenario?.onActivity { setAutomaticMenu(it, menuId, false) }
             }
-            // Let the in-flight page animation settle, then verify the actual landing page is
-            // still beyond the start and wait for its image to load (awaitPage below).
+            // Let the in-flight page animation settle. Stopping the timer at the very end of
+            // the loaded content can leave the list over-scrolled so that no child view sits
+            // under the center point (findCenterViewPosition == NO_POSITION) even though the
+            // reader has already recorded the advanced position; waiting for a centered page
+            // there can never finish. Wait only for the scroll to become idle, then read the
+            // centered page if one exists and otherwise land on the recorded position below.
+            awaitActivity("automatic menu $menuId stops scrolling") { true }
             var settled: Pair<Int, Int>? = null
-            awaitActivity("reader settles after automatic menu $menuId") { activity ->
-                val page = visiblePage(activity)
-                if (page != null) {
-                    settled = page.chapterIndex to page.index
-                    true
-                } else {
-                    // Stopping the timer can leave a chapter separator or the end footer
-                    // (not a MangaPage) centered. No image page will ever settle there, so
-                    // stop waiting and land on the page the reader recorded instead.
-                    activity.ui.recyclerView.findCenterViewPosition() != RecyclerView.NO_POSITION
-                }
+            scenario!!.onActivity { activity ->
+                settled = visiblePage(activity)?.let { page -> page.chapterIndex to page.index }
             }
             val landed = settled ?: run {
                 var recorded = ReadManga.durChapterIndex to ReadManga.durChapterPos

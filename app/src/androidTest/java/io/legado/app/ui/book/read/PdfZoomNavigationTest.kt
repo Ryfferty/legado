@@ -178,12 +178,19 @@ class PdfZoomNavigationTest {
         await { images(it).size == 2 }
         val initial = images()
         screenshot("pdf-zoom-landscape-spread")
-        scenario!!.onActivity { repeat(2) { _ -> pinch(it.reader, true) } }
+        // The spread's exact center is the gutter between the two pages. Anchor the pinch on
+        // the left page: at 5x a center-anchored viewport would contain only blank margin, so
+        // no page region would ever be requested or rendered.
+        scenario!!.onActivity { repeat(2) { _ -> pinch(it.reader, true, focusXFraction = .4f) } }
         await { it.reader.content.pdfRenderCount > 0 }
         val scale = zoomScale()
         assertTrue(scale > 2f)
-        scenario!!.onActivity { drag(it.reader, -300f, 40f) }
-        await { it.reader.content.pdfRenderCount >= 2 }
+        // Pan left across the gutter until the right page of the spread fills the viewport.
+        // Repeated real swipes (each inside the screen bounds) replace the old single 300px
+        // drag, which could not leave the empty gutter at this zoom.
+        scenario!!.onActivity { activity -> repeat(4) { drag(activity.reader, -700f, 0f) } }
+        await { it.reader.content.pdfRenderCount >= 2 &&
+            it.reader.content.pdfRenderedPages.contains(initial.last()) }
         screenshot("pdf-zoom-landscape-right-detail")
         assertEquals(initial, images())
         scenario!!.onActivity { tap(it.reader, .85f, .85f) }
@@ -304,9 +311,26 @@ class PdfZoomNavigationTest {
             saveBitmap(captureContent(it.reader), "pdf-zoom-failure-content")
             assertTrue("PDF reader state: images=${images(it)}, scale=${it.reader.pdfZoom.scale}, " +
                 "rendered=${it.reader.content.pdfRenderedPages}, chapter=${ReadBook.durChapterIndex}, " +
-                "position=${ReadBook.durChapterPos}, size=${it.reader.width}x${it.reader.height}", condition(it))
+                "position=${ReadBook.durChapterPos}, size=${it.reader.width}x${it.reader.height}, " +
+                "diag=${pdfRendererDiag(it)}", condition(it))
         }
     }
+
+    // Failure diagnostics: the renderer's request decides whether the viewport contains page
+    // regions at all, which is otherwise invisible from the assertion message (an empty request
+    // still renders a blank bitmap and increments the count).
+    private fun pdfRendererDiag(activity: ReadBookActivity): String = runCatching {
+        val content = activity.reader.content
+        val holder = ContentTextView::class.java.getDeclaredField("pdfRenderer").apply { isAccessible = true }
+        val renderer = holder.get(content)
+            ?: return@runCatching "noRenderer main=${content.isMainView} " +
+                "cw=${content.width}x${content.height} interacting=${activity.reader.pdfZoom.isInteracting}"
+        fun value(name: String): Any? = runCatching {
+            PdfZoomRenderer::class.java.getDeclaredField(name).apply { isAccessible = true }.get(renderer)
+        }.getOrNull()
+        "count=${content.pdfRenderCount} requested=${value("requested")} " +
+            "rendered=${value("rendered")} bitmap=${value("bitmap")}"
+    }.getOrElse { "unavailable: ${it.javaClass.simpleName}: ${it.message}" }
     private fun screenshot(name: String) {
         instrumentation.waitForIdleSync()
         val screenshot = instrumentation.uiAutomation.takeScreenshot()
@@ -332,9 +356,10 @@ class PdfZoomNavigationTest {
         try { assertTrue(view.dispatchTouchEvent(event)) } finally { event.recycle() }
     }
     private fun nextEventTime(): Long = maxOf(SystemClock.uptimeMillis(), lastEventTime + 30)
-    private fun pinch(view: ReadView, out: Boolean, cancelAfterMoves: Int = 0) {
+    private fun pinch(view: ReadView, out: Boolean, cancelAfterMoves: Int = 0,
+        focusXFraction: Float = .5f) {
         val time = nextEventTime()
-        val center = view.width / 2f
+        val center = view.width * focusXFraction
         val y = view.height / 2f
         val start = view.width * if (out) .1f else .4f
         val end = view.width * if (out) .4f else .015f

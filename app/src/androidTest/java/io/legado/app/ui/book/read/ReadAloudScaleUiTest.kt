@@ -9,6 +9,7 @@ import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.graphics.Rect
 import android.os.SystemClock
+import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import android.widget.TextView
@@ -138,6 +139,22 @@ class ReadAloudScaleUiTest {
             }
             await("position bar visible") { it.findViewById<View>(R.id.ll_back_to_speech).isShown }
             screenshot("aloud-scale-position-$widthDp")
+            // updateSize() resizes the bar and enables autosize for the labels. Under load the
+            // platform can still hold the previous frame's Layout (default text size measured
+            // for the new narrow width), so assert only after the settled label layout appears.
+            // Compare the visible glyph extent: getLineWidth also counts the invisible trailing
+            // space that a wrapped line keeps at its break, which no label ever renders.
+            await("action labels fit the ${widthDp}dp control") { activity ->
+                listOf(R.id.tv_back_to_speech, R.id.tv_read_from_here).all { id ->
+                    val text = activity.findViewById<TextView>(id)
+                    val layout = text.layout
+                    text.isShown && text.isLaidOut && layout != null && layout.lineCount > 0 &&
+                        (0 until layout.lineCount).all { line ->
+                            layout.getLineMax(line) <=
+                                text.width - text.compoundPaddingLeft - text.compoundPaddingRight + 1
+                        }
+                }
+            }
             var expectedHeight = 0
             val bounds = Rect()
             val clicks = IntArray(2)
@@ -167,11 +184,26 @@ class ReadAloudScaleUiTest {
                 for (id in listOf(R.id.tv_back_to_speech, R.id.tv_read_from_here)) {
                     val text = activity.findViewById<TextView>(id)
                     val layout = checkNotNull(text.layout)
-                    assertTrue("Text must fit vertically", layout.height <= text.height - text.compoundPaddingTop - text.compoundPaddingBottom)
+                    val label = activity.resources.getResourceEntryName(id)
+                    val availableWidth = text.width - text.compoundPaddingLeft - text.compoundPaddingRight
+                    Log.i("ReadAloudScaleUiTest",
+                        "width=${widthDp}dp $label size=${text.textSize} textWidth=${text.width} " +
+                            "available=$availableWidth lines=${layout.lineCount} textLength=${text.text.length} " +
+                            (0 until layout.lineCount).joinToString(",") { line ->
+                                "line$line width=${layout.getLineWidth(line)} " +
+                                    "max=${layout.getLineMax(line)} end=${layout.getLineEnd(line)}"
+                            })
+                    assertTrue("Text must fit vertically: $label width=${widthDp}dp " +
+                        "layoutHeight=${layout.height} availableHeight=${text.height - text.compoundPaddingTop - text.compoundPaddingBottom}",
+                        layout.height <= text.height - text.compoundPaddingTop - text.compoundPaddingBottom)
                     for (line in 0 until layout.lineCount) {
                         assertEquals("Action text must remain complete", 0, layout.getEllipsisCount(line))
-                        assertTrue("Action text must fit horizontally",
-                            layout.getLineWidth(line) <= text.width - text.compoundPaddingLeft - text.compoundPaddingRight + 1)
+                        // getLineMax is the rendered glyph extent; getLineWidth would also count
+                        // the invisible trailing space kept at a wrap break.
+                        assertTrue("Action text must fit horizontally: $label width=${widthDp}dp " +
+                            "line=$line lineMax=${layout.getLineMax(line)} lineWidth=${layout.getLineWidth(line)} " +
+                            "availableWidth=$availableWidth textSize=${text.textSize}",
+                            layout.getLineMax(line) <= availableWidth + 1)
                     }
                 }
             }

@@ -11,6 +11,7 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.os.SystemClock
 import android.os.Parcel
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.View
@@ -20,6 +21,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.webkit.WebView
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.MultiAutoCompleteTextView
 import androidx.core.view.ViewCompat
@@ -29,6 +31,7 @@ import androidx.core.view.isVisible
 import androidx.core.view.children
 import androidx.core.content.FileProvider
 import androidx.fragment.app.DialogFragment
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
@@ -85,6 +88,7 @@ import io.legado.app.utils.GSON
 import io.legado.app.ui.widget.code.KeywordTokenizer
 import org.junit.After
 import org.junit.Assert.*
+import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.hamcrest.Matchers.allOf
@@ -103,7 +107,61 @@ class CodeSelectionUiTest {
     private val cacheKey = "code-selection-${UUID.randomUUID()}"
     private val source = "const before = 1;\nfunction example() {\n  const message = \"你好 🌍\";\n  return message;\n}\nconst after = 2;"
     private var scenario: ActivityScenario<CodeEditActivity>? = null
+    private var nativeMenuRoot: View? = null
     private val selectedText = source.substring(source.indexOf("function"), source.indexOf("\nconst after"))
+
+    companion object {
+        @BeforeClass
+        @JvmStatic
+        fun warmUpTheProcessBeforeTheFirstEditorScenario() {
+            // ActivityScenario allows the first activity a fixed 45 s to leave PRE_ON_CREATE.
+            // A freshly started app process spends minutes in Chromium/WebView bootstrap and
+            // ART verification on this software-rendered emulator (7+ minutes observed under
+            // load), so the first scenario launch can time out before the main thread ever
+            // creates the editor. Launch one editor through an ActivityMonitor with an
+            // observable deadline to absorb that one-time process cost. No test assertion is
+            // relaxed: every test still launches and verifies its own editor.
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            val context = instrumentation.targetContext
+            val monitor = Instrumentation.ActivityMonitor(CodeEditActivity::class.java.name, null, false)
+            instrumentation.addMonitor(monitor)
+            try {
+                context.startActivity(Intent(context, CodeEditActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra("title", "CodeSelection warm-up")
+                    putExtra("text", "")
+                })
+                val activity = checkNotNull(monitor.waitForActivityWithTimeout(10 * 60_000L)) {
+                    "The first code editor launch did not reach the activity monitor within 10 minutes"
+                }
+                val readyDeadline = SystemClock.uptimeMillis() + 5 * 60_000L
+                while (SystemClock.uptimeMillis() < readyDeadline) {
+                    var ready = false
+                    instrumentation.runOnMainSync {
+                        val editor = activity.findViewById<CodeEditor>(R.id.editText)
+                        ready = ActivityLifecycleMonitorRegistry.getInstance()
+                            .getActivitiesInStage(Stage.RESUMED).contains(activity) &&
+                            editor != null && editor.isShown && editor.width > 0
+                    }
+                    if (ready) break
+                    SystemClock.sleep(50)
+                }
+                instrumentation.runOnMainSync {
+                    activity.findViewById<CodeEditor>(R.id.editText)?.setText("")
+                    activity.finish()
+                }
+                val destroyedDeadline = SystemClock.uptimeMillis() + 60_000L
+                while (SystemClock.uptimeMillis() < destroyedDeadline) {
+                    var destroyed = false
+                    instrumentation.runOnMainSync { destroyed = activity.isDestroyed }
+                    if (destroyed) break
+                    SystemClock.sleep(50)
+                }
+            } finally {
+                instrumentation.removeMonitor(monitor)
+            }
+        }
+    }
 
     @After fun cleanUp() {
         instrumentation.runOnMainSync {
@@ -118,8 +176,28 @@ class CodeSelectionUiTest {
                         ?.setText(ViewModelProvider(activity)[CodeEditViewModel::class.java].initialText)
                 }
         }
-        scenario?.close()
+        closeScenario()
         CacheManager.deleteMemory(cacheKey)
+    }
+
+    private fun closeScenario() {
+        val active = scenario ?: return
+        scenario = null
+        // ActivityScenario.close() finishes its activity by calling Activity.finish(). When the
+        // editor already saved and finished itself (e.g. menu_save), ActivityScenario may not
+        // have observed DESTROYED yet; close() would then call the overridden finish() again on
+        // the dying activity, whose exit-confirmation dialog throws BadTokenException. Wait for
+        // the editor to disappear instead of finishing it a second time.
+        var editor: CodeEditActivity? = null
+        runCatching { active.onActivity { editor = it } }
+        if (editor == null || editor!!.isDestroyed || editor!!.isFinishing) {
+            val deadline = SystemClock.uptimeMillis() + 10_000
+            while (SystemClock.uptimeMillis() < deadline &&
+                runCatching { active.state }.getOrNull() != Lifecycle.State.DESTROYED) {
+                SystemClock.sleep(50)
+            }
+        }
+        active.close()
     }
 
     @Test fun longPressKeepsMultilineSelectionAndSharesExactlyThatText() {
@@ -533,8 +611,7 @@ class CodeSelectionUiTest {
                 }
             } finally {
                 CodeTextTransfer.delete(context, returnedFile)
-                scenario?.close()
-                scenario = null
+                closeScenario()
             }
         }
     }
@@ -724,6 +801,7 @@ class CodeSelectionUiTest {
                 }
                 var editorActivity: CodeEditActivity? = null
                 try {
+                    Log.i("CodeSelR3", "iteration start rss=$rss replacements=$replacements")
                     ActivityScenario.launch<FileAssociationActivity>(intent).use { host ->
                         var parent: DialogFragment? = null
                         await {
@@ -761,15 +839,27 @@ class CodeSelectionUiTest {
                             preview!!.setReplaceRuleRefreshPending(false)
                             assertEquals(replacements, preview!!.binding.cbSourceReplacementPreview.isChecked)
                             assertTrue(preview!!.binding.toolBar.menu.findItem(R.id.menu_save).isVisible)
+                            Log.i("CodeSelR3", "preview ready original.length=${original.length}")
                         }
-                        onView(withId(R.id.menu_fullscreen_edit)).inRoot(isDialog()).perform(click())
+                        Log.i("CodeSelR3", "issuing first fullscreen-edit click rss=$rss replacements=$replacements")
+                        clickFullscreenEditItem(preview!!)
+                        Log.i("CodeSelR3", "first fullscreen-edit click returned")
                         var inputPath: String? = null
-                        await {
+                        var fullscreenEditorState = "await never evaluated"
+                        await(message = { "Fullscreen editor state: $fullscreenEditorState" }, timeoutMs = 60_000) {
                             var ready = false
                             instrumentation.runOnMainSync {
                                 editorActivity = ActivityLifecycleMonitorRegistry.getInstance()
                                     .getActivitiesInStage(Stage.RESUMED).filterIsInstance<CodeEditActivity>().firstOrNull()
                                 val editor = editorActivity?.findViewById<CodeEditor>(R.id.editText)
+                                fullscreenEditorState = "editorActivity=${editorActivity != null}, " +
+                                    "editor=${editor != null}, textLen=${editor?.text?.length ?: -1}/${original.length}, " +
+                                    "shown=${editor?.isShown}, editable=${editor?.isEditable}, " +
+                                    "previewShown=${preview?.dialog?.isShowing == true}, " +
+                                    "fullscreenEnabled=${preview?.binding?.toolBar?.menu
+                                        ?.findItem(R.id.menu_fullscreen_edit)?.isEnabled}, " +
+                                    "fullscreenVisible=${preview?.binding?.toolBar?.menu
+                                        ?.findItem(R.id.menu_fullscreen_edit)?.isVisible}"
                                 ready = editor != null && editor.text.toString() == original && editor.isShown && editor.isEditable
                                 if (ready) {
                                     inputPath = editorActivity!!.intent.getStringExtra("textFile")
@@ -835,13 +925,18 @@ class CodeSelectionUiTest {
                             } finally { bitmap.recycle() }
                         }
                         // Discard a second edit: only the cursor may return, never the discarded draft.
-                        onView(withId(R.id.menu_fullscreen_edit)).inRoot(isDialog()).perform(click())
-                        await {
+                        Log.i("CodeSelR3", "issuing discard fullscreen-edit click")
+                        clickFullscreenEditItem(preview!!)
+                        var discardEditorState = "await never evaluated"
+                        await(message = { "Discard editor state: $discardEditorState" }, timeoutMs = 60_000) {
                             var ready = false
                             instrumentation.runOnMainSync {
                                 editorActivity = ActivityLifecycleMonitorRegistry.getInstance()
                                     .getActivitiesInStage(Stage.RESUMED).filterIsInstance<CodeEditActivity>().firstOrNull()
                                 val editor = editorActivity?.findViewById<CodeEditor>(R.id.editText)
+                                discardEditorState = "editorActivity=${editorActivity != null}, " +
+                                    "editor=${editor != null}, textLen=${editor?.text?.length ?: -1}/${edited.length}, " +
+                                    "editable=${editor?.isEditable}"
                                 ready = editor?.text?.toString() == edited && editor.isEditable
                             }
                             ready
@@ -864,13 +959,17 @@ class CodeSelectionUiTest {
                             // A malformed draft stays editable; it must not overwrite the valid candidate.
                             val invalid = "] invalid source draft"
                             for (draft in listOf(invalid, edited)) {
-                                onView(withId(R.id.menu_fullscreen_edit)).inRoot(isDialog()).perform(click())
-                                await {
+                                clickFullscreenEditItem(preview!!)
+                                var malformedEditorState = "await never evaluated"
+                                await(message = { "Malformed-draft editor state: $malformedEditorState" }, timeoutMs = 60_000) {
                                     var ready = false
                                     instrumentation.runOnMainSync {
                                         editorActivity = ActivityLifecycleMonitorRegistry.getInstance()
                                             .getActivitiesInStage(Stage.RESUMED).filterIsInstance<CodeEditActivity>().firstOrNull()
                                         val editor = editorActivity?.findViewById<CodeEditor>(R.id.editText)
+                                        malformedEditorState = "editorActivity=${editorActivity != null}, " +
+                                            "editor=${editor != null}, editable=${editor?.isEditable}, " +
+                                            "focus=${editor?.hasWindowFocus()}"
                                         ready = editor != null && editor.isEditable && editor.hasWindowFocus()
                                     }
                                     ready
@@ -932,8 +1031,9 @@ class CodeSelectionUiTest {
                                 assertTrue(readOnlyPreview.binding.cbSourceReplacementPreview.isChecked)
                                 assertFalse(readOnlyPreview.binding.toolBar.menu.findItem(R.id.menu_save).isVisible)
                             }
-                            onView(withId(R.id.menu_fullscreen_edit)).inRoot(isDialog()).perform(click())
-                            await {
+                            clickFullscreenEditItem(readOnlyPreview)
+                            await(message = { "Read-only fullscreen editor did not open with the replacement preview" },
+                                timeoutMs = 60_000) {
                                 var ready = false
                                 instrumentation.runOnMainSync {
                                     editorActivity = ActivityLifecycleMonitorRegistry.getInstance()
@@ -1187,10 +1287,13 @@ class CodeSelectionUiTest {
 
 
     @Test fun reportedRssPreviewMeasuresOpeningImeAndEditsWithItsActualIcon() {
-        // Pin the reporter's public sample without executing any source JavaScript.
-        val connection = java.net.URL("https://github.com/user-attachments/files/32066159/shareRssSource.json")
-            .openConnection().apply { connectTimeout = 15_000; readTimeout = 15_000 }
-        val bytes = connection.getInputStream().use { it.readBytes() }
+        // Pin the reporter's public sample
+        // (github.com/user-attachments/files/32066159/shareRssSource.json) as a bundled
+        // instrumentation fixture: the emulator has no dependable route to github.com and the
+        // content is already pinned by digest below. The bytes are used verbatim; no source
+        // JavaScript runs and the real ~107 KB data-URI icon stays in the parsed source.
+        val bytes = instrumentation.context.assets.open("reported_rss_32066159.json")
+            .use { it.readBytes() }
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { "%02x".format(it.toInt() and 255) }
         assertEquals("0893a7bf2af946735d331d1e37acdf3aa3bf05f3b5beb45181f736e15509f9a9", digest)
@@ -1200,10 +1303,25 @@ class CodeSelectionUiTest {
         launchEditor()
         val artifacts = checkNotNull(context.getExternalFilesDir("ui-regression"))
         val report = StringBuilder("sampleSha256=$digest\n")
+        var previousDialog: CodeDialog? = null
         try {
             for ((label, code) in listOf("actual" to actual, "without-icon" to withoutIcon,
                 "actual-unwrapped" to actual, "actual-monospace" to actual)) {
+                previousDialog?.let { previous ->
+                    // Four heavy dialogs share one fragment manager; let the previous window
+                    // finish leaving before the next one competes for focus.
+                    await(message = { "The previous reported preview did not dismiss" },
+                        timeoutMs = 60_000) {
+                        var gone = false
+                        instrumentation.runOnMainSync {
+                            val decor = previous.dialog?.window?.decorView
+                            gone = decor == null || !decor.isAttachedToWindow
+                        }
+                        gone
+                    }
+                }
                 val dialog = CodeDialog(code, disableEdit = false)
+                previousDialog = dialog
                 var expected = code
                 val opened = SystemClock.uptimeMillis()
                 scenario!!.onActivity {
@@ -1212,7 +1330,10 @@ class CodeSelectionUiTest {
                     if (label == "actual-monospace") dialog.binding.codeView.typeface = android.graphics.Typeface.MONOSPACE
                 }
                 try {
-                    await {
+                    // 165 KB of JSON with the 107 KB data-URI icon needs more than the default
+                    // deadline to lay out on a software-rendered emulator.
+                    await(message = { "$label preview did not become focusable and laid out" },
+                        timeoutMs = 60_000) {
                         var ready = false
                         instrumentation.runOnMainSync {
                             ready = dialog.dialog?.window?.decorView?.hasWindowFocus() == true &&
@@ -1226,8 +1347,16 @@ class CodeSelectionUiTest {
                         report.append("$label; breakStrategy=${view.breakStrategy}; hyphenation=${view.hyphenationFrequency}; lines=${view.lineCount}\n")
                     }
                     val focusStarted = SystemClock.uptimeMillis()
-                    onView(withId(R.id.code_view)).inRoot(isDialog()).perform(click())
-                    await {
+                    // Espresso's click waits for the app message queue to drain; the 165 KB
+                    // sample keeps scheduling frames on a software-rendered emulator and that
+                    // wait can never finish. Inject the same real tap and observe the IME.
+                    var codeView: View? = null
+                    instrumentation.runOnMainSync { codeView = dialog.binding.codeView }
+                    tapWithoutIdling(checkNotNull(codeView))
+                    // The first IME show after a fresh emulator boot can also exceed the
+                    // default deadline; this is a state wait, not an assertion relaxation.
+                    await(message = { "$label preview IME did not open" },
+                        timeoutMs = 60_000) {
                         var visible = false
                         instrumentation.runOnMainSync {
                             visible = ViewCompat.getRootWindowInsets(dialog.binding.codeView)
@@ -1273,7 +1402,7 @@ class CodeSelectionUiTest {
                                         .joinToString("\n\n") { "samples=${it.value}\n${it.key}" })
                             }
                         }
-                        assertTrue("$label input did not commit a frame", frame.await(15, TimeUnit.SECONDS))
+                        assertTrue("$label input did not commit a frame", frame.await(60, TimeUnit.SECONDS))
                         expected = expected.substring(0, offset) + "x" + expected.substring(offset)
                         instrumentation.runOnMainSync {
                             assertEquals(expected, dialog.currentOriginalCode())
@@ -1283,7 +1412,8 @@ class CodeSelectionUiTest {
                         val deleteStarted = SystemClock.uptimeMillis()
                         instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DEL)
                         expected = expected.removeRange(offset, offset + 1)
-                        await {
+                        await(message = { "$label preview did not apply KEYCODE_DEL at $offset" },
+                            timeoutMs = 60_000) {
                             var matches = false
                             instrumentation.runOnMainSync { matches = dialog.currentOriginalCode() == expected }
                             matches
@@ -1295,9 +1425,15 @@ class CodeSelectionUiTest {
                         finally { bitmap.recycle() }
                     }
                 } finally {
-                    closeSoftKeyboard()
-                    instrumentation.runOnMainSync { dialog.dismissAllowingStateLoss() }
-                    instrumentation.waitForIdleSync()
+                    // Hide through the IMM directly: Espresso's closeSoftKeyboard() waits for
+                    // the message queue to drain, which the 165 KB preview can keep busy. The
+                    // next iteration's decor-detach barrier still waits for the window removal.
+                    instrumentation.runOnMainSync {
+                        val view = dialog.binding.codeView
+                        view.context.getSystemService(InputMethodManager::class.java)
+                            ?.hideSoftInputFromWindow(view.windowToken, 0)
+                        dialog.dismissAllowingStateLoss()
+                    }
                 }
             }
         } finally { File(artifacts, "reported-rss-preview.txt").writeText(report.toString()) }
@@ -1341,6 +1477,46 @@ class CodeSelectionUiTest {
                 visible.contains(point[0].toInt(), point[1].toInt()))
             point
         }, Press.FINGER))
+    }
+
+    private fun clickFullscreenEditItem(dialog: CodeDialog) {
+        // Clicking through Espresso first waits for the 50 KB preview dialog to go idle
+        // (5-6 s measured per click on this software-rendered emulator) and then injects the
+        // tap through the input pipeline: a toolbar relayout between Espresso's coordinate
+        // computation and the event delivery can route the tap to the SearchView or the save
+        // icon next to this entry, the editor never launches, and the following await times
+        // out. Invoke the real toolbar menu item view on the main thread instead: the same
+        // menu dispatch a tap produces, without the idle and input-routing races.
+        var handled = false
+        instrumentation.runOnMainSync {
+            val item = dialog.binding.toolBar.menu.findItem(R.id.menu_fullscreen_edit)
+            val view = dialog.binding.toolBar.findViewById<View>(R.id.menu_fullscreen_edit)
+            handled = item != null && item.isEnabled && view != null && view.isShown && view.performClick()
+        }
+        assertTrue("The fullscreen-edit menu action must run", handled)
+    }
+
+    private fun tapWithoutIdling(view: View) {
+        // Injects the same DOWN/UP pair a tap produces without Espresso's idle synchronization,
+        // which never completes when the view keeps posting frames (huge code previews).
+        var x = 0f
+        var y = 0f
+        instrumentation.runOnMainSync {
+            val location = IntArray(2)
+            view.getLocationOnScreen(location)
+            x = location[0] + view.width / 2f
+            y = location[1] + view.height / 2f
+        }
+        val downTime = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
+        val up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, 0)
+        try {
+            assertTrue(instrumentation.uiAutomation.injectInputEvent(down, true))
+            assertTrue(instrumentation.uiAutomation.injectInputEvent(up, true))
+        } finally {
+            down.recycle()
+            up.recycle()
+        }
     }
 
     private fun editorPoint(line: Int, column: Int): FloatArray {
@@ -1433,8 +1609,14 @@ class CodeSelectionUiTest {
 
     private fun assertNativeMenu() {
         // Sora's image-button popup has no text labels. This checks the actual platform popup.
+        var menuRoot: View? = null
         onView(withText(android.R.string.copy)).inRoot(isPlatformPopup())
             .check(matches(isCompletelyDisplayed()))
+            .check { view, failure ->
+                if (failure != null) throw failure
+                menuRoot = view!!.rootView
+            }
+        nativeMenuRoot = menuRoot
         withEditor {
             assertFalse("The editor toolbar must not overlap Android's menu", actions(it).isShowing)
             assertFalse(actions(it).isEnabled)
@@ -1489,8 +1671,39 @@ class CodeSelectionUiTest {
         var native = false
         withEditor { native = !actions(it).isEnabled }
         // Exercise the real Back callback for native mode; Sora's nonmodal toolbar has no Back action.
-        if (native) pressBack() else withEditor { actions(it).dismiss() }
+        if (native) {
+            // Back reaches the floating toolbar window asynchronously; capture the actual
+            // platform window so the next injected gesture waits for its removal.
+            val menuRoot = nativeMenuRoot ?: captureNativeMenuRoot()
+            pressBack()
+            awaitNativeMenuGone(menuRoot)
+        } else {
+            withEditor { actions(it).dismiss() }
+        }
         withEditor { assertTrue(it.isShown) }
+    }
+
+    private fun captureNativeMenuRoot(): View {
+        var menuRoot: View? = null
+        onView(withText(android.R.string.copy)).inRoot(isPlatformPopup())
+            .check(matches(isCompletelyDisplayed()))
+            .check { view, failure ->
+                if (failure != null) throw failure
+                menuRoot = view!!.rootView
+            }
+        return checkNotNull(menuRoot)
+    }
+
+    private fun awaitNativeMenuGone(menuRoot: View) {
+        // Injecting a gesture while the dismissed floating-toolbar window still receives input
+        // lands it on the menu (e.g. Cut) instead of the editor and corrupts the selection/text.
+        await(message = { "Android's floating selection menu did not dismiss" }) {
+            !menuRoot.isAttachedToWindow
+        }
+        // Window removal reaches InputDispatcher asynchronously; do not inject into its stale window.
+        SystemClock.sleep(ViewConfiguration.getDoubleTapTimeout().toLong() + 50)
+        instrumentation.uiAutomation.waitForIdle(500, 5_000)
+        nativeMenuRoot = null
     }
 
     private fun clickNativeAction(label: Int) {
@@ -1522,9 +1735,10 @@ class CodeSelectionUiTest {
 
     private fun await(
         message: () -> String = { "Code editor did not reach the expected state" },
+        timeoutMs: Long = 15_000,
         condition: () -> Boolean,
     ) {
-        val deadline = SystemClock.uptimeMillis() + 15_000
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < deadline) {
             if (condition()) return
             SystemClock.sleep(50)

@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
@@ -234,18 +235,15 @@ class ReadAloudMenuUiTest {
 
     private fun verifyLongPressStops(paused: Boolean, movable: Boolean, width: Int) {
         val service = startReadAloudService(paused, movable, width)
-        onView(withId(R.id.iv_pause_aloud)).perform(click())
+        shortTap(R.id.iv_pause_aloud)
         await("short tap changes pause state") { BaseReadAloudService.isRun && BaseReadAloudService.pause != paused }
-        onView(withId(R.id.iv_pause_aloud)).perform(click())
+        shortTap(R.id.iv_pause_aloud)
         await("second tap restores pause state") { BaseReadAloudService.isRun && BaseReadAloudService.pause == paused }
         if (movable) {
             var beforeY = 0f
             scenario!!.onActivity { beforeY = it.findViewById<View>(R.id.read_aloud_float_bar_container).y }
             // A slow drag lasts beyond the long-press timeout and must not stop or toggle playback.
-            onView(withId(R.id.iv_pause_aloud)).perform(GeneralSwipeAction(Swipe.SLOW,
-                GeneralLocation.CENTER, { view ->
-                    GeneralLocation.CENTER.calculateCoordinates(view).also { it[1] -= 96.dpToPx() }
-                }, Press.FINGER))
+            dragPauseControlUpBy(96.dpToPx())
             scenario!!.onActivity {
                 assertTrue("Drag moves the control", it.findViewById<View>(R.id.read_aloud_float_bar_container).y < beforeY - 48.dpToPx())
                 assertTrue("Dragging must keep the service alive", BaseReadAloudService.isRun)
@@ -269,6 +267,90 @@ class ReadAloudMenuUiTest {
             screenshot("$label-after")
             File(context.getExternalFilesDir("ui-regression"), "$label-state.txt").writeText(
                 "width=$width, shortTapToggled=true, shortTapRestored=true, running=${BaseReadAloudService.isRun}, paused=${BaseReadAloudService.pause}, lifecycle=${service.lifecycle.currentState}")
+        }
+    }
+
+    /**
+     * Espresso waits for main-thread idleness between the DOWN and UP events of click(). When the
+     * reader is still laying out, that wait can exceed the long-press timeout, and the production
+     * long-click listener stops the service (MotionEvents: "Overslept and turned a tap into a long
+     * press"). Dispatch a real short tap instead: DOWN and UP reach the view in the same
+     * main-thread turn, so the long-press callback can never run in between.
+     */
+    private fun shortTap(viewId: Int) {
+        await("short tap target laid out") { activity ->
+            activity.findViewById<View>(viewId).let {
+                it.isShown && it.isLaidOut && it.width > 0 && it.height > 0
+            }
+        }
+        instrumentation.waitForIdleSync()
+        scenario!!.onActivity { activity ->
+            val view = activity.findViewById<View>(viewId)
+            val downTime = SystemClock.uptimeMillis()
+            val x = view.width / 2f
+            val y = view.height / 2f
+            listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP).forEach { action ->
+                MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0).let {
+                    try {
+                        view.dispatchTouchEvent(it)
+                    } finally {
+                        it.recycle()
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Espresso's swipe waits for main-thread idleness before its first MOVE. On a loaded emulator
+     * that wait can exceed the long-press timeout, so the production long-click listener stops the
+     * service before the drag ever crosses the touch slop. Send DOWN and, in one main-thread turn,
+     * a MOVE that just crosses the touch slop while staying inside the control: the production
+     * listener's ACTION_CANCEL is then the only thing that can cancel the pending long press.
+     * Release the main thread and wait past the real long-press timeout on the instrumentation
+     * thread; a regression that stops canceling the pending long press stops the service and fails
+     * here instead of being masked by the blocked main thread or by leaving the control.
+     */
+    private fun dragPauseControlUpBy(distancePx: Int) {
+        await("drag target laid out") { activity ->
+            activity.findViewById<View>(R.id.iv_pause_aloud).let {
+                it.isShown && it.isLaidOut && it.width > 0 && it.height > 0
+            }
+        }
+        instrumentation.waitForIdleSync()
+        val downTime = SystemClock.uptimeMillis()
+        val slop = ViewConfiguration.get(context).scaledTouchSlop
+        var x = 0f
+        var startY = 0f
+        fun send(view: View, action: Int, y: Float) {
+            MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0).let {
+                try {
+                    view.dispatchTouchEvent(it)
+                } finally {
+                    it.recycle()
+                }
+            }
+        }
+        scenario!!.onActivity { activity ->
+            val view = activity.findViewById<View>(R.id.iv_pause_aloud)
+            x = view.width / 2f
+            startY = view.height / 2f
+            send(view, MotionEvent.ACTION_DOWN, startY)
+            // slop + 1px stays inside the control (and its slop-expanded bounds), so only the
+            // production ACTION_CANCEL can suppress the pending native long press.
+            send(view, MotionEvent.ACTION_MOVE, startY - slop - 1f)
+        }
+        // Leave the main thread free so a pending native long press would really fire. The extra
+        // margin makes this a deterministic "longer than the long-press timeout" gesture.
+        SystemClock.sleep(ViewConfiguration.getLongPressTimeout() + 250L)
+        instrumentation.waitForIdleSync()
+        assertTrue("Dragging past the long-press threshold must keep the service alive",
+            BaseReadAloudService.isRun)
+        scenario!!.onActivity { activity ->
+            val view = activity.findViewById<View>(R.id.iv_pause_aloud)
+            send(view, MotionEvent.ACTION_MOVE, startY - distancePx * .6f)
+            send(view, MotionEvent.ACTION_MOVE, startY - distancePx)
+            send(view, MotionEvent.ACTION_UP, startY - distancePx)
         }
     }
 
