@@ -12,6 +12,16 @@ import java.util.concurrent.TimeUnit
 class JsPackRuntimeProviderTest {
     private val provider = JsPackRuntimeProvider()
 
+    /** Minimal canned response for bridge-level HTTP plumbing tests. */
+    private class FakeHttpResponse : PackHttpResponse {
+        override val statusCode: Int = 200
+        override val headers: Map<String, List<String>> = emptyMap()
+        override val finalUrl: String = "https://example.com/x"
+        override val contentLength: Long? = 0L
+        override fun bodyStream(): java.io.InputStream = java.io.ByteArrayInputStream(ByteArray(0))
+        override fun close() {}
+    }
+
     private fun load(context: RuntimeTestContext, call: PackCallContext = context.call()): PackInstance =
         provider.load(context.ref, context.manifest.components.single(), context, call)
 
@@ -104,6 +114,52 @@ class JsPackRuntimeProviderTest {
         assertEquals(PackErrorCode.PERMISSION_DENIED, failure.diagnostic.code)
         assertTrue(failure.diagnostic.message.contains("network is not declared"))
         instance.close()
+    }
+
+    @Test fun cookieJarAndCookieClearCrossTheBridge() {
+        val context = RuntimeTestContext(
+            "globalThis.__packExports={hello:function(){" +
+                "__packApi.http({method:'GET',url:'https://example.com/x',cookieJar:'acct-a'});" +
+                "__packApi.cookieClear('acct-b'); __packApi.cookieClear(); return 1;}};",
+            setOf(PackCapability.HTTP),
+            network = "patterns:example.com",
+        )
+        context.httpResponder = { FakeHttpResponse() }
+        val instance = load(context)
+        assertEquals("1", instance.invoke("hello", "null", context.call()))
+        // The JS request object's cookieJar reached PackHttpRequest...
+        assertEquals("acct-a", context.httpRequests.single().cookieJar)
+        // ...and cookieClear crossed with the exact jar names (missing
+        // argument means the default jar, i.e. null).
+        assertEquals(listOf("acct-b", null), context.cookieClears.toList())
+        instance.close()
+    }
+
+    @Test fun cookieClearIsGatedExactlyLikeHttp() {
+        // Without the HTTP capability the cookie surface is denied...
+        run {
+            val context = RuntimeTestContext(
+                "globalThis.__packExports={hello:function(){ __packApi.cookieClear('acct-a'); }};",
+            )
+            val instance = load(context)
+            val failure = assertThrows(PackException::class.java) { instance.invoke("hello", "null", context.call()) }
+            assertEquals(PackErrorCode.PERMISSION_DENIED, failure.diagnostic.code)
+            assertTrue(context.cookieClears.isEmpty())
+            instance.close()
+        }
+        // ...and with the capability but no declared network it is denied too.
+        run {
+            val context = RuntimeTestContext(
+                "globalThis.__packExports={hello:function(){ __packApi.cookieClear(null); }};",
+                setOf(PackCapability.HTTP),
+            )
+            val instance = load(context)
+            val failure = assertThrows(PackException::class.java) { instance.invoke("hello", "null", context.call()) }
+            assertEquals(PackErrorCode.PERMISSION_DENIED, failure.diagnostic.code)
+            assertTrue(failure.diagnostic.message.contains("network is not declared"))
+            assertTrue(context.cookieClears.isEmpty())
+            instance.close()
+        }
     }
 
     @Test fun undeclaredPrimitiveFailsWithoutExposingJavaException() {

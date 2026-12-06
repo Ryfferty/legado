@@ -48,6 +48,7 @@ internal class DeviceRuntimeContext(
     }
     override val http = object : PackHttpClient {
         override fun execute(request: PackHttpRequest, call: PackCallContext): PackHttpResponse = error("unused")
+        override fun cookieClear(jar: String?) = error("unused")
     }
     override val crypto = object : PackCrypto {
         override fun digest(algorithm: String, data: ByteArray): ByteArray = error("unused")

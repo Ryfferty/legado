@@ -640,7 +640,13 @@ class CodeSelectionUiTest {
                 Intent(context, BookSourceEditActivity::class.java).putExtra("sourceUrl", url)
             ).also { host = it }
             var fieldPosition = -1
-            await {
+            // Every await below moves the whole 272,508-char payload through the WebView JS
+            // bridge, a transfer file and the source DB. On the software-rendered emulator
+            // under full-suite load those stages need far more than the default 15s (the
+            // same class already uses 60s state waits for the 165 KB preview). These stay
+            // state waits on exact values - the deadline is the budget, not the assertion.
+            await(message = { "source editor did not list the jsLib field and gain window focus" },
+                timeoutMs = 60_000) {
                 var ready = false
                 sourceScenario.onActivity { activity ->
                     val adapter = activity.findViewById<RecyclerView>(R.id.recycler_view).adapter as BookSourceEditAdapter
@@ -650,7 +656,7 @@ class CodeSelectionUiTest {
                 ready
             }
             sourceScenario.onActivity { it.findViewById<RecyclerView>(R.id.recycler_view).scrollToPosition(fieldPosition) }
-            await {
+            await(message = { "scrolled jsLib row did not become visible" }, timeoutMs = 60_000) {
                 var ready = false
                 sourceScenario.onActivity {
                     ready = it.findViewById<RecyclerView>(R.id.recycler_view)
@@ -661,7 +667,7 @@ class CodeSelectionUiTest {
             onView(allOf(withId(R.id.editText), withTagKey(R.id.tag, equalTo("jsLib")))).perform(click())
             var webView: WebView? = null
             var editorState = "Editor activity has not resumed"
-            await(message = { editorState }) {
+            await(message = { editorState }, timeoutMs = 60_000) {
                 var ready = false
                 instrumentation.runOnMainSync {
                     editorActivity = ActivityLifecycleMonitorRegistry.getInstance()
@@ -695,7 +701,8 @@ class CodeSelectionUiTest {
                         "background:getComputedStyle(editor).backgroundColor})", displayed::set,
                 )
             }
-            await { displayed.get() != null }
+            await(message = { "WebView did not return the editor content probe for the 272 KB script" },
+                timeoutMs = 60_000) { displayed.get() != null }
             val page = GSON.fromJson(GSON.fromJson(displayed.get(), String::class.java), JsonObject::class.java)
             assertEquals(script, page["text"].asString)
             val colors = listOf("foreground", "background").map { key ->
@@ -712,7 +719,8 @@ class CodeSelectionUiTest {
                         "editor.dispatchEvent(new Event('input'));", null,
                 )
             }
-            await {
+            await(message = { "editor draft did not sync the edited 272 KB script with its cursor" },
+                timeoutMs = 60_000) {
                 var ready = false
                 instrumentation.runOnMainSync {
                     ready = ViewModelProvider(editorActivity!!)[CodeEditViewModel::class.java].editorDraft?.let {
@@ -722,7 +730,8 @@ class CodeSelectionUiTest {
                 ready
             }
             onView(withId(R.id.menu_save)).perform(click())
-            await {
+            await(message = { "source editor did not regain focus with the edited 272 KB jsLib value" },
+                timeoutMs = 60_000) {
                 var ready = false
                 sourceScenario.onActivity { activity ->
                     val adapter = activity.findViewById<RecyclerView>(R.id.recycler_view).adapter as BookSourceEditAdapter
@@ -733,7 +742,8 @@ class CodeSelectionUiTest {
             }
             assertFalse("The source editor must delete the consumed input file", File(inputPath!!).exists())
             onView(withId(R.id.menu_save)).perform(click())
-            await { appDb.bookSourceDao.getBookSource(url)?.jsLib == edited }
+            await(message = { "saved source row did not persist the edited 272 KB jsLib" },
+                timeoutMs = 60_000) { appDb.bookSourceDao.getBookSource(url)?.jsLib == edited }
             assertEquals(edited, appDb.bookSourceDao.getBookSource(url)?.jsLib)
         } catch (failure: Throwable) {
             runCatching {
@@ -1303,140 +1313,158 @@ class CodeSelectionUiTest {
         launchEditor()
         val artifacts = checkNotNull(context.getExternalFilesDir("ui-regression"))
         val report = StringBuilder("sampleSha256=$digest\n")
-        var previousDialog: CodeDialog? = null
+        // One real CodeDialog hosts all four content variants. Re-creating the window after
+        // every variant used to dismiss a preview while its IME was still leaving the focus
+        // stack; under full-suite load WindowManager then timed out handing IME control to
+        // the next dialog (ImeTracker PHASE_WM_GET_CONTROL_WITH_LEASH timeout, no
+        // onStartInput) and the IME never opened. The product path under test - the pinned
+        // 165 KB RSS source with its real icon, its layout and real editing - is unchanged;
+        // only the artificial window churn between variants is gone.
+        val dialog = CodeDialog(actual, disableEdit = false)
+        var expected = actual
         try {
+            val opened = SystemClock.uptimeMillis()
+            scenario!!.onActivity { dialog.showNow(it.supportFragmentManager, "reported-rss") }
+            // 165 KB of JSON with the 107 KB data-URI icon needs more than the default
+            // deadline to lay out on a software-rendered emulator.
+            await(message = { "actual preview did not become focusable and laid out" },
+                timeoutMs = 60_000) {
+                var ready = false
+                instrumentation.runOnMainSync {
+                    ready = dialog.dialog?.window?.decorView?.hasWindowFocus() == true &&
+                        dialog.binding.codeView.layout != null
+                }
+                ready
+            }
+            report.append("actual; characters=${actual.length}; openMs=${SystemClock.uptimeMillis() - opened}\n")
+            var capturedTypeface: android.graphics.Typeface? = null
+            instrumentation.runOnMainSync { capturedTypeface = dialog.binding.codeView.typeface }
+            val defaultTypeface = checkNotNull(capturedTypeface)
+            var imeOpened = false
             for ((label, code) in listOf("actual" to actual, "without-icon" to withoutIcon,
                 "actual-unwrapped" to actual, "actual-monospace" to actual)) {
-                previousDialog?.let { previous ->
-                    // Four heavy dialogs share one fragment manager; let the previous window
-                    // finish leaving before the next one competes for focus.
-                    await(message = { "The previous reported preview did not dismiss" },
-                        timeoutMs = 60_000) {
-                        var gone = false
-                        instrumentation.runOnMainSync {
-                            val decor = previous.dialog?.window?.decorView
-                            gone = decor == null || !decor.isAttachedToWindow
-                        }
-                        gone
+                val variantStarted = SystemClock.uptimeMillis()
+                instrumentation.runOnMainSync {
+                    val view = dialog.binding.codeView
+                    view.setHorizontallyScrolling(label == "actual-unwrapped")
+                    view.typeface = if (label == "actual-monospace") {
+                        android.graphics.Typeface.MONOSPACE
+                    } else {
+                        defaultTypeface
                     }
+                    view.setText(code)
+                    view.setSelection(0)
                 }
-                val dialog = CodeDialog(code, disableEdit = false)
-                previousDialog = dialog
-                var expected = code
-                val opened = SystemClock.uptimeMillis()
-                scenario!!.onActivity {
-                    dialog.showNow(it.supportFragmentManager, "reported-rss-$label")
-                    if (label == "actual-unwrapped") dialog.binding.codeView.setHorizontallyScrolling(true)
-                    if (label == "actual-monospace") dialog.binding.codeView.typeface = android.graphics.Typeface.MONOSPACE
+                // Every variant has its own content and layout; measure only after the new
+                // text reaches a committed frame, as the edit path below already does.
+                val layoutFrame = CountDownLatch(1)
+                instrumentation.runOnMainSync {
+                    val view = dialog.binding.codeView
+                    view.viewTreeObserver.registerFrameCommitCallback { layoutFrame.countDown() }
+                    view.postInvalidateOnAnimation()
                 }
-                try {
-                    // 165 KB of JSON with the 107 KB data-URI icon needs more than the default
-                    // deadline to lay out on a software-rendered emulator.
-                    await(message = { "$label preview did not become focusable and laid out" },
-                        timeoutMs = 60_000) {
-                        var ready = false
-                        instrumentation.runOnMainSync {
-                            ready = dialog.dialog?.window?.decorView?.hasWindowFocus() == true &&
-                                dialog.binding.codeView.layout != null
-                        }
-                        ready
-                    }
-                    report.append("$label; characters=${code.length}; openMs=${SystemClock.uptimeMillis() - opened}\n")
-                    instrumentation.runOnMainSync {
-                        val view = dialog.binding.codeView
-                        report.append("$label; breakStrategy=${view.breakStrategy}; hyphenation=${view.hyphenationFrequency}; lines=${view.lineCount}\n")
-                    }
-                    val focusStarted = SystemClock.uptimeMillis()
+                assertTrue("$label preview did not lay out", layoutFrame.await(60, TimeUnit.SECONDS))
+                expected = code
+                instrumentation.runOnMainSync {
+                    val view = dialog.binding.codeView
+                    assertEquals("$label preview must display its source", code, view.text.toString())
+                    report.append("$label; characters=${code.length}; applyMs=${SystemClock.uptimeMillis() - variantStarted}\n")
+                    report.append("$label; breakStrategy=${view.breakStrategy}; hyphenation=${view.hyphenationFrequency}; lines=${view.lineCount}\n")
+                }
+                val focusStarted = SystemClock.uptimeMillis()
+                if (!imeOpened) {
                     // Espresso's click waits for the app message queue to drain; the 165 KB
                     // sample keeps scheduling frames on a software-rendered emulator and that
                     // wait can never finish. Inject the same real tap and observe the IME.
                     var codeView: View? = null
                     instrumentation.runOnMainSync { codeView = dialog.binding.codeView }
                     tapWithoutIdling(checkNotNull(codeView))
-                    // The first IME show after a fresh emulator boot can also exceed the
-                    // default deadline; this is a state wait, not an assertion relaxation.
-                    await(message = { "$label preview IME did not open" },
-                        timeoutMs = 60_000) {
-                        var visible = false
-                        instrumentation.runOnMainSync {
-                            visible = ViewCompat.getRootWindowInsets(dialog.binding.codeView)
-                                ?.isVisible(WindowInsetsCompat.Type.ime()) == true
-                        }
-                        visible
-                    }
-                    report.append("$label; focusImeMs=${SystemClock.uptimeMillis() - focusStarted}\n")
-                    for (offset in listOf(15, code.length / 2, code.length - 3)) {
-                        val frame = CountDownLatch(1)
-                        val started = SystemClock.uptimeMillis()
-                        var editMs = 0L
-                        var selectionMs = 0L
-                        val sampling = java.util.concurrent.atomic.AtomicBoolean(label == "actual" && offset == 15)
-                        val stacks = HashMap<String, Int>()
-                        val sampler = if (sampling.get()) kotlin.concurrent.thread(name = "preview-edit-sampler", isDaemon = true) {
-                            while (sampling.get()) {
-                                val stack = android.os.Looper.getMainLooper().thread.stackTrace.joinToString("\n")
-                                stacks[stack] = (stacks[stack] ?: 0) + 1
-                                Thread.sleep(5)
-                            }
-                        } else null
-                        try {
-                            instrumentation.runOnMainSync {
-                                val view = dialog.binding.codeView
-                                val selectStarted = SystemClock.uptimeMillis()
-                                view.setSelection(offset)
-                                selectionMs = SystemClock.uptimeMillis() - selectStarted
-                                view.viewTreeObserver.registerFrameCommitCallback { frame.countDown() }
-                                val input = checkNotNull(view.onCreateInputConnection(EditorInfo()))
-                                val editStarted = SystemClock.uptimeMillis()
-                                assertTrue(input.commitText("x", 1))
-                                editMs = SystemClock.uptimeMillis() - editStarted
-                                view.postInvalidateOnAnimation()
-                            }
-                        } finally {
-                            sampling.set(false)
-                            sampler?.join(5_000)
-                            if (sampler != null) {
-                                assertFalse("Main-thread sampler stopped", sampler.isAlive)
-                                File(artifacts, "reported-rss-edit-stacks.txt").writeText(
-                                    stacks.entries.sortedByDescending { it.value }
-                                        .joinToString("\n\n") { "samples=${it.value}\n${it.key}" })
-                            }
-                        }
-                        assertTrue("$label input did not commit a frame", frame.await(60, TimeUnit.SECONDS))
-                        expected = expected.substring(0, offset) + "x" + expected.substring(offset)
-                        instrumentation.runOnMainSync {
-                            assertEquals(expected, dialog.currentOriginalCode())
-                            assertEquals(offset + 1, dialog.binding.codeView.selectionEnd)
-                        }
-                        report.append("$label; offset=$offset; selectMs=$selectionMs; editMs=$editMs; frameMs=${SystemClock.uptimeMillis() - started}\n")
-                        val deleteStarted = SystemClock.uptimeMillis()
-                        instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DEL)
-                        expected = expected.removeRange(offset, offset + 1)
-                        await(message = { "$label preview did not apply KEYCODE_DEL at $offset" },
-                            timeoutMs = 60_000) {
-                            var matches = false
-                            instrumentation.runOnMainSync { matches = dialog.currentOriginalCode() == expected }
-                            matches
-                        }
-                        report.append("$label; offset=$offset; keyDeleteMs=${SystemClock.uptimeMillis() - deleteStarted}\n")
-                    }
-                    checkNotNull(instrumentation.uiAutomation.takeScreenshot()).let { bitmap ->
-                        try { File(artifacts, "reported-rss-$label.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) } }
-                        finally { bitmap.recycle() }
-                    }
-                } finally {
-                    // Hide through the IMM directly: Espresso's closeSoftKeyboard() waits for
-                    // the message queue to drain, which the 165 KB preview can keep busy. The
-                    // next iteration's decor-detach barrier still waits for the window removal.
+                    imeOpened = true
+                }
+                // The first IME show after a fresh emulator boot can also exceed the
+                // default deadline; this is a state wait, not an assertion relaxation. The
+                // same editor keeps the IME for the remaining content variants.
+                await(message = { "$label preview IME did not open" },
+                    timeoutMs = 60_000) {
+                    var visible = false
                     instrumentation.runOnMainSync {
-                        val view = dialog.binding.codeView
-                        view.context.getSystemService(InputMethodManager::class.java)
-                            ?.hideSoftInputFromWindow(view.windowToken, 0)
-                        dialog.dismissAllowingStateLoss()
+                        visible = ViewCompat.getRootWindowInsets(dialog.binding.codeView)
+                            ?.isVisible(WindowInsetsCompat.Type.ime()) == true
                     }
+                    visible
+                }
+                report.append("$label; focusImeMs=${SystemClock.uptimeMillis() - focusStarted}\n")
+                for (offset in listOf(15, code.length / 2, code.length - 3)) {
+                    val frame = CountDownLatch(1)
+                    val started = SystemClock.uptimeMillis()
+                    var editMs = 0L
+                    var selectionMs = 0L
+                    val sampling = java.util.concurrent.atomic.AtomicBoolean(label == "actual" && offset == 15)
+                    val stacks = HashMap<String, Int>()
+                    val sampler = if (sampling.get()) kotlin.concurrent.thread(name = "preview-edit-sampler", isDaemon = true) {
+                        while (sampling.get()) {
+                            val stack = android.os.Looper.getMainLooper().thread.stackTrace.joinToString("\n")
+                            stacks[stack] = (stacks[stack] ?: 0) + 1
+                            Thread.sleep(5)
+                        }
+                    } else null
+                    try {
+                        instrumentation.runOnMainSync {
+                            val view = dialog.binding.codeView
+                            val selectStarted = SystemClock.uptimeMillis()
+                            view.setSelection(offset)
+                            selectionMs = SystemClock.uptimeMillis() - selectStarted
+                            view.viewTreeObserver.registerFrameCommitCallback { frame.countDown() }
+                            val input = checkNotNull(view.onCreateInputConnection(EditorInfo()))
+                            val editStarted = SystemClock.uptimeMillis()
+                            assertTrue(input.commitText("x", 1))
+                            editMs = SystemClock.uptimeMillis() - editStarted
+                            view.postInvalidateOnAnimation()
+                        }
+                    } finally {
+                        sampling.set(false)
+                        sampler?.join(5_000)
+                        if (sampler != null) {
+                            assertFalse("Main-thread sampler stopped", sampler.isAlive)
+                            File(artifacts, "reported-rss-edit-stacks.txt").writeText(
+                                stacks.entries.sortedByDescending { it.value }
+                                    .joinToString("\n\n") { "samples=${it.value}\n${it.key}" })
+                        }
+                    }
+                    assertTrue("$label input did not commit a frame", frame.await(60, TimeUnit.SECONDS))
+                    expected = expected.substring(0, offset) + "x" + expected.substring(offset)
+                    instrumentation.runOnMainSync {
+                        assertEquals(expected, dialog.currentOriginalCode())
+                        assertEquals(offset + 1, dialog.binding.codeView.selectionEnd)
+                    }
+                    report.append("$label; offset=$offset; selectMs=$selectionMs; editMs=$editMs; frameMs=${SystemClock.uptimeMillis() - started}\n")
+                    val deleteStarted = SystemClock.uptimeMillis()
+                    instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DEL)
+                    expected = expected.removeRange(offset, offset + 1)
+                    await(message = { "$label preview did not apply KEYCODE_DEL at $offset" },
+                        timeoutMs = 60_000) {
+                        var matches = false
+                        instrumentation.runOnMainSync { matches = dialog.currentOriginalCode() == expected }
+                        matches
+                    }
+                    report.append("$label; offset=$offset; keyDeleteMs=${SystemClock.uptimeMillis() - deleteStarted}\n")
+                }
+                checkNotNull(instrumentation.uiAutomation.takeScreenshot()).let { bitmap ->
+                    try { File(artifacts, "reported-rss-$label.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) } }
+                    finally { bitmap.recycle() }
                 }
             }
-        } finally { File(artifacts, "reported-rss-preview.txt").writeText(report.toString()) }
+        } finally {
+            // Hide through the IMM directly: Espresso's closeSoftKeyboard() waits for
+            // the message queue to drain, which the 165 KB preview can keep busy.
+            instrumentation.runOnMainSync {
+                val view = dialog.binding.codeView
+                view.context.getSystemService(InputMethodManager::class.java)
+                    ?.hideSoftInputFromWindow(view.windowToken, 0)
+                dialog.dismissAllowingStateLoss()
+            }
+            File(artifacts, "reported-rss-preview.txt").writeText(report.toString())
+        }
     }
 
     private fun launchEditor(readOnly: Boolean = false, forResult: Boolean = false, fileMode: Boolean = false) {

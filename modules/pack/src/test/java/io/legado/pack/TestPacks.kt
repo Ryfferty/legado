@@ -30,6 +30,7 @@ object TestPacks {
         selfTests: String? = null,
         ttsEngines: String? = null,
         ui: String? = null,
+        tasks: String? = null,
         extra: String? = null,
     ): String {
         val fields = mutableListOf<String>()
@@ -48,6 +49,7 @@ object TestPacks {
         if (selfTests != null) fields += "\"selfTests\":$selfTests"
         if (ttsEngines != null) fields += "\"ttsEngines\":$ttsEngines"
         if (ui != null) fields += "\"ui\":$ui"
+        if (tasks != null) fields += "\"tasks\":$tasks"
         if (extra != null) fields += extra
         return fields.joinToString(separator = ",", prefix = "{", postfix = "}")
     }

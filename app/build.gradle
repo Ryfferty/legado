@@ -185,6 +185,9 @@ android {
     sourceSets {
         // Adds exported schema location as test app assets.
         androidTest.assets.srcDirs += files("$projectDir/schemas".toString())
+        // 批四项 19：设备测试直接导入 sample-packs/ 下随仓库交付的样例 zip，
+        // 避免在测试代码里复制一份会漂移的包内容。
+        androidTest.assets.srcDirs += files("$rootDir/sample-packs".toString())
     }
     lint {
         checkDependencies = true

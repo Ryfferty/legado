@@ -105,6 +105,71 @@ class PackJsHttpProtocolTest {
     }
 
     @Test
+    fun `cookie jar name round trips and defaults to null`() {
+        val named = PackJsHttpRequest(
+            method = "GET",
+            url = "https://example.com/x",
+            cookieJar = "acct-a",
+        )
+        val decoded = PackJsHttpJson.decodeRequest(PackJsHttpJson.encodeRequest(named))
+        assertEquals("acct-a", decoded.cookieJar)
+
+        // Absent, explicit null and undefined-free legacy requests all mean
+        // the default jar, and the encoded form stays byte-compatible.
+        val plain = PackJsHttpRequest(method = "GET", url = "https://example.com/x")
+        assertNull(PackJsHttpJson.decodeRequest(PackJsHttpJson.encodeRequest(plain)).cookieJar)
+        assertFalse(PackJsHttpJson.encodeRequest(plain).contains("cookieJar"))
+        assertNull(
+            PackJsHttpJson.decodeRequest(
+                """{"method":"GET","url":"https://example.com","cookieJar":null}""",
+            ).cookieJar,
+        )
+        assertEquals(
+            "acct-a",
+            PackJsHttpJson.decodeRequest(
+                """{"method":"GET","url":"https://example.com","cookieJar":"acct-a"}""",
+            ).cookieJar,
+        )
+    }
+
+    @Test
+    fun `invalid cookie jar names are rejected at the codec`() {
+        val badNames = listOf(
+            "", " ", " x", "x ", ".", "..", ".hidden", "trail.",
+            "a/b", "/abs", "a\\b", "../escape", "a:b", "a b",
+            "cookies", "Cookies", "A".repeat(65), "中文",
+        )
+        for (name in badNames) {
+            val failure = assertThrows(PackException::class.java) {
+                PackJsHttpJson.decodeRequest(
+                    """{"method":"GET","url":"https://example.com","cookieJar":"$name"}""",
+                )
+                Unit
+            }
+            assertEquals("name '$name' must be rejected", PackErrorCode.INVALID_REQUEST, failure.diagnostic.code)
+        }
+
+        // A JSON \u0000 escape decodes to a NUL inside the name; the name
+        // boundary (not the JSON layer) must reject it.
+        val nulFailure = assertThrows(PackException::class.java) {
+            PackJsHttpJson.decodeRequest(
+                """{"method":"GET","url":"https://example.com","cookieJar":"a\\u0000b"}""",
+            )
+            Unit
+        }
+        assertEquals(PackErrorCode.INVALID_REQUEST, nulFailure.diagnostic.code)
+        assertEquals("$.cookieJar", nulFailure.diagnostic.path)
+
+        val typeFailure = assertThrows(PackException::class.java) {
+            PackJsHttpJson.decodeRequest(
+                """{"method":"GET","url":"https://example.com","cookieJar":42}""",
+            )
+            Unit
+        }
+        assertEquals(PackErrorCode.INVALID_REQUEST, typeFailure.diagnostic.code)
+    }
+
+    @Test
     fun `unknown fields bad status and negative length are rejected`() {
         val unknown = assertThrows(PackException::class.java) {
             PackJsHttpJson.decodeRequest(

@@ -8,7 +8,12 @@ import java.io.File
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 
-internal class RuntimeTestContext(source: String, capabilities: Set<PackCapability> = emptySet()) : PackContext {
+internal class RuntimeTestContext(
+    source: String,
+    capabilities: Set<PackCapability> = emptySet(),
+    /** Userscript `@network` header value, e.g. `patterns:example.com`. */
+    network: String? = null,
+) : PackContext {
     override val manifest: PackManifest = (PackManifestParser().parseUserScript("""
         // ==Pack==
         // @id hello-js
@@ -18,6 +23,7 @@ internal class RuntimeTestContext(source: String, capabilities: Set<PackCapabili
         // @packLib >=1.0.0 <2.0.0
         // @command hello
         ${capabilities.joinToString("\n") { "// @capability ${it.name}" }}
+        ${network?.let { "// @network $it" } ?: ""}
         // ==/Pack==
         $source
     """.trimIndent()) as ManifestParseResult.Valid).manifest
@@ -38,8 +44,23 @@ internal class RuntimeTestContext(source: String, capabilities: Set<PackCapabili
         override fun remove(key: String) { values.remove(key) }
         override fun keys(): Set<String> = values.keys
     }
+    /** Recorded HTTP requests (cookie jar selection included). */
+    val httpRequests = java.util.concurrent.CopyOnWriteArrayList<PackHttpRequest>()
+
+    /** Recorded cookieClear jar arguments, null meaning the default jar. */
+    val cookieClears = java.util.concurrent.CopyOnWriteArrayList<String?>()
+
+    /** Optional canned responder; without it execute still fails as before. */
+    var httpResponder: ((PackHttpRequest) -> PackHttpResponse)? = null
     override val http = object : PackHttpClient {
-        override fun execute(request: PackHttpRequest, call: PackCallContext): PackHttpResponse = error("unexpected network")
+        override fun execute(request: PackHttpRequest, call: PackCallContext): PackHttpResponse {
+            httpRequests += request
+            return httpResponder?.invoke(request) ?: error("unexpected network")
+        }
+
+        override fun cookieClear(jar: String?) {
+            cookieClears += jar
+        }
     }
     override val crypto = object : PackCrypto {
         override fun digest(algorithm: String, data: ByteArray): ByteArray = java.security.MessageDigest.getInstance(algorithm).digest(data)

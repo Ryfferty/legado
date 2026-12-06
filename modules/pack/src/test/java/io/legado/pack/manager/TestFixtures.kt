@@ -31,6 +31,8 @@ import java.util.zip.ZipOutputStream
 class FakeEnvironment(
     override val packsRoot: File,
     providers: Map<ComponentKind, PackRuntimeProvider> = emptyMap(),
+    /** Fixture "real device" facts; deviceProfile passthrough reads these. */
+    override val deviceFacts: io.legado.pack.api.PackHostDeviceFacts = io.legado.pack.api.PackHostDeviceFacts.NOT_PROVIDED,
 ) : PackHostEnvironment {
 
     private val runtimeProviders = providers

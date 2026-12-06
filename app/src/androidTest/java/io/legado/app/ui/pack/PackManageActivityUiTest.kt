@@ -12,6 +12,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.Espresso.openActionBarOverflowOrOptionsMenu
+import androidx.test.espresso.NoMatchingRootException
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.RootMatchers.isDialog
@@ -20,6 +21,7 @@ import androidx.test.espresso.matcher.ViewMatchers.hasDescendant
 import androidx.test.espresso.matcher.ViewMatchers.hasSibling
 import androidx.test.espresso.matcher.ViewMatchers.isChecked
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
+import androidx.test.espresso.matcher.ViewMatchers.isDisplayingAtLeast
 import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -177,10 +179,7 @@ class PackManageActivityUiTest {
                 Intent(context, PackManageActivity::class.java)
             ).use { scenario ->
                 awaitPacksLoaded(scenario)
-                openActionBarOverflowOrOptionsMenu(context)
-                onView(withText(R.string.pack_import_local))
-                    .inRoot(isPlatformPopup())
-                    .perform(click())
+                openOverflowItemAndClick(R.string.pack_import_local)
                 awaitImportDialog(scenario)
                 // 确认对话框展示 manifest 摘要, 未确认前不注册
                 onView(withText(R.string.pack_import_confirm))
@@ -227,10 +226,7 @@ class PackManageActivityUiTest {
                 Intent(context, PackManageActivity::class.java)
             ).use { scenario ->
                 awaitPacksLoaded(scenario)
-                openActionBarOverflowOrOptionsMenu(context)
-                onView(withText(R.string.pack_import_local))
-                    .inRoot(isPlatformPopup())
-                    .perform(click())
+                openOverflowItemAndClick(R.string.pack_import_local)
                 awaitImportDialog(scenario)
                 // 写工具默认不勾选, 只读工具默认勾选
                 onView(
@@ -274,10 +270,7 @@ class PackManageActivityUiTest {
                 Intent(context, PackManageActivity::class.java)
             ).use { scenario ->
                 awaitPacksLoaded(scenario)
-                openActionBarOverflowOrOptionsMenu(context)
-                onView(withText(R.string.pack_import_local))
-                    .inRoot(isPlatformPopup())
-                    .perform(click())
+                openOverflowItemAndClick(R.string.pack_import_local)
                 // 红牌错误必须可见: messageEvent 携带诊断文本, 且不弹出确认对话框
                 await {
                     var message: String? = null
@@ -322,10 +315,7 @@ class PackManageActivityUiTest {
                 Intent(context, PackManageActivity::class.java)
             ).use { scenario ->
                 awaitPacksLoaded(scenario)
-                openActionBarOverflowOrOptionsMenu(context)
-                onView(withText(R.string.pack_import_local))
-                    .inRoot(isPlatformPopup())
-                    .perform(click())
+                openOverflowItemAndClick(R.string.pack_import_local)
                 awaitImportDialog(scenario)
                 // 安装时写工具未勾选: 宿主写授权保持关闭, 不存在自动授予
                 onView(
@@ -408,10 +398,7 @@ class PackManageActivityUiTest {
             ).use { scenario ->
                 awaitPacksLoaded(scenario)
                 // 第一次安装: 无权限差异提示
-                openActionBarOverflowOrOptionsMenu(context)
-                onView(withText(R.string.pack_import_local))
-                    .inRoot(isPlatformPopup())
-                    .perform(click())
+                openOverflowItemAndClick(R.string.pack_import_local)
                 awaitImportDialog(scenario)
                 onView(withId(R.id.tv_permission_diff)).inRoot(isDialog())
                     .check(matches(not(isDisplayed())))
@@ -422,10 +409,7 @@ class PackManageActivityUiTest {
                 awaitPacksLoaded(scenario)
                 // 第二次导入: 权限变化必须高亮并重新确认
                 current = second
-                openActionBarOverflowOrOptionsMenu(context)
-                onView(withText(R.string.pack_import_local))
-                    .inRoot(isPlatformPopup())
-                    .perform(click())
+                openOverflowItemAndClick(R.string.pack_import_local)
                 awaitImportDialog(scenario)
                 onView(withId(R.id.tv_permission_diff)).inRoot(isDialog())
                     .check(matches(isDisplayed()))
@@ -506,6 +490,48 @@ class PackManageActivityUiTest {
     }
 
     /**
+     * 单次真实交互完成「展开动作栏溢出菜单 -> 点击目标菜单项」：
+     * 1. 只调用一次 [openActionBarOverflowOrOptionsMenu]，打开动作本身的失败原样上抛；
+     * 2. [awaitOverflowItem] 只做只读状态查询，等待 PopupWindow 根挂载且目标菜单项
+     *    达到 click 要求的可见比例，不重复打开菜单、也不执行点击；
+     * 3. 点击只执行一次，任何失败原样上抛，不重试、不吞异常。
+     *
+     * 软件渲染的 AVD 在整机负载下可能晚于 Espresso 的 idle 才挂载 PopupWindow，
+     * 此时 inRoot(isPlatformPopup()) 会抛 NoMatchingRootException；上面等待的正是
+     * 该异步就绪状态，而不是把被测交互重复执行到成功。
+     */
+    private fun openOverflowItemAndClick(title: Int) {
+        openActionBarOverflowOrOptionsMenu(context)
+        instrumentation.waitForIdleSync()
+        awaitOverflowItem(title)
+        onView(withText(title)).inRoot(isPlatformPopup()).perform(click())
+    }
+
+    private fun awaitOverflowItem(title: Int) {
+        val deadline = SystemClock.uptimeMillis() + OVERFLOW_POPUP_TIMEOUT_MS
+        var lastRootMissing: NoMatchingRootException? = null
+        while (SystemClock.uptimeMillis() < deadline) {
+            var ready = false
+            try {
+                // check 的 ViewAssertion 在视图缺失时只把 NoMatchingViewException 交给
+                // 断言；这里不抛错、只记录尚未就绪。根未挂载仍会抛 NoMatchingRootException。
+                onView(withText(title)).inRoot(isPlatformPopup()).check { view, noViewFound ->
+                    ready = noViewFound == null && view != null &&
+                        isDisplayingAtLeast(CLICK_VISIBLE_PERCENT).matches(view)
+                }
+            } catch (error: NoMatchingRootException) {
+                lastRootMissing = error
+            }
+            if (ready) return
+            SystemClock.sleep(OVERFLOW_POPUP_POLL_MS)
+        }
+        throw AssertionError(
+            "Overflow menu item did not appear after a single open action",
+            lastRootMissing
+        )
+    }
+
+    /**
      * 显式关闭本用例打开的对话框(导入确认/写工具授权), 不依赖用例结束时
      * Activity 销毁的被动清理; 对话框窗口若跨用例存活会抢焦点, 让后续
      * Espresso 断言只在 dialog 根里找视图(RootViewWithoutFocus 类问题)。
@@ -528,5 +554,13 @@ class PackManageActivityUiTest {
             outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         }
         bitmap.recycle()
+    }
+
+    private companion object {
+        /** PopupWindow 根挂载且菜单项可点击的有界状态等待预算（软件渲染 AVD 负载敏感）。 */
+        const val OVERFLOW_POPUP_TIMEOUT_MS = 30_000L
+        const val OVERFLOW_POPUP_POLL_MS = 50L
+        /** 与 Espresso click() 的默认可见比例约束一致，等菜单项真正可点后再点。 */
+        const val CLICK_VISIBLE_PERCENT = 90
     }
 }

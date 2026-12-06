@@ -332,7 +332,25 @@ class CoverTitleAdaptiveUiTest {
             cover!!.invalidate()
         }
         val field = CoverImageView::class.java.getDeclaredField("currentNameBitmap").apply { isAccessible = true }
-        val deadline = SystemClock.uptimeMillis() + 5000
+        // 先同步触发一次 onDraw，确保首次渲染的异步文本位图任务被启动；若视图尚未
+        // 完成布局(width/height 为 0)，则由随后的布局遍历负责首次 onDraw。
+        instrumentation.runOnMainSync {
+            val view = cover!!
+            if (view.width > 0 && view.height > 0) {
+                val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                view.draw(Canvas(bitmap))
+                bitmap.recycle()
+            }
+        }
+        // 之后只观察位图缓存 key 这一确切的渲染状态，不再在轮询里反复 draw：
+        // CoverImageView.onDraw 在缓存未命中时会取消并重启正在生成的异步文本位图
+        // (CoverImageView.kt generateCoverAsync 的 currentJob.cancel)，软件渲染 AVD
+        // 在整机负载下单次生成若超过轮询间隔，反复 draw 会让等待永远无法就绪。
+        // 软件渲染的 AVD 在整机负载下重新排版/加载封面字体常超过 5 秒；这是可观测的
+        // 状态等待，渲染完成后仍按像素与缓存 key 原样断言，断言本身不变。
+        val deadline = SystemClock.uptimeMillis() + 30_000
+        var lastDrawable: Boolean? = null
+        var lastCachedKey: String? = null
         while (SystemClock.uptimeMillis() < deadline) {
             var pixels: IntArray? = null
             instrumentation.runOnMainSync {
@@ -342,18 +360,24 @@ class CoverTitleAdaptiveUiTest {
                     BookCover.drawBookNameHorizontal, BookCover.drawBookAuthor,
                     context.backgroundColor, context.accentColor, BookCover.adaptiveTitleSize,
                     BookCover.fontSizes, BookCover.fontCacheKey)
+                val current = field.get(view) as? Pair<*, *>
+                lastDrawable = view.drawable != null
+                lastCachedKey = current?.first as? String
                 // The text cache can be ready while Glide is still loading the cover background.
-                val ready = view.drawable != null && (field.get(view) as? Pair<*, *>)?.first == expected
-                val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
-                view.draw(Canvas(bitmap))
-                if (ready) pixels = if (textOnly)
-                    ((field.get(view) as Pair<*, *>).second as Bitmap).getPixels() else bitmap.getPixels()
-                bitmap.recycle()
+                val ready = lastDrawable == true && lastCachedKey == expected
+                if (!ready) return@runOnMainSync
+                pixels = if (textOnly) {
+                    (current!!.second as Bitmap).getPixels()
+                } else {
+                    val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                    view.draw(Canvas(bitmap))
+                    bitmap.getPixels().also { bitmap.recycle() }
+                }
             }
             if (pixels != null) return pixels!!
             SystemClock.sleep(50)
         }
-        error("requested cover settings did not render")
+        error("requested cover settings did not render (drawable=$lastDrawable, cachedKey=$lastCachedKey)")
     }
 
     @Test

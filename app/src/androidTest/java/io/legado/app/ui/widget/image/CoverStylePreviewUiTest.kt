@@ -4,6 +4,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Typeface
 import android.os.SystemClock
 import android.view.View
 import androidx.test.core.app.ActivityScenario
@@ -157,7 +158,14 @@ class CoverStylePreviewUiTest {
                 }
                 onView(withText(context.getString(R.string.font_item_private, font.name))).perform(click())
                 waitUntil { preferences.getString(PreferKey.coverFont, "") == font.path }
-                assertNotNull(BookCover.fontTypeface)
+                // The preference value becomes visible to this polling thread as soon as
+                // apply() commits it, but BookCover.fontTypeface is only installed by the
+                // main-thread onSharedPreferenceChanged listener (BookCover.upDefaultCover).
+                // Asserting the instant the preference is readable races that listener; under
+                // full-suite load the main thread can be busy long enough to lose it. Wait for
+                // the derived state on the main thread instead; the assertion itself is unchanged.
+                waitUntil(TYPEFACE_SYNC_TIMEOUT_MS) { mainThreadCoverTypeface() != null }
+                assertNotNull("selected cover font must be installed into BookCover", BookCover.fontTypeface)
                 assertEquals(readerFont, ReadBookConfig.textFont)
                 assertEquals(readerTitleFont, ReadBookConfig.titleFont)
                 assertEquals(systemFont, AppConfig.systemTypefaces)
@@ -170,7 +178,10 @@ class CoverStylePreviewUiTest {
                 onView(withText(R.string.cover_font_select)).perform(click())
                 onView(withId(R.id.menu_default)).perform(click())
                 assertEquals("", preferences.getString(PreferKey.coverFont, ""))
-                assertNull(BookCover.fontTypeface)
+                // Same derived-state barrier as above: the reset preference write is observed
+                // here before the main-thread listener clears BookCover.fontTypeface.
+                waitUntil(TYPEFACE_SYNC_TIMEOUT_MS) { mainThreadCoverTypeface() == null }
+                assertNull("resetting to the default cover font must clear BookCover", BookCover.fontTypeface)
                 assertEquals(systemFont, AppConfig.systemTypefaces)
                 assertEquals(readerFont, ReadBookConfig.textFont)
                 assertEquals(readerTitleFont, ReadBookConfig.titleFont)
@@ -225,13 +236,31 @@ class CoverStylePreviewUiTest {
         return result!!
     }
 
-    private fun waitUntil(predicate: () -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + 5000
+    private fun waitUntil(timeoutMs: Long = 5_000, predicate: () -> Boolean) {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < deadline) {
             if (predicate()) return
             SystemClock.sleep(50)
         }
         error("cover style UI did not reach requested state")
+    }
+
+    /**
+     * BookCover.fontTypeface is written by the main-thread preference listener, so this
+     * class's derived-state barriers must read it on the main thread (runOnMainSync also
+     * gives the polling thread a proper happens-before edge to that write).
+     */
+    private fun mainThreadCoverTypeface(): Typeface? {
+        var typeface: Typeface? = null
+        instrumentation.runOnMainSync { typeface = BookCover.fontTypeface }
+        return typeface
+    }
+
+    private companion object {
+        // Full-suite load can keep the main thread busy long after the preference write
+        // is observable here; the typeface sync itself only reads one font file and
+        // decodes the preview background, 30s is a bounded state wait, not a re-try loop.
+        const val TYPEFACE_SYNC_TIMEOUT_MS = 30_000L
     }
 
     private fun screenshot(name: String) {
