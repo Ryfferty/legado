@@ -8,6 +8,7 @@ import io.legado.pack.api.JsonValue
 import io.legado.pack.api.NetworkPolicy
 import io.legado.pack.api.PackArchiveSpec
 import io.legado.pack.api.PackCapability
+import io.legado.pack.api.PackDeviceProfile
 import io.legado.pack.api.PackDiagnostic
 import io.legado.pack.api.PackErrorCode
 import io.legado.pack.api.PackHttpMethod
@@ -22,6 +23,7 @@ import io.legado.pack.api.NativeLoadMode
 import io.legado.pack.api.RelativePath
 import io.legado.pack.api.RouteSpec
 import io.legado.pack.api.SelfTestSpec
+import io.legado.pack.api.TaskSpec
 import io.legado.pack.api.ToolSpec
 import io.legado.pack.api.TtsEngineSpec
 import io.legado.pack.api.VersionRange
@@ -153,6 +155,7 @@ class PackManifestParser(
         val selfTests = mutableListOf<JsonValue.Obj>()
         val ttsEngines = mutableListOf<JsonValue.Obj>()
         val hooks = mutableListOf<JsonValue.Obj>()
+        val tasks = mutableListOf<JsonValue.Obj>()
 
         fun single(
             existing: String?,
@@ -290,6 +293,11 @@ class PackManifestParser(
                     if (parsed != null) hooks += parsed
                 }
 
+                "task" -> {
+                    val parsed = parseHeaderTask(value, lineNumber, errors)
+                    if (parsed != null) tasks += parsed
+                }
+
                 else -> errors += headerDiagnostic(lineNumber, "unknown header key '@$key'")
             }
             cursor++
@@ -338,6 +346,7 @@ class PackManifestParser(
         if (selfTests.isNotEmpty()) root["selfTests"] = JsonValue.Arr(selfTests)
         if (ttsEngines.isNotEmpty()) root["ttsEngines"] = JsonValue.Arr(ttsEngines)
         if (hooks.isNotEmpty()) root["hooks"] = JsonValue.Arr(hooks)
+        if (tasks.isNotEmpty()) root["tasks"] = JsonValue.Arr(tasks)
 
         return when (val validated = validateRoot(JsonValue.Obj(root))) {
             is ManifestParseResult.Valid -> validated.copy(
@@ -421,6 +430,8 @@ class PackManifestParser(
         val parsedTtsEngines = parseTtsEngines(root.entries["ttsEngines"], errors)
         val parsedUi = parseUi(root.entries["ui"], errors)
         val parsedHooks = parseHooks(root.entries["hooks"], errors)
+        val parsedTasks = parseTasks(root.entries["tasks"], errors)
+        val parsedDeviceProfile = parseDeviceProfile(root.entries["deviceProfile"], errors)
 
         val componentIds = components.map { it.id }.toSet()
         val commandNames = parsedCommands.map { it.spec.name }.toSet()
@@ -478,6 +489,14 @@ class PackManifestParser(
                 )
             }
         }
+        parsedTasks.forEach { parsed ->
+            if (parsed.spec.command !in commandNames) {
+                errors.invalid(
+                    "${parsed.path}.command",
+                    "scheduled task '${parsed.spec.name}' references missing command '${parsed.spec.command}'",
+                )
+            }
+        }
         parsedUi.entries.forEach { parsed ->
             val command = when (val spec = parsed.spec) {
                 is PackUiSpec.Button -> spec.command
@@ -509,6 +528,9 @@ class PackManifestParser(
         }
         if (parsedHooks.isNotEmpty() && PackCapability.CONTENT_HOOK !in capabilities) {
             errors.invalid("$.capabilities", "content hooks require capability CONTENT_HOOK")
+        }
+        if (parsedTasks.isNotEmpty() && PackCapability.SCHEDULER !in capabilities) {
+            errors.invalid("$.capabilities", "scheduled tasks require capability SCHEDULER")
         }
 
         if (errors.hasErrors ||
@@ -544,6 +566,8 @@ class PackManifestParser(
             ttsEngines = parsedTtsEngines.map { it.spec },
             ui = parsedUi.ui,
             hooks = parsedHooks.map { it.spec },
+            tasks = parsedTasks.map { it.spec },
+            deviceProfile = parsedDeviceProfile,
         )
         return ManifestParseResult.Valid(manifest, warnings)
     }
@@ -1101,6 +1125,141 @@ class PackManifestParser(
     }
 
     /**
+     * Parses the optional `deviceProfile` section. The section is a closed
+     * declaration: unknown fields, property keys outside the allowlist, and
+     * blank/oversized/control-char values are recorded so construction never
+     * throws; on any section error null is returned.
+     */
+    private fun parseDeviceProfile(value: JsonValue?, errors: Errors): PackDeviceProfile? {
+        if (value == null) return null
+        val obj = value as? JsonValue.Obj ?: run {
+            errors.invalid("$.deviceProfile", "deviceProfile must be an object")
+            return null
+        }
+        checkAllowed(obj, DEVICE_PROFILE_FIELDS, "$.deviceProfile", errors)
+        val sectionErrorsBefore = errors.list.size
+
+        fun profileValue(field: String): String? {
+            val raw = readString(
+                obj, field, "$.deviceProfile", errors,
+                required = false, maxLength = PackDeviceProfile.MAX_VALUE_CHARS,
+            ) ?: return null
+            if (raw.any { it.isISOControl() }) {
+                errors.invalid("$.deviceProfile.$field", "deviceProfile.$field must not contain control characters")
+            }
+            return raw
+        }
+
+        val packageName = profileValue(PackDeviceProfile.KEY_PACKAGE_NAME)
+        val filesDir = profileValue(PackDeviceProfile.KEY_FILES_DIR)
+        val dataDir = profileValue(PackDeviceProfile.KEY_DATA_DIR)
+
+        val properties = LinkedHashMap<String, String>()
+        when (val props = obj.entries["properties"]) {
+            null -> Unit
+            is JsonValue.Obj -> props.entries.forEach { (key, item) ->
+                if (key !in PackDeviceProfile.PROPERTY_KEYS) {
+                    errors.invalid(
+                        "$.deviceProfile.properties",
+                        "properties key '$key' is outside the closed allowlist",
+                    )
+                }
+                val raw = (item as? JsonValue.Str)?.value ?: run {
+                    errors.invalid("$.deviceProfile.properties.$key", "properties value must be a string")
+                    return@forEach
+                }
+                if (raw.length > PackDeviceProfile.MAX_VALUE_CHARS || raw.isBlank() || raw.any { it.isISOControl() }) {
+                    errors.invalid(
+                        "$.deviceProfile.properties.$key",
+                        "properties value must be non-blank, at most ${PackDeviceProfile.MAX_VALUE_CHARS} " +
+                            "characters and control-char free",
+                    )
+                } else {
+                    properties[key] = raw
+                }
+            }
+            else -> errors.invalid("$.deviceProfile.properties", "properties must be an object")
+        }
+
+        if (errors.list.size != sectionErrorsBefore) return null
+        return try {
+            PackDeviceProfile(packageName, filesDir, dataDir, properties)
+        } catch (e: IllegalArgumentException) {
+            errors.invalid("$.deviceProfile", e.message ?: "invalid deviceProfile section")
+            null
+        }
+    }
+
+    /**
+     * Parses the optional `tasks` section. Structural limits (count cap, name
+     * uniqueness, cron shape) are recorded here and re-checked by the model's
+     * init; on any section error an empty list is returned so construction
+     * never throws.
+     */
+    private fun parseTasks(value: JsonValue?, errors: Errors): List<ParsedTask> {
+        if (value == null) return emptyList()
+        val array = value as? JsonValue.Arr ?: run {
+            errors.invalid("$.tasks", "tasks must be an array")
+            return emptyList()
+        }
+        val result = mutableListOf<ParsedTask>()
+        val seen = mutableSetOf<String>()
+        val sectionErrorsBefore = errors.list.size
+        array.items.forEachIndexed { index, item ->
+            val path = "$.tasks[$index]"
+            val parsed = parseTask(item, path, errors) ?: return@forEachIndexed
+            if (!seen.add(parsed.spec.name)) {
+                errors.invalid("$path.name", "duplicate scheduled task name '${parsed.spec.name}'")
+            } else {
+                result += parsed
+            }
+        }
+        if (result.size > TaskSpec.MAX_PER_PACK) {
+            errors.invalid("$.tasks", "tasks must declare at most ${TaskSpec.MAX_PER_PACK} entries")
+        }
+        if (errors.list.size != sectionErrorsBefore) {
+            return emptyList()
+        }
+        return result
+    }
+
+    private fun parseTask(
+        value: JsonValue,
+        path: String,
+        errors: Errors,
+    ): ParsedTask? {
+        val obj = value as? JsonValue.Obj ?: run {
+            errors.invalid(path, "tasks entry must be an object")
+            return null
+        }
+        checkAllowed(obj, TASK_FIELDS, path, errors)
+        val name = readString(obj, "name", path, errors, required = true, maxLength = 64) ?: return null
+        if (!TaskSpec.isValidName(name)) {
+            errors.invalid("$path.name", "invalid scheduled task name '$name'")
+            return null
+        }
+        val command = readString(obj, "command", path, errors, required = true, maxLength = 64)
+            ?: return null
+        if (!CommandSpec.isValidName(command)) {
+            errors.invalid("$path.command", "invalid command name '$command'")
+            return null
+        }
+        val cronRaw = readString(obj, "cron", path, errors, required = true, maxLength = 64)
+            ?: return null
+        val cron = cronRaw.trim()
+        if (!TaskSpec.isValidCron(cron)) {
+            errors.invalid(
+                "$path.cron",
+                "cron must be five whitespace-separated fields (minute hour day month weekday)",
+            )
+            return null
+        }
+        val description = readString(obj, "description", path, errors, maxLength = 512, allowBlank = true)
+            ?: ""
+        return ParsedTask(TaskSpec(name, command, cron, description), path)
+    }
+
+    /**
      * Parses the optional `ui` section. Structural limits (per-kind counts,
      * id uniqueness, icon path shape) are checked here and in the model's
      * init; cross-reference checks against commands and the capability gate
@@ -1546,6 +1705,40 @@ class PackManifestParser(
         return JsonValue.Obj(entries)
     }
 
+    private fun parseHeaderTask(
+        value: String,
+        lineNumber: Int,
+        errors: MutableList<PackDiagnostic>,
+    ): JsonValue.Obj? {
+        val (name, afterName) = splitToken(value)
+        if (name.isEmpty() || afterName.isEmpty()) {
+            errors += headerDiagnostic(
+                lineNumber,
+                "@task must be '<name> <command> <cron>'",
+            )
+            return null
+        }
+        val (command, cron) = splitToken(afterName)
+        if (command.isEmpty() || cron.isEmpty()) {
+            errors += headerDiagnostic(lineNumber, "@task is missing its command or cron")
+            return null
+        }
+        if (!TaskSpec.isValidCron(cron)) {
+            errors += headerDiagnostic(
+                lineNumber,
+                "@task cron must be five whitespace-separated fields",
+            )
+            return null
+        }
+        return JsonValue.Obj(
+            linkedMapOf(
+                "name" to JsonValue.Str(name),
+                "command" to JsonValue.Str(command),
+                "cron" to JsonValue.Str(cron.trim()),
+            ),
+        )
+    }
+
     private fun headerDiagnostic(lineNumber: Int, message: String): PackDiagnostic =
         diagnostic(PackErrorCode.MANIFEST_INVALID, "header.line$lineNumber", message)
 
@@ -1691,6 +1884,8 @@ class PackManifestParser(
 
     private data class ParsedHook(val spec: HookSpec, val path: String)
 
+    private data class ParsedTask(val spec: TaskSpec, val path: String)
+
     /** Parsed `ui` section: the model plus per-entry paths for cross-reference errors. */
     private data class ParsedUiSection(val ui: PackUi, val entries: List<ParsedUiEntry<*>>)
 
@@ -1734,6 +1929,8 @@ class PackManifestParser(
             "ttsEngines",
             "ui",
             "hooks",
+            "tasks",
+            "deviceProfile",
         )
         private val NETWORK_FIELDS = setOf("mode", "patterns", "reason")
         private val COMMAND_FIELDS = setOf("name", "component", "description", "source")
@@ -1742,6 +1939,8 @@ class PackManifestParser(
         private val SELF_TEST_FIELDS = setOf("name", "command", "timeoutMs")
         private val TTS_ENGINE_FIELDS = setOf("name", "command", "description")
         private val HOOK_FIELDS = setOf("name", "command", "description")
+        private val TASK_FIELDS = setOf("name", "command", "cron", "description")
+        private val DEVICE_PROFILE_FIELDS = setOf("packageName", "filesDir", "dataDir", "properties")
         private val UI_FIELDS = setOf("buttons", "icons", "bars", "pages")
         private val BUTTON_FIELDS = setOf("id", "title", "command")
         private val ICON_FIELDS = setOf("id", "path")

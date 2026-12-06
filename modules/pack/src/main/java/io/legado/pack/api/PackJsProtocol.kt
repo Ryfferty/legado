@@ -75,6 +75,31 @@ interface PackJsPrimitiveFacade {
      */
     fun http(requestJson: String, call: PackCallContext): String
 
+    /**
+     * Clears the cookies of the default jar ([jar] == null) or of the named
+     * jar selected by the `cookieJar` request field. Both memory and persisted
+     * state are emptied. Gated exactly like [http]: the HTTP capability must
+     * be declared and the network policy must not be `none`.
+     */
+    fun cookieClear(jar: String?)
+
+    /**
+     * One effective device-profile value by closed-set name (see
+     * [PackDeviceProfile.ALL_NAMES]). A pack that declared no `deviceProfile`
+     * section gets a typed PERMISSION_DENIED red card, matching the undeclared
+     * primitive pattern; a name outside the closed set is INVALID_REQUEST.
+     * Returns null only for a known name with no override and no host fact.
+     */
+    fun deviceGet(name: String): String?
+
+    /**
+     * All closed-set names with their effective values (override first, host
+     * real fact as passthrough fallback). Same mount gate as [deviceGet].
+     * The runtime copies the map into a fresh sealed plain JS object, so the
+     * result is read-only and a mutation never leaks back.
+     */
+    fun deviceAll(): Map<String, String?>
+
     fun cryptoDigest(algorithm: String, dataBase64: String): String
 
     fun cryptoHmac(algorithm: String, keyBase64: String, dataBase64: String): String

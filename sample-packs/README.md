@@ -13,6 +13,9 @@ MCP 协议见 `docs/pack-mcp.md`，从零写包的全流程教程见 **`docs/pac
 | `hello-native/` | native | `pack.json` + `jni/` C 源 + 已有 `hello-native.zip` | 是（zip 已随仓库提供；重构建见目录 README） |
 | `demo-source-tools/` | JS + 书源联动 | `pack.json` + `main.js` + `demo-source-tools.zip` | 是（zip 已随仓库提供） |
 | `demo-sources/` | 书源/订阅示范 | JS 书源、规则书源、RSS 源各一个 | 是（需先安装并启用 `demo-source-tools`） |
+| `demo-account-pool/` | JS + 命名 Cookie 罐 | `pack.json` + `main.js` + `demo-account-pool.zip` | 是（zip 已随仓库提供；只访问 127.0.0.1 mock） |
+| `demo-device-profile/` | JS + deviceProfile | `pack.json` + `main.js` + `demo-device-profile.zip` | 是（zip 已随仓库提供） |
+| `demo-task-tick/` | JS + SCHEDULER 任务 | `pack.json` + `main.js` + `demo-task-tick.zip` | 是（zip 已随仓库提供） |
 
 共同性质（规范要求，源码已实现解析）：
 
@@ -41,6 +44,21 @@ MCP 协议见 `docs/pack-mcp.md`，从零写包的全流程教程见 **`docs/pac
 `docs/pack-spec.md` §11–§13 与 `docs/pack-api.md` §6/§11/§12；hooks 会对启用期间所有书籍的阅读正文
 生效，演示包刻意不启用。
 
+## 批四三项能力示范（波二）
+
+三个 ZIP 包分别对应批四项 16/17/18 的公开契约，均由设备测试
+`Batch4SamplePackTriadDeviceTest` 真实导入、启用、调用、停用/卸载：
+
+| 目录 | 覆盖能力 | 设备上证明什么 |
+| --- | --- | --- |
+| `demo-account-pool/` | 命名 Cookie 罐 `cookieJar` / `cookieClear` | A→B→A 真实调用；mock 服务逐请求只看到当前罐的 Cookie；默认罐与两个命名罐三向互不含对方 `sid`；clear/重新导入/停用/卸载后无残留；宿主全局 CookieManager 无该会话 |
+| `demo-device-profile/` | manifest `deviceProfile` | `probe` 返回的 `packageName/filesDir/ro.product.model/ro.build.version.sdk` 是 manifest 覆盖值；未声明的 `ro.product.brand/manufacturer/release/dataDir` 是真机值 |
+| `demo-task-tick/` | manifest `tasks` + 既有自动任务调度 | JobScheduler 真实触发 `run-tick`，包 KV `ticks` 与任务行 `lastResult` 互相印证；设置里停用行后 70s 无新 tick；重新启用后只增加一次（错过不补偿）；卸载后任务行与包目录删除 |
+
+三个包都是 **JS 包**（Rhino 沙箱）；`deviceProfile` 只读视图不是权限或沙箱，
+`demo-account-pool` 的 `network` 只白名单 `127.0.0.1`，不访问真实站点。各目录 README
+记录命令参数、mock 协议与边界。
+
 ## 快速试用（构建宿主后）
 
 ```bash
@@ -60,6 +78,16 @@ cd legado && ./gradlew :app:assembleAppDebug   # 本批未运行，构建由统�
   SHA-256 为 `ef230a75508458b1d0d9de743362da298ab6f12aba978b5c42b629dfde77139c`。
 - `main.js`、`demo.engine-source.js` 通过 `node --check`；`pack.json` 与两个 JSON 书源通过 Python
   `json.load`；Node 模拟 `java.engineCall` 跑通 JS 书源的全部函数与规则书源/RSS 的 `@js:` 表达式。
-- **未执行**：Gradle 构建、单元测试、Lint、App 内导入与阅读实测。`hello-dex`/`hello-native` 的
-  zip 为仓库既有产物，本批未重新编译；DEX/native 的重建命令见各自 README。DEX 与 native 是进程内
+- **批四三项示范包（2026-12-05）**：三个 zip 均由同一 Python 列表按固定时间戳构建，根条目仅
+  `pack.json`、`main.js`；`node --check` 与 Python `json.load` 通过：
+  - `demo-account-pool.zip` SHA-256 `829391544910911b0e30b274dc2a1546888b82e0be1d3e2ddaf98f9d7d5a97ea`
+  - `demo-device-profile.zip` SHA-256 `c04181959d37a8d94d2a8a3b0f7f0ef9ffb79c821c9013400b36ab6187d1df4b`
+  - `demo-task-tick.zip` SHA-256 `8109620ba405655edaf6be914bd0be4186f743509e6c589e577b5c33f0fc7a85`
+- 设备实测（emulator-5554，Android 16 / API 36）：
+  `./gradlew :app:connectedAppDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=io.legado.app.ui.pack.Batch4SamplePackTriadDeviceTest`
+  → **3 tests / 0 failures / 0 errors**（账号池 2.51s、设备档案 0.64s、定时包 85.47s），XML 与 logcat
+  证据见 `.zcode/b4-item19-device-xml/`。定时包 logcat 可见两次
+  `AutoTask[pack_task:demo-task-tick:tick] ... completed`（17:18:51、17:20:07，停用窗口内无记录）。
+- **未执行**：本批全量 connected、全量 JVM、Lint、双 APK；由批末统一门禁执行。`hello-dex`/`hello-native`
+  的 zip 为仓库既有产物，本批未重新编译；DEX/native 的重建命令见各自 README。DEX 与 native 是进程内
   可信代码，不具备 JS 沙箱同等隔离。

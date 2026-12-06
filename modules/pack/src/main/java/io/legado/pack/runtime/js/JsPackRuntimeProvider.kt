@@ -274,14 +274,77 @@ class JsPackRuntimeProvider : PackRuntimeProvider {
                 val json = encodeWithCodec(activeCx, a.getOrNull(0), PackJsHttpJson.MAX_HTTP_JSON_CHARS)
                 toJs(activeCx, RuntimeJson.parse(primitives.http(json, active), active, PackJsHttpJson.MAX_HTTP_JSON_CHARS), scope)
             }
+            bridge("cookieClear") { a, _ ->
+                // Missing argument or explicit JS undefined both mean "the
+                // default jar"; admission runs inside the facade.
+                primitives.cookieClear(optionalString(a, 0))
+                Undefined.instance
+            }
             bridge("cryptoDigest") { a, _ -> boundedResult(primitives.cryptoDigest(string(a, 0), string(a, 1))) }
             bridge("cryptoHmac") { a, _ -> boundedResult(primitives.cryptoHmac(string(a, 0), string(a, 1), string(a, 2))) }
             bridge("cryptoCipher") { a, _ ->
                 boundedResult(primitives.cryptoCipher(string(a, 0), string(a, 1), optionalString(a, 2), string(a, 3)))
             }
+            // deviceProfile mount gate: a pack whose manifest declares no
+            // deviceProfile section gets no `device` member at all, so the
+            // fixed __packApi surface stays byte-identical to the previous
+            // build for every existing pack.
+            if (primitives.hasDeviceSurface()) {
+                val device = cx.newObject(scope) as ScriptableObject
+                device.prototype = null
+                val get = object : BaseFunction() {
+                    override fun getFunctionName(): String = "get"
+                    override fun call(cx: Context, scope: VarScope, thisObj: Scriptable?, args: Array<Any?>): Any? {
+                        val frame = (cx as SandboxContext).frame ?: throw SandboxAbort(IllegalStateException("missing pack call"))
+                        return try {
+                            frame.check()
+                            deviceGet(cx, scope, args).also { frame.check() }
+                        } catch (e: Exception) {
+                            // Never let Rhino wrap a Java Throwable as a catchable JS host object.
+                            throw SandboxAbort(e)
+                        }
+                    }
+                }
+                get.parentScope = scope
+                get.prototype = null
+                get.sealObject()
+                ScriptableObject.defineProperty(device, "get", get, ScriptableObject.READONLY or ScriptableObject.PERMANENT)
+                device.sealObject()
+                ScriptableObject.defineProperty(api, "device", device, ScriptableObject.READONLY or ScriptableObject.PERMANENT)
+            }
             // Internal guard is not installed on globalThis; the encoder captures it.
             api.sealObject()
             scope.defineProperty(PackJsProtocol.API_OBJECT, api, ScriptableObject.READONLY or ScriptableObject.PERMANENT)
+        }
+
+        /**
+         * Backs the read-only `__packApi.device.get()`: one closed-set name
+         * (or no argument for the whole profile). Values are strings or null;
+         * a fresh sealed plain object is built per call so a script mutation
+         * can never leak back into the host view.
+         */
+        private fun deviceGet(cx: Context, scope: VarScope, args: Array<Any?>): Any? {
+            val name = args.getOrNull(0)
+            if (name == null || name === Undefined.instance) {
+                val snapshot = primitives.deviceAll()
+                if (snapshot.size > 100000) {
+                    runtimeFailure(PackErrorCode.IMPORT_LIMIT_EXCEEDED, "device result limit exceeded")
+                }
+                val result = cx.newObject(scope) as ScriptableObject
+                result.prototype = null
+                snapshot.forEach { (key, value) ->
+                    if (value != null && value.length > PackJsProtocol.MAX_JSON_CHARS) {
+                        runtimeFailure(PackErrorCode.IMPORT_LIMIT_EXCEEDED, "device result limit exceeded")
+                    }
+                    ScriptableObject.defineProperty(result, key, value, ScriptableObject.READONLY)
+                }
+                result.sealObject()
+                return result
+            }
+            if (name !is CharSequence || name.length > PackJsProtocol.MAX_JSON_CHARS) {
+                runtimeFailure(PackErrorCode.INVALID_REQUEST, "device.get argument 0 must be a bounded string")
+            }
+            return primitives.deviceGet(name.toString())
         }
 
         private fun boundedResult(value: String): String {

@@ -6,6 +6,7 @@ import io.legado.app.R
 import io.legado.app.help.pack.PackDownloadInfo
 import io.legado.pack.api.ComponentSpec
 import io.legado.pack.api.ImportPreview
+import io.legado.pack.api.PackDeviceProfile
 import io.legado.pack.api.NetworkPolicy
 import io.legado.pack.api.PackCapability
 import io.legado.pack.api.PackDiagnostic
@@ -74,6 +75,14 @@ object PackTextFormat {
     ): String {
         return buildString {
             append(manifestSummary(context, preview.manifest))
+            if (preview.manifest.tasks.isNotEmpty()) {
+                appendLine(
+                    context.getString(
+                        R.string.pack_tasks_import_warning,
+                        preview.manifest.tasks.size,
+                    ),
+                )
+            }
             if (download != null) {
                 appendLine(
                     label(context, R.string.pack_field_source_initial, sourceHost(download.sourceUrl))
@@ -183,6 +192,39 @@ object PackTextFormat {
                     )
                 )
             }
+            if (manifest.tasks.isNotEmpty()) {
+                appendLine(label(context, R.string.pack_field_tasks))
+                manifest.tasks.forEach { task ->
+                    appendLine("  ${task.name} ${task.cron} -> ${task.command}")
+                }
+            }
+            // 段存在即显示（含空对象——它同样挂载只读透传面）：导入/更新确认
+            // 明示 deviceProfile 声明与覆盖值，作为不入权限摘要的可见性兜底。
+            val deviceProfile = manifest.deviceProfile
+            if (deviceProfile != null) {
+                appendLine(label(context, R.string.pack_field_device_profile))
+                append(deviceProfileLines(context, deviceProfile))
+            }
+        }
+    }
+
+    /**
+     * deviceProfile 声明细目：覆盖值逐项明示，未声明字段向本包只读透传真机
+     * 值（不影响宿主/其他包）。纯展示值，不重定向真实存储。
+     */
+    private fun deviceProfileLines(context: Context, profile: PackDeviceProfile): String {
+        return buildString {
+            if (profile.isEmpty) {
+                appendLine("  ${context.getString(R.string.pack_device_profile_passthrough_only)}")
+                return@buildString
+            }
+            profile.packageName?.let { appendLine("  packageName = $it") }
+            profile.filesDir?.let { appendLine("  filesDir = $it") }
+            profile.dataDir?.let { appendLine("  dataDir = $it") }
+            profile.properties.forEach { (key, value) ->
+                appendLine("  $key = $value")
+            }
+            appendLine("  ${context.getString(R.string.pack_device_profile_undeclared_passthrough)}")
         }
     }
 

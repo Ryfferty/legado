@@ -1899,6 +1899,13 @@ class DefaultPackManager internal constructor(
         val components = PackComponentInvokerImpl(ref, guard) { componentId, command, argJson, call ->
             invokeComponentOnWorker(record, manifest, ref, worker, componentId, command, argJson, call)
         }
+        // deviceProfile mount gate: the section's presence is the only switch.
+        // Without it the context stays null and no runtime mounts a device
+        // surface; with it, declared fields override and everything else in
+        // the closed name set passes through the host-injected real facts.
+        val device = manifest.deviceProfile?.let { profile ->
+            io.legado.pack.api.PackDeviceView(profile, environment.deviceFacts)
+        }
         val primitives = PackPrimitivesContext(
             ref = ref,
             manifest = manifest,
@@ -1910,6 +1917,7 @@ class DefaultPackManager internal constructor(
             logger = logger,
             components = components,
             limits = limits,
+            device = device,
             httpClient = http,
         )
         val created = PackRuntimeScope(ref, primitives)

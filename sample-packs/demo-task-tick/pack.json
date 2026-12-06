@@ -1,0 +1,42 @@
+{
+    "schemaVersion": 1,
+    "id": "demo-task-tick",
+    "name": "定时任务示范（每分钟 tick）",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "packLib": ">=1.0.0 <2.0.0",
+    "description": "tasks 示范：声明每分钟一次的任务，由宿主既有自动任务调度器真实触发；tick 计数写入包自身 KV。",
+    "author": "Legado Pack Samples",
+    "capabilities": ["SCHEDULER", "KV", "LOG", "SELF_TEST"],
+    "components": [
+        { "id": "main", "type": "js", "entry": "main.js" }
+    ],
+    "commands": [
+        {
+            "name": "run-tick",
+            "component": "main",
+            "description": "任务命令：tick 计数 +1 写入包 KV 与日志，返回本次 tick。"
+        },
+        {
+            "name": "status",
+            "component": "main",
+            "description": "只读返回 ticks/lastTickAt，用于核对真实触发。"
+        },
+        {
+            "name": "reset",
+            "component": "main",
+            "description": "把 tick 计数清零（测试/演示用）。"
+        }
+    ],
+    "tasks": [
+        {
+            "name": "tick",
+            "command": "run-tick",
+            "cron": "* * * * *",
+            "description": "每分钟真实触发一次；停用行后不再调用，错过不补跑。"
+        }
+    ],
+    "selfTests": [
+        { "name": "status-default", "command": "status", "timeoutMs": 5000 }
+    ]
+}

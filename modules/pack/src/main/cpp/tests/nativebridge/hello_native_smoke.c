@@ -24,6 +24,25 @@ int main(void) {
     host.struct_size = 0;
     REQUIRE(pack_get_api_v1(PACK_NATIVE_ABI_VERSION, &host, &table) == NULL);
     host.struct_size = sizeof(host);
+    /*
+     * ABI 1 deviceProfile tail extension, append-only compatibility:
+     *  - the new host member sits strictly AFTER log (never reordered);
+     *  - a pack compiled against this extended header (like hello_native)
+     *    rejects a host whose struct_size predates the extension with an
+     *    explicit NULL, never a partial read — the "clear red card";
+     *  - an older library compiled against the smaller pre-extension struct
+     *    still loads on this host: its own guard only requires
+     *    host->struct_size >= the smaller expectation, which the extended
+     *    struct's size satisfies by construction. The on-device proof is the
+     *    prebuilt sample-packs/hello-native reload on the extended bridge.
+     *  - a host leaving get_device_property NULL (pack without deviceProfile)
+     *    is still accepted; the pack never calls it.
+     */
+    REQUIRE(offsetof(pack_host_api_v1, get_device_property) > offsetof(pack_host_api_v1, log));
+    host.struct_size = (uint32_t)offsetof(pack_host_api_v1, get_device_property);
+    REQUIRE(pack_get_api_v1(PACK_NATIVE_ABI_VERSION, &host, &table) == NULL);
+    host.struct_size = sizeof(host);
+    REQUIRE(host.get_device_property == NULL);
     const pack_api_v1 *api = pack_get_api_v1(PACK_NATIVE_ABI_VERSION, &host, &table);
     REQUIRE(api == &table && api->struct_size == sizeof(table));
     REQUIRE(api->open && api->invoke && api->free_buffer && api->close);

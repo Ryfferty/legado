@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.content.Context
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.PreferKey
+import io.legado.app.help.pack.PackTaskSync
 import io.legado.app.model.AutoTask
 import io.legado.app.model.AutoTaskSchedulePolicy
 import io.legado.app.utils.getPrefBoolean
@@ -25,6 +26,9 @@ object AutoTaskScheduler {
         afterBatch: Boolean = false,
         now: Long = System.currentTimeMillis()
     ): Boolean {
+        // 先把扩展包声明的 tasks 投影到既有规则表（只登记元数据，不执行包
+        // 代码）；无包/无 tasks 时计划为空、无任何写入，行为与原版一致。
+        PackTaskSync.sync()
         if (!context.getPrefBoolean(PreferKey.autoTaskService)) {
             cancelAll(context)
             return false

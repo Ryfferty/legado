@@ -75,7 +75,16 @@ internal class ContextPrimitives(private val context: PackContext) : PackJsPrimi
             PackJsHttpJson.MAX_RESPONSE_BODY_BYTES,
         )
         return context.http.execute(
-            PackHttpRequest(request.method, request.url, request.headers, request.body, request.followRedirects, limit), call,
+            PackHttpRequest(
+                request.method,
+                request.url,
+                request.headers,
+                request.body,
+                request.followRedirects,
+                limit,
+                request.cookieJar,
+            ),
+            call,
         ).use { response ->
             if ((response.contentLength ?: 0L) > limit) {
                 runtimeFailure(PackErrorCode.IMPORT_LIMIT_EXCEEDED, "HTTP response limit exceeded")
@@ -100,6 +109,28 @@ internal class ContextPrimitives(private val context: PackContext) : PackJsPrimi
             )
         }
     }
+
+    override fun cookieClear(jar: String?) {
+        // Same admission as http: no declared network means no http surface
+        // and therefore no cookie surface. No network I/O is performed.
+        ensureHttpAdmitted()
+        context.http.cookieClear(jar)
+    }
+
+    /**
+     * deviceProfile mount gate for the JS bridge: the pack's manifest section
+     * presence is the only switch (the manager only assembles a device view
+     * for a declared section), mirroring the capability gates above. A pack
+     * without the section must see no device surface at all.
+     */
+    fun hasDeviceSurface(): Boolean = context.device != null
+
+    private fun deviceView() = context.device
+        ?: runtimeFailure(PackErrorCode.PERMISSION_DENIED, "undeclared primitive: deviceProfile")
+
+    override fun deviceGet(name: String): String? = deviceView().get(name)
+
+    override fun deviceAll(): Map<String, String?> = deviceView().snapshot()
 
     override fun cryptoDigest(algorithm: String, dataBase64: String): String {
         requireCapability(PackCapability.CRYPTO)

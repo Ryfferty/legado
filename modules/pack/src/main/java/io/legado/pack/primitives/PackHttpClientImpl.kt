@@ -34,6 +34,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * * The client has its own [ConnectionPool] and [PackCookieJar]; the host's
  *   global client/cookies are never touched.
+ * * Requests may select additional isolated cookie jars by name
+ *   ([PackHttpRequest.cookieJar]); each named jar persists to
+ *   `cookies/<name>.json` with the same [PackCookieJar] limits, up to
+ *   [MaxNamedJars] jars. Requests without a name keep the default jar
+ *   (`cookies.json`) byte-for-byte compatible with the legacy behavior.
+ *   Cookies never cross jars, packs or the host; redirects stay in the
+ *   request's jar for every hop.
  * * Redirects are followed manually, so every hop re-checks the domain policy,
  *   cancellation and deadline, and credentials/cookies are stripped when the
  *   host changes.
@@ -46,7 +53,7 @@ public class PackHttpClientImpl(
     private val limits: PackResourceLimits,
     private val guard: PackEpochGuard,
     private val tracker: PackMetricsTracker,
-    onDiagnostic: (PackDiagnostic) -> Unit = {},
+    private val onDiagnostic: (PackDiagnostic) -> Unit = {},
 ) : PackHttpClient, AutoCloseable {
 
     private val lock = Any()
@@ -55,11 +62,15 @@ public class PackHttpClientImpl(
     private val activeCalls: MutableSet<Call> =
         Collections.newSetFromMap(ConcurrentHashMap<Call, Boolean>())
     private val cookieJar = PackCookieJar(cookieFile, onDiagnostic)
+    private val cookiesDirectory: java.io.File? = cookieFile.parentFile
+    private val jarsLock = Any()
+    private val namedJars = LinkedHashMap<String, PackCookieJar>()
 
     override fun execute(request: PackHttpRequest, call: PackCallContext): PackHttpResponse {
         guard.ensureActive()
         if (closed.get()) throw cancelled("HTTP client is closed")
         call.checkActive()
+        val jar = resolveJar(request.cookieJar)
         var url = parseUrl(request.url)
         var method = validateMethod(request.method)
         var body = request.body
@@ -86,7 +97,7 @@ public class PackHttpClientImpl(
             call.checkActive()
             checkNetwork(url)
             val okRequest = buildRequest(url, method, headers, body)
-            val okCall = client().newCall(okRequest)
+            val okCall = clientFor(jar).newCall(okRequest)
             activeCalls += okCall
             val cancelHandle = call.cancellation.onCancel { okCall.cancel() }
             tracker.addNetworkOut(body?.size?.toLong() ?: 0L)
@@ -194,7 +205,32 @@ public class PackHttpClientImpl(
             }
             client = null
         }
+        // Named-jar clients only derive from the base client (shared
+        // dispatcher/connection pool), so releasing the base covers them all.
+        // Every jar is closed regardless; a late reader then observes the
+        // fail-closed cookie semantics of PackCookieJar.
+        val jarsToClose: List<PackCookieJar>
+        synchronized(jarsLock) {
+            jarsToClose = namedJars.values.toList()
+            namedJars.clear()
+        }
+        jarsToClose.forEach { it.close() }
         cookieJar.close()
+    }
+
+    override fun cookieClear(jar: String?) {
+        guard.ensureActive()
+        if (closed.get()) throw cancelled("HTTP client is closed")
+        if (policy is NetworkPolicy.None) {
+            throw PackException(
+                PackDiagnostic(
+                    code = PackErrorCode.PERMISSION_DENIED,
+                    message = "pack did not declare network access",
+                    path = "network",
+                ),
+            )
+        }
+        resolveJar(jar).clear()
     }
 
     private fun client(): OkHttpClient {
@@ -208,6 +244,60 @@ public class PackHttpClientImpl(
                 .connectionPool(ConnectionPool(2, 5, TimeUnit.MINUTES))
                 .build()
             client = created
+            return created
+        }
+    }
+
+    /**
+     * Client used for one request. The default jar keeps the base client
+     * exactly as before; a named jar gets a derived client that differs only
+     * in its [okhttp3.CookieJar] and shares the base dispatcher and
+     * [ConnectionPool], so cookies cannot cross jars while connections stay
+     * pooled and [close] releases them in one place.
+     */
+    private fun clientFor(jar: PackCookieJar): OkHttpClient {
+        if (jar === cookieJar) return client()
+        synchronized(lock) {
+            return client().newBuilder()
+                .cookieJar(jar)
+                .build()
+        }
+    }
+
+    /**
+     * Resolves the jar for one request/clear. null keeps the default jar.
+     * Named jars are validated (the DEX path bypasses the JSON codec), created
+     * lazily under [jarsLock], capped at [MaxNamedJars] and their file is
+     * verified to stay inside the pack's `cookies/` directory even though the
+     * validated charset already cannot express traversal.
+     */
+    private fun resolveJar(name: String?): PackCookieJar {
+        if (name == null) return cookieJar
+        io.legado.pack.api.PackJsHttpJson.validateCookieJarName(name, "http.cookieJar")
+        synchronized(jarsLock) {
+            namedJars[name]?.let { return it }
+            if (closed.get()) throw cancelled("HTTP client is closed")
+            if (namedJars.size >= MaxNamedJars) {
+                throw PackException(
+                    PackDiagnostic(
+                        code = PackErrorCode.IMPORT_LIMIT_EXCEEDED,
+                        message = "cookie jar limit ($MaxNamedJars) exceeded",
+                        path = "http.cookieJar",
+                    ),
+                )
+            }
+            val directory = cookiesDirectory
+                ?: throw invalid("cookie directory is unavailable for named cookie jars")
+            val file = java.io.File(directory, "$name.json")
+            val canonicalDirectory = directory.canonicalFile
+            val canonicalFile = file.canonicalFile
+            if (canonicalFile != canonicalDirectory &&
+                !canonicalFile.path.startsWith(canonicalDirectory.path + java.io.File.separator)
+            ) {
+                throw invalid("cookie jar name escapes the cookies directory")
+            }
+            val created = PackCookieJar(file, onDiagnostic)
+            namedJars[name] = created
             return created
         }
     }
@@ -456,6 +546,15 @@ public class PackHttpClientImpl(
 
     companion object {
         private const val MaxRedirects = 10
+
+        /**
+         * Maximum number of named cookie jars per pack client, on top of the
+         * default jar. Exceeding it is an explicit red-card failure, mirroring
+         * the per-jar cookie/file limits; it keeps a pack from creating an
+         * unbounded number of persisted jar files.
+         */
+        const val MaxNamedJars = 8
+
         private const val MaxUrlChars = 8_192
         private const val MaxHeaders = 128
         private const val MaxHeaderValues = 32

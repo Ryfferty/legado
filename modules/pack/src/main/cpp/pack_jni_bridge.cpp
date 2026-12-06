@@ -63,6 +63,8 @@ struct Library {
     pack_host_api_v1 host{};
     jobject logger = nullptr;
     jmethodID log_method = nullptr;
+    jobject device = nullptr;
+    jmethodID device_get_method = nullptr;
     std::atomic<uint32_t> call_states{0};
     uint32_t active = 0;
     bool closing = false;
@@ -73,6 +75,7 @@ struct Library {
         if (fd >= 0) ::close(fd);
         Env attached;
         if (attached.env && logger) attached.env->DeleteGlobalRef(logger);
+        if (attached.env && device) attached.env->DeleteGlobalRef(device);
     }
 };
 
@@ -220,6 +223,56 @@ void log_message(void *opaque, int32_t level, const uint8_t *bytes, size_t lengt
     if (attached.env->ExceptionCheck()) attached.env->ExceptionClear();
 }
 
+// ABI 1 tail extension (deviceProfile): host-side property query. Only
+// installed on pack_host_api_v1 when the Kotlin provider passed a device
+// sink, which happens only for packs whose manifest declared a deviceProfile
+// section; otherwise the member stays NULL (zero device surface). Like log
+// callbacks this must never unwind a foreign C stack: every failure path
+// returns a typed negative status after clearing a pending exception.
+int32_t device_property(void *opaque, const char *name, uint8_t *out_value, size_t out_capacity, size_t *out_len) {
+    auto *library = static_cast<Library *>(opaque);
+    if (!name || !out_len) return PACK_DEVICE_PROPERTY_ERR_INVALID;
+    *out_len = 0;
+    if (out_capacity == 0) return PACK_DEVICE_PROPERTY_ERR_INVALID;
+    Env attached;
+    if (!attached.env || !library->device || !library->device_get_method) return PACK_DEVICE_PROPERTY_UNAVAILABLE;
+    jstring key = attached.env->NewStringUTF(name);
+    if (!key) {
+        if (attached.env->ExceptionCheck()) attached.env->ExceptionClear();
+        return PACK_DEVICE_PROPERTY_ERR_INVALID;
+    }
+    jstring value = static_cast<jstring>(attached.env->CallObjectMethod(library->device, library->device_get_method, key));
+    attached.env->DeleteLocalRef(key);
+    if (attached.env->ExceptionCheck()) {
+        attached.env->ExceptionClear();
+        return PACK_DEVICE_PROPERTY_ERR_INVALID;
+    }
+    if (!value) {
+        // A null return needs no local ref cleanup; the JVM never created one.
+        return PACK_DEVICE_PROPERTY_UNAVAILABLE;
+    }
+    const char *utf = attached.env->GetStringUTFChars(value, nullptr);
+    if (!utf) {
+        attached.env->DeleteLocalRef(value);
+        if (attached.env->ExceptionCheck()) attached.env->ExceptionClear();
+        return PACK_DEVICE_PROPERTY_ERR_INVALID;
+    }
+    size_t length = static_cast<size_t>(attached.env->GetStringUTFLength(value));
+    int32_t result = PACK_DEVICE_PROPERTY_OK;
+    if (length + 1 > out_capacity) {
+        *out_len = length;
+        result = PACK_DEVICE_PROPERTY_ERR_OVERFLOW;
+    } else {
+        std::memcpy(out_value, utf, length);
+        out_value[length] = 0;
+        *out_len = length;
+    }
+    attached.env->ReleaseStringUTFChars(value, utf);
+    attached.env->DeleteLocalRef(value);
+    if (attached.env->ExceptionCheck()) attached.env->ExceptionClear();
+    return result;
+}
+
 void read_exact(int fd, void *out, size_t count, off_t offset) {
     auto *target = static_cast<uint8_t *>(out);
     size_t done = 0;
@@ -359,7 +412,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *value, void *) {
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_io_legado_pack_runtime_nativebridge_NativeBridge_open(JNIEnv *env, jobject, jstring path, jint mode,
-        jint abi_version, jint sdk, jobject call, jobject logger, jint max_output) {
+        jint abi_version, jint sdk, jobject call, jobject logger, jobject device, jint max_output) {
     std::shared_ptr<Library> library;
     jlong id = 0;
     std::string path_key;
@@ -398,6 +451,19 @@ Java_io_legado_pack_runtime_nativebridge_NativeBridge_open(JNIEnv *env, jobject,
         library->log_method = logger_cls ? env->GetMethodID(logger_cls, "log", "(I[B)V") : nullptr;
         if (logger_cls) env->DeleteLocalRef(logger_cls);
         if (!library->logger || !library->log_method || env->ExceptionCheck()) throw std::runtime_error("JNI logger binding failed; check consumer rules");
+        // deviceProfile tail extension: bind the device sink only when the
+        // provider passed one (packs whose manifest declared no deviceProfile
+        // pass null, leaving host.get_device_property NULL = zero surface).
+        if (device) {
+            library->device = env->NewGlobalRef(device);
+            jclass device_cls = library->device ? env->GetObjectClass(device) : nullptr;
+            library->device_get_method = device_cls ? env->GetMethodID(device_cls, "get", "(Ljava/lang/String;)Ljava/lang/String;") : nullptr;
+            if (device_cls) env->DeleteLocalRef(device_cls);
+            if (!library->device || !library->device_get_method || env->ExceptionCheck()) {
+                throw std::runtime_error("JNI device sink binding failed; check consumer rules");
+            }
+            library->host.get_device_property = device_property;
+        }
         library->host.struct_size = sizeof(pack_host_api_v1);
         library->host.host = library.get();
         library->host.log = log_message;

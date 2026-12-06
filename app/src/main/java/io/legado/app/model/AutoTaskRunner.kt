@@ -5,6 +5,7 @@ import com.script.rhino.RhinoInterruptError
 import com.script.rhino.runScriptWithContext
 import io.legado.app.constant.AppLog
 import io.legado.app.data.entities.AutoTaskRule
+import io.legado.app.help.pack.PackTaskRunner
 import io.legado.app.utils.stackTraceStr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -36,6 +37,9 @@ object AutoTaskRunner {
         persist: Boolean
     ): Result {
         currentCoroutineContext().ensureActive()
+        // 扩展包声明的任务（保留命名空间 pack_task:）走宿主直调分支：不执行
+        // 行内 script，命令与周期以当前 manifest 为准，见 PackTaskRunner。
+        PackTaskRunner.run(task, persist)?.let { return it }
         val script = AutoTask.normalizeScript(task.script)
         if (script.isBlank()) {
             return failure(task, IllegalArgumentException("Task script is empty"), persist)

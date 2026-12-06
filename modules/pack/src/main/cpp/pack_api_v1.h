@@ -77,12 +77,53 @@ extern "C" {
 #define PACK_CALL_CANCELLED 1
 #define PACK_CALL_TIMEOUT 2
 
+/*
+ * Device-profile host query results (ABI 1 tail extension, appended after
+ * log; see get_device_property below).
+ */
+#define PACK_DEVICE_PROPERTY_OK 0
+#define PACK_DEVICE_PROPERTY_UNAVAILABLE 1
+#define PACK_DEVICE_PROPERTY_ERR_INVALID (-1)
+#define PACK_DEVICE_PROPERTY_ERR_OVERFLOW (-2)
+
 typedef struct pack_host_api_v1 {
     uint32_t struct_size;
     void *host;
 
     /* level: 0 debug, 1 info, 2 warn, 3 error. message is UTF-8, not NUL terminated. */
     void (*log)(void *host, int32_t level, const uint8_t *message, size_t length);
+
+    /*
+     * ABI 1 tail extension (deviceProfile). TAIL-APPENDED ONLY: existing
+     * members must never move so a library compiled against the older,
+     * smaller struct keeps loading (it checks host->struct_size against its
+     * own smaller sizeof and only reads log). The host sets struct_size to
+     * sizeof(this current struct).
+     *
+     * name is a NUL-terminated UTF-8 key from the closed allowlist shared
+     * with the JS/DEX runtimes: "packageName", "filesDir", "dataDir",
+     * "ro.product.model", "ro.product.manufacturer", "ro.product.brand",
+     * "ro.build.version.release", "ro.build.version.sdk".
+     *
+     * The pointer is NULL when the pack's manifest declared no deviceProfile
+     * section (zero device surface) or when the host predates this
+     * extension; callers must check both host->struct_size and this pointer
+     * before calling.
+     *
+     * On success copies at most out_capacity-1 bytes plus a NUL terminator
+     * into out_value and sets *out_len to the full value length in bytes
+     * (excluding NUL). Returns PACK_DEVICE_PROPERTY_OK when a value was
+     * produced, PACK_DEVICE_PROPERTY_UNAVAILABLE when the pack declared no
+     * deviceProfile or the key is outside the closed allowlist,
+     * PACK_DEVICE_PROPERTY_ERR_INVALID for null/zero arguments, and
+     * PACK_DEVICE_PROPERTY_ERR_OVERFLOW when out_capacity is too small
+     * (*out_len then carries the required size; nothing is copied).
+     */
+    int32_t (*get_device_property)(void *host,
+                                   const char *name,
+                                   uint8_t *out_value,
+                                   size_t out_capacity,
+                                   size_t *out_len);
 } pack_host_api_v1;
 
 typedef struct pack_call_v1 {

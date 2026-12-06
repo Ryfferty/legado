@@ -43,7 +43,7 @@ class NativePackRuntimeProvider(
         call.checkActive()
         val handle = try {
             NativeBridge.open(file.absolutePath, PackNativeAbiV1.modeOf(mode), component.abiVersion, context.platform.sdkInt,
-                NativeCallState(call), NativeLogSink(context), MAX_OUTPUT_BYTES)
+                NativeCallState(call), NativeLogSink(context), NativeDeviceSink.of(context), MAX_OUTPUT_BYTES)
         } catch (e: NativeBridgeFailure) {
             throw platformFailure(component, context.platform, mode, e)
         }
@@ -190,6 +190,28 @@ internal class NativeLogSink(private val context: PackContext) {
     }
 }
 
+/**
+ * deviceProfile property sink for the ABI tail extension. The provider passes
+ * an instance only when the pack's manifest declared a `deviceProfile`
+ * section; otherwise the host callback stays NULL (zero device surface for
+ * native, exactly like the JS bridge mounting no `device` member).
+ *
+ * Return contract mirrored at the C boundary: null = UNAVAILABLE (unknown key
+ * or no value), a value = OK. Never throws across JNI: strict closed-set
+ * validation (typed INVALID_REQUEST in [PackDeviceView.get]) is not needed
+ * here, the non-throwing [PackDeviceView.getOrNull] keeps the callback a pure
+ * query.
+ */
+internal class NativeDeviceSink internal constructor(private val context: PackContext) {
+    fun get(key: String): String? = context.device?.getOrNull(key)
+
+    companion object {
+        /** Null when the pack declared no deviceProfile section. */
+        fun of(context: PackContext): NativeDeviceSink? =
+            context.device?.let { NativeDeviceSink(context) }
+    }
+}
+
 // Open for the resident subtype thrown by C++ (see NativeResidentFailure).
 internal open class NativeBridgeFailure(message: String) : RuntimeException(message)
 
@@ -220,7 +242,16 @@ internal object NativeBridge {
         }
     }
 
-    external fun open(path: String, mode: Int, abiVersion: Int, sdkInt: Int, call: NativeCallState, logger: NativeLogSink, maxOutputBytes: Int): Long
+    external fun open(
+        path: String,
+        mode: Int,
+        abiVersion: Int,
+        sdkInt: Int,
+        call: NativeCallState,
+        logger: NativeLogSink,
+        device: NativeDeviceSink?,
+        maxOutputBytes: Int,
+    ): Long
     external fun invoke(handle: Long, command: String, argJson: ByteArray, call: NativeCallState): ByteArray
     external fun close(handle: Long): Int
 }

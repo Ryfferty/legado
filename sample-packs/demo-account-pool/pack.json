@@ -1,0 +1,58 @@
+{
+    "schemaVersion": 1,
+    "id": "demo-account-pool",
+    "name": "账号池示范（命名 Cookie 罐）",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "packLib": ">=1.0.0 <2.0.0",
+    "description": "双账号轮换示范：用命名 Cookie 罐让 A/B 两份登录态互不串线；只访问 127.0.0.1 的本地 mock 服务，不访问真实站点。",
+    "author": "Legado Pack Samples",
+    "capabilities": ["HTTP", "KV", "LOG", "SELF_TEST"],
+    "network": {
+        "mode": "patterns",
+        "patterns": ["127.0.0.1"]
+    },
+    "components": [
+        { "id": "main", "type": "js", "entry": "main.js" }
+    ],
+    "commands": [
+        {
+            "name": "describe",
+            "component": "main",
+            "description": "返回示例罐名与轮换顺序；不访问网络。"
+        },
+        {
+            "name": "login-default",
+            "component": "main",
+            "description": "用默认罐（不传 cookieJar）登录一个账号，供隔离对照。参数 {baseUrl, account?}。"
+        },
+        {
+            "name": "rotate",
+            "component": "main",
+            "description": "A→B→A 轮换：acct-a 登录 A、acct-b 登录 B，再依次用 acct-a/acct-b/acct-a 请求 /me。参数 {baseUrl, accounts?}。"
+        },
+        {
+            "name": "me",
+            "component": "main",
+            "description": "用指定 cookieJar 请求 /me，返回服务端回显的 Cookie 头。参数 {baseUrl, jar?}。"
+        },
+        {
+            "name": "me-default",
+            "component": "main",
+            "description": "用默认罐请求 /me，证明命名罐没有污染默认罐。参数 {baseUrl}。"
+        },
+        {
+            "name": "clear",
+            "component": "main",
+            "description": "清空命名罐或默认罐（内存＋磁盘）。参数 {jar?}/{jars?}，都不给时清默认罐。"
+        },
+        {
+            "name": "last",
+            "component": "main",
+            "description": "返回最近一次 rotate 写入包 KV 的摘要。"
+        }
+    ],
+    "selfTests": [
+        { "name": "describe-default", "command": "describe", "timeoutMs": 5000 }
+    ]
+}

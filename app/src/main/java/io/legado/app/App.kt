@@ -48,6 +48,7 @@ import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.help.http.Cronet
 import io.legado.app.help.http.ObsoleteUrlFactory
 import io.legado.app.help.http.okHttpClient
+import io.legado.app.help.pack.PackHost
 import io.legado.app.help.rhino.NativeBaseSource
 import io.legado.app.help.source.SourceHelp
 import io.legado.app.help.storage.Backup
@@ -132,6 +133,11 @@ class App : Application() {
             }
             //调整排序序号
             SourceHelp.adjustSortNumber()
+            // 扩展包生命周期（导入/启停/升级/卸载）提交后，在后台重算一次
+            // 自动任务调度；未安装任何包时监听器只会在真正发生包变更时触发。
+            PackHost.installLifecycleListener {
+                Coroutine.async { AutoTaskScheduler.refresh(appCtx) }
+            }
             AutoTask.all()
             AutoTaskScheduler.refresh(this@App)
             //同步阅读记录

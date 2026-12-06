@@ -10,6 +10,7 @@ import io.legado.pack.api.NativeLoadMode
 import io.legado.pack.api.PackException
 import io.legado.pack.api.PackGrant
 import io.legado.pack.api.PackHostEnvironment
+import io.legado.pack.api.PackHostDeviceFacts
 import io.legado.pack.api.PackId
 import io.legado.pack.api.PackInfo
 import io.legado.pack.api.PackLibVersion
@@ -53,6 +54,29 @@ object PackHost {
     private var uiRegistryInstance: PackUiRegistry? = null
     private var managerInstance: PackManager? = null
     private var permissionsInstance: PackToolPermissionStore? = null
+
+    /**
+     * 包生命周期变更通知（导入/启停/升级/卸载真正提交之后触发）。生产启动时由
+     * App 注册一个后台刷新调度器的监听器；测试或未注册时是 no-op，不影响既有
+     * 生命周期语义。回调在调用线程同步执行，实现方必须自己切到后台线程。
+     */
+    @Volatile
+    private var lifecycleListener: (() -> Unit)? = null
+
+    internal fun installLifecycleListener(listener: (() -> Unit)?) {
+        lifecycleListener = listener
+    }
+
+    internal fun notifyLifecycleChanged() {
+        val listener = lifecycleListener ?: return
+        try {
+            listener()
+        } catch (error: Exception) {
+            // 生命周期通知只是调度重算的触发器：它失败不能反过来让已经
+            // 提交的导入/启停/卸载报告失败；错误写入宿主日志待诊断。
+            io.legado.app.constant.AppLog.put("扩展包生命周期调度通知失败", error)
+        }
+    }
 
     val limits: PackResourceLimits by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         PackResourceLimits()
@@ -355,17 +379,23 @@ internal class HostPackManager(
         // store through setPackWriteToolEnabled. A revoke or seed that cannot
         // be persisted throws: the pack is imported, but no write tool is
         // granted and the caller sees the red card.
-        permissions.removePack(info.ref.id)
-        info.manifest.mcpTools
-            .filter { it.isWrite && grant.permitsTool(it.name) }
-            .forEach { tool ->
-                permissions.setWriteToolEnabled(
-                    info.ref,
-                    info.manifest,
-                    tool.name,
-                    true,
-                )
-            }
+        try {
+            permissions.removePack(info.ref.id)
+            info.manifest.mcpTools
+                .filter { it.isWrite && grant.permitsTool(it.name) }
+                .forEach { tool ->
+                    permissions.setWriteToolEnabled(
+                        info.ref,
+                        info.manifest,
+                        tool.name,
+                        true,
+                    )
+                }
+        } finally {
+            // 导入已完成，无论写工具授权是否持久化成功都要让调度层看到
+            // 新声明（总开关/执行门仍由既有设置控制）。
+            PackHost.notifyLifecycleChanged()
+        }
         return info
     }
 
@@ -414,8 +444,10 @@ internal class HostPackManager(
             // migration below re-seeds the store.
             reloadPending[id] = currentInstall
         }
+        var committed = false
         try {
             val info = delegate.commitImport(previewToken, grant)
+            committed = true
             // Migration and disarm share one gate hold with the manual toggle
             // path: a toggle either acquired the gate before this block — it
             // wrote the previous identity and the migration reads that live
@@ -436,6 +468,8 @@ internal class HostPackManager(
             return info
         } finally {
             synchronized(reloadGate) { reloadPending.remove(id) }
+            // 自动重载同样换了一份 manifest（tasks 段可能变化）。
+            if (committed) PackHost.notifyLifecycleChanged()
         }
     }
 
@@ -449,16 +483,22 @@ internal class HostPackManager(
             result
         } catch (failure: PackException) {
             PackResult.failure(result.requestId, failure.diagnostic, result.elapsedMs)
+        } finally {
+            // 启停已经生效：投影保留行、执行门按包状态拦截；调度重算一次。
+            PackHost.notifyLifecycleChanged()
         }
     }
 
     override suspend fun uninstall(id: PackId): UninstallReport {
         val report = delegate.uninstall(id)
-        return try {
+        try {
             permissions.removePack(id)
-            report
+            return report
         } catch (failure: PackException) {
-            report.copy(failure = failure.diagnostic)
+            return report.copy(failure = failure.diagnostic)
+        } finally {
+            // 卸载即删投影行，撤销该包的全部已登记调度。
+            PackHost.notifyLifecycleChanged()
         }
     }
 }
@@ -473,6 +513,7 @@ internal class AndroidPackHostEnvironment private constructor(
     override val packsRoot: File,
     override val platform: PackPlatform,
     override val defaultNativeLoadMode: NativeLoadMode,
+    override val deviceFacts: PackHostDeviceFacts,
 ) : PackHostEnvironment {
 
     override val frameworkPackLibVersion: PackLibVersion = PackLibVersion.CURRENT
@@ -524,6 +565,26 @@ internal class AndroidPackHostEnvironment private constructor(
                     pageSizeBytes = pageSize,
                 ),
                 defaultNativeLoadMode = nativeMode,
+                // Real device values behind deviceProfile passthrough, read
+                // here in the app layer so the pack module stays Build-free.
+                // getDataDir needs API 24; on API 23 fall back to the parent
+                // of filesDir, which is the same private data directory.
+                deviceFacts = PackHostDeviceFacts(
+                    packageName = appCtx.packageName,
+                    filesDir = filesDir?.absolutePath,
+                    dataDir = if (Build.VERSION.SDK_INT >= 24) {
+                        appCtx.dataDir?.absolutePath
+                    } else {
+                        filesDir?.parent
+                    },
+                    properties = mapOf(
+                        "ro.product.model" to Build.MODEL.orEmpty(),
+                        "ro.product.manufacturer" to Build.MANUFACTURER.orEmpty(),
+                        "ro.product.brand" to Build.BRAND.orEmpty(),
+                        "ro.build.version.release" to Build.VERSION.RELEASE.orEmpty(),
+                        "ro.build.version.sdk" to Build.VERSION.SDK_INT.toString(),
+                    ),
+                ),
             )
         }
     }

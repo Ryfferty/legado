@@ -89,6 +89,11 @@
     <string name="pack_field_self_tests">自检用例</string>
     <string name="pack_field_tts_engines">朗读引擎</string>
     <string name="pack_field_hooks">内容 hook</string>
+    <string name="pack_field_tasks">定时任务</string>
+    <string name="pack_tasks_import_warning">该包声明了 %1$d 个定时任务：会出现在「自动任务」列表，且仅在开启「运行自动任务」时执行。用行内开关停用单条任务，或停用/卸载扩展包；错过的周期不会补跑。</string>
+    <string name="pack_field_device_profile">设备档案</string>
+    <string name="pack_device_profile_passthrough_only">只读真机值；未声明任何覆盖</string>
+    <string name="pack_device_profile_undeclared_passthrough">未声明字段保持真机值，仅本包可读（纯展示值，不重定向真实存储）</string>
     <string name="pack_tts_engine_label">扩展包朗读（%1$s / %2$s）</string>
     <string name="pack_tts_engine_option">扩展包：%1$s</string>
     <string name="pack_field_content_sha">内容 SHA-256</string>

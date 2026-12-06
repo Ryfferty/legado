@@ -170,6 +170,54 @@ internal object ManifestJsonCodec {
             }
             append(']')
         }
+        if (manifest.tasks.isNotEmpty()) {
+            append(",\"tasks\":[")
+            manifest.tasks.forEachIndexed { index, task ->
+                if (index > 0) append(',')
+                append('{')
+                append("\"name\":").append(PackJsonText.quote(task.name))
+                append(",\"command\":").append(PackJsonText.quote(task.command))
+                append(",\"cron\":").append(PackJsonText.quote(task.cron))
+                append(",\"description\":").append(PackJsonText.quote(task.description))
+                append('}')
+            }
+            append(']')
+        }
+        // Presence (not emptiness) is the mount gate: even an empty declared
+        // section must survive the encode/decode round trip so a restart
+        // re-loads the same device surface. Packs without the section keep a
+        // byte-identical canonical encoding.
+        if (manifest.deviceProfile != null) {
+            append(",\"deviceProfile\":{")
+            var section = false
+            manifest.deviceProfile.packageName?.let {
+                section = true
+                append("\"packageName\":").append(PackJsonText.quote(it))
+            }
+            manifest.deviceProfile.filesDir?.let {
+                if (section) append(',')
+                section = true
+                append("\"filesDir\":").append(PackJsonText.quote(it))
+            }
+            manifest.deviceProfile.dataDir?.let {
+                if (section) append(',')
+                section = true
+                append("\"dataDir\":").append(PackJsonText.quote(it))
+            }
+            if (manifest.deviceProfile.properties.isNotEmpty()) {
+                if (section) append(',')
+                append("\"properties\":{")
+                var firstProperty = true
+                // Sorted: canonical bytes must not depend on map order.
+                manifest.deviceProfile.properties.toSortedMap().forEach { (key, value) ->
+                    if (!firstProperty) append(',')
+                    firstProperty = false
+                    append(PackJsonText.quote(key)).append(':').append(PackJsonText.quote(value))
+                }
+                append('}')
+            }
+            append('}')
+        }
         append('}')
     }
 

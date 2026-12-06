@@ -89,6 +89,11 @@
     <string name="pack_field_self_tests">Self-tests</string>
     <string name="pack_field_tts_engines">TTS engines</string>
     <string name="pack_field_hooks">Content hooks</string>
+    <string name="pack_field_tasks">Scheduled tasks</string>
+    <string name="pack_tasks_import_warning">This pack declares %1$d scheduled task(s). They appear in Automatic tasks and run only while \"Run automatic tasks\" is enabled. Stop a task with its switch, or disable/uninstall the pack; missed runs are not replayed.</string>
+    <string name="pack_field_device_profile">Device profile</string>
+    <string name="pack_device_profile_passthrough_only">Read-only real device values; no overrides declared</string>
+    <string name="pack_device_profile_undeclared_passthrough">Undeclared fields stay the real device values, readable by this pack only (display values; storage is not redirected)</string>
     <string name="pack_tts_engine_label">Extension pack TTS (%1$s / %2$s)</string>
     <string name="pack_tts_engine_option">Pack: %1$s</string>
     <string name="pack_field_content_sha">Content SHA-256</string>

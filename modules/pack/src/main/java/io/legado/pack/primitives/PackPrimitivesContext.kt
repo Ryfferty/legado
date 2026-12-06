@@ -4,6 +4,7 @@ import io.legado.pack.api.PackCallContext
 import io.legado.pack.api.PackComponentInvoker
 import io.legado.pack.api.PackContext
 import io.legado.pack.api.PackCrypto
+import io.legado.pack.api.PackDeviceView
 import io.legado.pack.api.PackHttpClient
 import io.legado.pack.api.PackJsProtocol
 import io.legado.pack.api.PackKeyValueStore
@@ -28,6 +29,7 @@ internal class PackPrimitivesContext(
     override val logger: PackLogger,
     override val components: PackComponentInvoker,
     override val limits: PackResourceLimits,
+    override val device: PackDeviceView? = null,
     private val httpClient: PackHttpClientImpl?,
 ) : PackContext, AutoCloseable {
 

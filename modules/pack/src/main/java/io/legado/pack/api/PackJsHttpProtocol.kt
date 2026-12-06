@@ -17,7 +17,8 @@ import java.util.Locale
  *   "headers": {"X-Test": ["a","b"]}, // optional; string or array values
  *   "bodyBase64": "AQID",             // optional; omitted/null means no body
  *   "followRedirects": true,          // optional, default true
- *   "maxResponseBytes": 65536         // optional positive integer, host cap
+ *   "maxResponseBytes": 65536,        // optional positive integer, host cap
+ *   "cookieJar": "account-a"          // optional; isolated named cookie jar
  * }
  * ```
  *
@@ -45,6 +46,12 @@ import java.util.Locale
  * The JS runtime JSON-serializes a plain JS request object and JSON-parses the
  * returned response string; it must never pass [PackHttpRequest] or
  * [PackHttpResponse] objects/streams to JS.
+ *
+ * `cookieJar` selects an isolated named cookie jar persisted as
+ * `cookies/<name>.json` below the pack's private cookie directory. Omitted or
+ * null keeps the default jar (`cookies.json`), whose behavior is unchanged;
+ * see [PackJsHttpJson.validateCookieJarName] for the name rules. Cookies never
+ * cross jars or packs, and redirects keep the request's jar.
  */
 data class PackJsHttpRequest(
     val method: String,
@@ -53,6 +60,7 @@ data class PackJsHttpRequest(
     val body: ByteArray? = null,
     val followRedirects: Boolean = true,
     val maxResponseBytes: Long? = null,
+    val cookieJar: String? = null,
 )
 
 data class PackJsHttpResponse(
@@ -68,6 +76,15 @@ object PackJsHttpJson {
     const val MAX_HTTP_JSON_CHARS: Int = 24_000_000
     const val MAX_REQUEST_BODY_BYTES: Long = 1_048_576L
     const val MAX_RESPONSE_BODY_BYTES: Long = 16_777_216L
+
+    /**
+     * Upper bound for a named cookie jar. Names are single path segments below
+     * the pack's `cookies/` directory, so they follow the [RelativePath]
+     * segment boundary tightened to this length. The default jar file
+     * `cookies.json` predates named jars; a jar literally named `cookies`
+     * would collide with it and is rejected.
+     */
+    const val MAX_COOKIE_JAR_NAME_CHARS: Int = 64
 
     private const val MAX_HEADER_COUNT = 128
     private const val MAX_HEADER_NAME_CHARS = 128
@@ -96,6 +113,7 @@ object PackJsHttpJson {
         if (maxResponseBytes != null && maxResponseBytes > MAX_RESPONSE_BODY_BYTES) {
             fail("$.maxResponseBytes", "maxResponseBytes exceeds host limit $MAX_RESPONSE_BODY_BYTES")
         }
+        val cookieJar = readOptionalCookieJarName(root, "cookieJar", "$")
         return PackJsHttpRequest(
             method = method,
             url = url,
@@ -103,6 +121,7 @@ object PackJsHttpJson {
             body = body,
             followRedirects = followRedirects,
             maxResponseBytes = maxResponseBytes,
+            cookieJar = cookieJar,
         )
     }
 
@@ -152,6 +171,11 @@ object PackJsHttpJson {
                 appendFieldName("maxResponseBytes")
                 append(request.maxResponseBytes)
             }
+            val cookieJar = request.cookieJar
+            if (cookieJar != null) {
+                append(',')
+                appendField("cookieJar", cookieJar)
+            }
             append('}')
         }
     }
@@ -194,6 +218,8 @@ object PackJsHttpJson {
         ) {
             fail("$.maxResponseBytes", "maxResponseBytes must be positive and within host limit")
         }
+        val cookieJar = request.cookieJar
+        if (cookieJar != null) validateCookieJarName(cookieJar, "$.cookieJar")
     }
 
     private fun validateResponse(response: PackJsHttpResponse) {
@@ -243,6 +269,17 @@ object PackJsHttpJson {
         val value = obj.entries[key] ?: return default
         if (value is JsonValue.Null) return default
         return (value as? JsonValue.Bool)?.value ?: fail("$path.$key", "must be a boolean")
+    }
+
+    private fun readOptionalCookieJarName(
+        obj: JsonValue.Obj,
+        key: String,
+        path: String,
+    ): String? {
+        val value = obj.entries[key] ?: return null
+        if (value is JsonValue.Null) return null
+        val text = (value as? JsonValue.Str)?.value ?: fail("$path.$key", "must be a string")
+        return validateCookieJarName(text, "$path.$key")
     }
 
     private fun readOptionalPositiveLong(
@@ -371,6 +408,37 @@ object PackJsHttpJson {
         if (rawPath != null && rawPath.any { it == '\r' || it == '\n' || it == '\u0000' }) {
             fail(path, "invalid URL")
         }
+    }
+
+    /**
+     * Validates a named cookie jar for both the JSON codec and the HTTP
+     * client implementation (DEX calls do not pass through the codec). Names
+     * reuse the [RelativePath] single-segment boundary (printable ASCII
+     * `[A-Za-z0-9._-]`, no separators, no leading/trailing dot or whitespace,
+     * so `.`/`..`/absolute/drive forms are impossible), tightened to
+     * [MAX_COOKIE_JAR_NAME_CHARS]. The name `cookies` is reserved because its
+     * file would collide with the legacy default jar `cookies.json`.
+     *
+     * Throws a typed [PackException] with INVALID_REQUEST; never truncates,
+     * normalizes or silently falls back.
+     */
+    fun validateCookieJarName(raw: String, path: String): String {
+        if (raw.isEmpty()) fail(path, "cookieJar name must not be empty")
+        if (raw.length > MAX_COOKIE_JAR_NAME_CHARS) {
+            fail(path, "cookieJar name exceeds $MAX_COOKIE_JAR_NAME_CHARS characters")
+        }
+        // RelativePath bounds charset/dots/whitespace but allows multi-segment
+        // paths; a jar name must be exactly one segment.
+        if (raw.contains('/')) {
+            fail(path, "cookieJar name must not contain path separators")
+        }
+        if (RelativePath.parse(raw) == null) {
+            fail(path, "cookieJar name must be one relative segment of [A-Za-z0-9._-]")
+        }
+        if (raw.lowercase(Locale.ROOT) == RESERVED_COOKIE_JAR_NAME) {
+            fail(path, "cookieJar name '$RESERVED_COOKIE_JAR_NAME' is reserved for the default jar")
+        }
+        return raw
     }
 
     private fun StringBuilder.appendField(name: String, value: String) {
@@ -508,6 +576,7 @@ object PackJsHttpJson {
         "bodyBase64",
         "followRedirects",
         "maxResponseBytes",
+        "cookieJar",
     )
     private val RESPONSE_FIELDS = setOf(
         "statusCode",
@@ -517,4 +586,5 @@ object PackJsHttpJson {
         "bodyBase64",
     )
     private val INTEGER = Regex("-?(?:0|[1-9][0-9]*)")
+    private const val RESERVED_COOKIE_JAR_NAME = "cookies"
 }

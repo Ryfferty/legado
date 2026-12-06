@@ -217,6 +217,63 @@ data class HookSpec(
     }
 }
 
+/**
+ * A declared recurring task. The host mirrors it into the existing automatic
+ * task list and invokes [command] with `PackCaller.Host` + `DirectCommand`
+ * when the schedule is due; a declaration never runs package code, the first
+ * due run loads the component lazily like any other command.
+ *
+ * [cron] uses the host's five-field cron dialect (minute hour day month
+ * weekday) — the same parser as the existing automatic tasks. The framework
+ * validates the field shape here; the concrete values are validated by the
+ * host when the task is materialized, and an unusable schedule is an explicit
+ * red card rather than a silently ignored task.
+ */
+data class TaskSpec(
+    val name: String,
+    val command: String,
+    val cron: String,
+    val description: String = "",
+) {
+    init {
+        require(isValidName(name)) { "invalid task name: '$name'" }
+        require(CommandSpec.isValidName(command)) { "invalid task command name: '$command'" }
+        require(isValidCron(cron)) { "invalid task cron: '$cron'" }
+        require(description.length <= 512) { "task description is too long" }
+    }
+
+    companion object {
+        /** Each declared task becomes one persisted schedule; bounded like hooks. */
+        const val MAX_PER_PACK: Int = 8
+        private const val MAX_CRON_CHARS = 64
+        private const val MAX_CRON_FIELD_CHARS = 16
+        private val NAME_FORMAT = Regex("[a-z][a-z0-9_-]{0,63}")
+        private val WHITESPACE = Regex("\\s+")
+
+        /**
+         * The token grammar accepted by the host cron parser: `*`, numbers,
+         * ranges, steps and comma lists, with no names or `?`. Field ranges
+         * and day/month semantics are validated by the host.
+         */
+        private val CRON_FIELD =
+            Regex("(?:\\*|\\d+(?:-\\d+)?)(?:/\\d+)?(?:,(?:\\*|\\d+(?:-\\d+)?)(?:/\\d+)?)*")
+
+        fun isValidName(name: String): Boolean =
+            name.length <= 64 && NAME_FORMAT.matches(name) &&
+                !name.endsWith("_") && !name.endsWith("-")
+
+        fun isValidCron(cron: String): Boolean {
+            val normalized = cron.trim()
+            if (normalized.isEmpty() || normalized.length > MAX_CRON_CHARS) return false
+            val fields = normalized.split(WHITESPACE)
+            if (fields.size != 5) return false
+            return fields.all {
+                it.length <= MAX_CRON_FIELD_CHARS && CRON_FIELD.matches(it)
+            }
+        }
+    }
+}
+
 /** MCP tool declaration. [isWrite] is only an authorization hint for the host. */
 data class ToolSpec(
     val name: String,
@@ -500,6 +557,8 @@ class PackManifest(
     ttsEngines: List<TtsEngineSpec> = emptyList(),
     ui: PackUi = PackUi.EMPTY,
     hooks: List<HookSpec> = emptyList(),
+    tasks: List<TaskSpec> = emptyList(),
+    val deviceProfile: PackDeviceProfile? = null,
 ) {
     val components: List<ComponentSpec> = immutableList(components)
     val commands: List<CommandSpec> = immutableList(commands)
@@ -509,6 +568,7 @@ class PackManifest(
     val selfTests: List<SelfTestSpec> = immutableList(selfTests)
     val ttsEngines: List<TtsEngineSpec> = immutableList(ttsEngines)
     val hooks: List<HookSpec> = immutableList(hooks)
+    val tasks: List<TaskSpec> = immutableList(tasks)
 
     /** Already immutable; kept as a plain property to match the section pattern. */
     val ui: PackUi = ui
@@ -567,6 +627,15 @@ class PackManifest(
         require(hooks.all { commandByName(it.command) != null }) {
             "every content hook must reference a declared command"
         }
+        require(tasks.size <= TaskSpec.MAX_PER_PACK) {
+            "a pack may declare at most ${TaskSpec.MAX_PER_PACK} scheduled tasks"
+        }
+        require(tasks.map { it.name }.toSet().size == tasks.size) {
+            "scheduled task names must be unique within a pack"
+        }
+        require(tasks.all { commandByName(it.command) != null }) {
+            "every scheduled task must reference a declared command"
+        }
         require(mcpTools.isEmpty() || PackCapability.MCP_TOOLS in capabilities) {
             "MCP tools require capability MCP_TOOLS"
         }
@@ -584,6 +653,9 @@ class PackManifest(
         }
         require(hooks.isEmpty() || PackCapability.CONTENT_HOOK in capabilities) {
             "content hooks require capability CONTENT_HOOK"
+        }
+        require(tasks.isEmpty() || PackCapability.SCHEDULER in capabilities) {
+            "scheduled tasks require capability SCHEDULER"
         }
         require(commands.none { it.sourceExported } || PackCapability.SOURCE_COMMANDS in capabilities) {
             "source-exported commands require capability SOURCE_COMMANDS"
@@ -628,6 +700,8 @@ class PackManifest(
         ttsEngines: List<TtsEngineSpec> = this.ttsEngines,
         ui: PackUi = this.ui,
         hooks: List<HookSpec> = this.hooks,
+        tasks: List<TaskSpec> = this.tasks,
+        deviceProfile: PackDeviceProfile? = this.deviceProfile,
     ): PackManifest = PackManifest(
         schemaVersion = schemaVersion,
         id = id,
@@ -647,6 +721,8 @@ class PackManifest(
         ttsEngines = ttsEngines,
         ui = ui,
         hooks = hooks,
+        tasks = tasks,
+        deviceProfile = deviceProfile,
     )
 
     override fun equals(other: Any?): Boolean =
@@ -668,7 +744,9 @@ class PackManifest(
             selfTests == other.selfTests &&
             ttsEngines == other.ttsEngines &&
             ui == other.ui &&
-            hooks == other.hooks
+            hooks == other.hooks &&
+            tasks == other.tasks &&
+            deviceProfile == other.deviceProfile
 
     override fun hashCode(): Int {
         var result = schemaVersion
@@ -689,6 +767,8 @@ class PackManifest(
         result = 31 * result + ttsEngines.hashCode()
         result = 31 * result + ui.hashCode()
         result = 31 * result + hooks.hashCode()
+        result = 31 * result + tasks.hashCode()
+        result = 31 * result + deviceProfile.hashCode()
         return result
     }
 

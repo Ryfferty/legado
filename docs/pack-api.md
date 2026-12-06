@@ -40,7 +40,9 @@ globalThis.__packExports = {
 | `kvPut` | `(key: string, value: string) → void` | |
 | `kvRemove` | `(key: string) → void` | |
 | `log` | `(level: string, message: string) → void` | 级别 `debug/info/warn/error`（与 native 侧 0–3 对应） |
+| `device` | 只读子对象 `device.get()`，见 §12.2 | **仅当 manifest 声明 `deviceProfile` 段时才存在**；未声明的包没有该成员 |
 | `http` | `(requestJson: string) → responseJson` | 见 §3；需网络声明 |
+| `cookieClear` | `(jarName?: string) → void` | 清空默认罐或命名罐（内存＋磁盘全清，写回空 `{"cookies":[]}`）；门与 `http` 完全一致（需 `HTTP` 能力且网络非 `none`）；`jarName` 规则见 §3 |
 | `cryptoDigest` | `(algorithm, dataBase64) → string` | 摘要，Base64 出 |
 | `cryptoHmac` | `(algorithm, keyBase64, dataBase64) → string` | HMAC |
 | `cryptoCipher` | `(spec, keyBase64, ivBase64?, dataBase64) → string` | 加解密 |
@@ -62,16 +64,20 @@ globalThis.__packExports = {
   "headers": {"X-Test": ["a","b"]},
   "bodyBase64": "AQID",
   "followRedirects": true,
-  "maxResponseBytes": 65536
+  "maxResponseBytes": 65536,
+  "cookieJar": "account-a"
 }
 ```
 
 - `method`：必填，大写 HTTP token；`url`：必填，绝对 http/https、有 host、禁 userinfo/fragment。
 - 请求头禁 `Host`、`Content-Length`、`Transfer-Encoding`（宿主控制）；头名/头值有格式与长度上限。
 - `bodyBase64` 为 RFC 4648 标准 Base64；省略/null 表示无 body。
+- `cookieJar`：可选字符串，选择**独立命名 Cookie 罐**（落盘 `cookies/<name>.json`）；省略/null＝默认罐（`cookies.json`），行为与旧版逐字节兼容。名称规则与 `RelativePath` 单段同款边界再收紧：非空、1..64 字符、字符集 `[A-Za-z0-9._-]`、禁首尾点/空白、禁路径分隔符与盘符形态、保留名 `cookies`（大小写不敏感，避免与默认罐文件 `cookies.json` 冲突）拒绝；命名罐每包上限 8 个（超出＝`IMPORT_LIMIT_EXCEEDED` 红牌；每罐沿用 256 条/512 KB 限额，先例＝`PackCookieJar` 限额）。不同罐串行/并发请求互不可读，手动重定向逐跳全程留在所属罐；`cookieClear` 只清指名罐。客户端关闭/修订失活后 execute 与 cookieClear 均 fail-closed。
 - 响应对象：`statusCode`(100–599)、`headers`、`finalUrl`、`contentLength`（可 null）、`bodyBase64`（可为空串）。
 - **非 2xx 仍是正常响应对象**；传输/策略/尺寸/取消失败抛类型化 `PackException`，绝不伪造 HTTP 状态。
 - 上限：HTTP JSON ≤24,000,000 字符；请求体 ≤1 MiB；响应体 ≤16 MiB；`maxResponseBytes` 不得超宿主上限。重定向逐跳按网络策略校验。
+- DEX 组件经 `PackContext.http` 直调：`PackHttpRequest.cookieJar` 字段同名同规则（实现在 `PackHttpClientImpl` 内自校验，不依赖 JSON 编解码），`PackHttpClient.cookieClear(jar)` 与 JS 侧语义一致。
+- 配套样例：`sample-packs/demo-account-pool/`（`demo-account-pool.zip`）用 `acct-a`/`acct-b` 两个命名罐做 A→B→A 轮换；设备测试 `Batch4SamplePackTriadDeviceTest` 通过 mock 服务逐请求证明罐间互不污染、默认罐独立、clear/卸载无残留。
 
 ## 4. DEX 组件入口
 
@@ -112,7 +118,15 @@ const pack_api_v1 *pack_get_api_v1(int32_t host_abi_version,
 - `invoke` 写入新分配的 UTF-8 JSON 缓冲；宿主先复制再调 `free_buffer`。负数状态时必须保持 `*out_json == NULL`、`*out_len == 0`。不得跨越 C 边界抛 C++ 异常。
 - `close` 仅在无任何 call/线程/引用时返回 `PACK_NATIVE_RELEASED(0)`；否则 `PACK_NATIVE_STILL_RESIDENT(1)`，宿主不得 `dlclose`。成功 close 后不得再调任何 ABI 符号。
 - 状态/错误码：`OPEN_OK=0`；`ERR_INVALID_ARGUMENT=-1`、`ERR_LOAD_FAILED=-2`、`ERR_CANCELLED=-3`、`ERR_TIMEOUT=-4`；call 状态 `ACTIVE=0/CANCELLED=1/TIMEOUT=2`。
-- 宿主侧 `pack_host_api_v1` 提供 `log(host, level 0–3, message UTF-8 非NUL结尾, length)`。
+- 宿主侧 `pack_host_api_v1` 提供 `log(host, level 0–3, message UTF-8 非NUL结尾, length)`；ABI 1 尾部追加的
+  `get_device_property(host, name, out_value, out_capacity, out_len)` 是 deviceProfile 属性注入回调（见 §12.2）：
+  仅包 manifest 声明 `deviceProfile` 段时指针非 NULL；`name` 为闭合键集（同 §12.2），返回
+  `OK(0)`＝复制了值并写 `*out_len`、`UNAVAILABLE(1)`＝未声明段或键不在白名单、`-1`＝参数非法、
+  `-2`＝缓冲不足（`*out_len` 给出所需大小）。**兼容契约**：新成员只在 `log` 之后尾部追加、`host.struct_size`
+  恒为当前 `sizeof`；老库（按旧更小 struct 编译）的 `host->struct_size >= sizeof(旧)` 检查照常通过、只读 `log`
+  不受影响；需要新字段的库自查 `struct_size` 不足时返回 NULL＝显式红牌，宿主按既有
+  「invalid native ABI 1 table/size; library remains resident」拒绝。`PACK_NATIVE_ABI_VERSION` 与 manifest
+  `abiVersion` 均保持 1。
 - 仅 `JNI_OnLoad` 的库**不是** ABI-1 包。
 - native 同为进程内可信代码，manifest 的 `abiVersion` 当前固定为 1。
 
@@ -265,12 +279,49 @@ manifest 的 `hooks[]`（见 `docs/pack-spec.md` §13）声明 hook 后，宿主
 - 失败语义：错误/超时/返回非法均为红牌——诊断进 AppLog 并向用户提示，**正文保留原文**，不静默降级、不把错误文本写进正文，也不影响后续包的 hook 继续执行。
 - 作用域：hook 只挂阅读链路（`ReadBook.processChapterContent`，朗读与资源刷新同链路）；章节缓存写回（`BookHelp.saveContent`/`saveText`）、导出、Web 正文、搜索文本与编辑正文不经过 hook，因此 hook 输出永不落盘，包停用/卸载后下一次加载即撤销。相应已知边界：阅读正文与搜索/替换预览/导出文本的口径可能不一致（见 `docs/pack-spec.md` §17）。
 
+## 12.1 定时任务命令契约（AutoTask 集成）
+
+manifest 的 `tasks[]`（见 `docs/pack-spec.md` §13.1）声明后，宿主把它投影成一条既有的 `AutoTaskRule`（id 为保留命名空间 `pack_task:<packId>:<taskName>`），由既有 `AutoTaskScheduler` 按 cron 调度。到期时 `PackTaskRunner` 以
+`PackCaller.Host` + `PackEntryPoint.DirectCommand(task.command)` 调 `PackManager.invokeBlocking`，入参固定为空字符串 `""`（`argJson = ""`）。
+
+- 执行门：包必须已安装；状态为 `ENABLED` 或 `BROKEN`（`BROKEN` 放行以自愈，与 `java.engineCall`/hook 一致）；声明 `SCHEDULER` 能力；当前 manifest 仍声明同名 task 且其 `command` 存在。`DISABLED` → `PACK_DISABLED`，`NEEDS_RESTART` → `NEEDS_RESTART`，任务/命令消失 → `COMMAND_NOT_FOUND`，均为显式红牌并写入该行 `lastError`/`lastLog`。
+- 返回：包命令的返回值作为任务结果文本存入 `lastResult`（≤500 字符）与 `lastLog`；不解析 `AutoTaskProtocol` 的 `notify`/`refreshToc` 动作。任务自身需要落盘的可核验结果请用包的 KV/日志原语（`PackContext`）写进包自己的存储。
+- 超时/配额：沿用包 worker 的默认 10s、硬上限 30s 与队列容量 1，与同包其他调用串行；超时是 `TIMEOUT` 红牌。
+- 首次调用才执行：导入/启用只生成投影行，不加载组件；首次到期才经 provider 懒加载。
+- 停用方式：设置 → 自动任务里的行内开关（只改 `enable`）；停用扩展包不删行（执行门拦截），卸载扩展包删除全部投影行。全局「运行自动任务」开关关闭时不会调度。
+- cron：与既有 `AutoTaskRule` 使用同一个 `CronSchedule` 解析与 `nextTimeAfter` 语义；语义非法（越界、步长 0、不存在的日期）会生成可见但停用的行并写 `[MANIFEST_INVALID]` 红牌，不会静默忽略。
+- 配套样例：`sample-packs/demo-task-tick/`（`cron: "* * * * *"`，命令 `run-tick` 写包 KV）。设备测试 `Batch4SamplePackTriadDeviceTest` 已在 emulator-5554（Android 16/API 36）实测 JobScheduler 真实触发、行停用后无新 tick、重新启用只执行一次；XML/logcat 证据见 `.zcode/b4-item19-device-xml/`。
+
+## 12.2 deviceProfile 读取契约（JS/DEX/native）
+
+manifest 的 `deviceProfile`（见 `docs/pack-spec.md` §13.2）声明后，三个运行时读**同一份生效值**：
+manifest 声明的字段＝覆盖值，未声明的白名单字段＝宿主真值（由 app 层注入 `Build`/`appCtx` 映射，框架模块不读 `Build`）。
+闭合键集（8 个）：`packageName`、`filesDir`、`dataDir`、`ro.product.model`、`ro.product.manufacturer`、
+`ro.product.brand`、`ro.build.version.release`、`ro.build.version.sdk`。
+
+- **JS**：`__packApi.device` 只读子对象（sealed，仅当 manifest 声明段时安装）：
+  - `device.get()`（无参）→ 全量快照纯对象（每次调用新建副本并 sealed，脚本改动不回写宿主视图），键为上述 8 个闭合名，值为字符串或 `null`（真值缺失且未覆盖）。
+  - `device.get(name)` → 单值字符串或 `null`；`name` 不在闭合键集＝`INVALID_REQUEST` 红牌（非静默 null）。
+  - 无 setter/删除函数；段未声明的包**没有** `device` 成员（`typeof __packApi.device === "undefined"`），读取该成员是普通 JS `undefined` 访问，不是框架错误。
+- **DEX**：`context.device`（`PackDeviceView?`，未声明段＝null，此时 `PackContext` 其余成员行为与旧版逐字节一致）：
+  - `context.device.get(name)` 严格版（闭合键外抛 `INVALID_REQUEST` `PackException`）；`getOrNull` 为 native/JNI 路径的非抛出版本。
+  - `context.device.applicationInfo()` 返回 Shadow 式 fake `android.content.pm.ApplicationInfo`（仅 `packageName`/`dataDir` 两个字段是 ApplicationInfo 真实字段，从生效值拷贝；`filesDir` 是 Context 级语义，请直接读 `context.device.filesDir`）。**该对象是给可信进程内代码的兼容数据载体，不是安全隔离，也不附属于任何 Context/PackageManager，不授予宿主能力**；不重定向真实存储（包真实文件仍经 `context.storage` 在自身 `data/` 目录）。
+- **native**：`pack_host_api_v1.get_device_property`（尾部追加，`struct_size` 兼容，返回码语义见 §5）。包未声明段时指针为 NULL（零新面）；键集同上；`UNAVAILABLE` 覆盖「键不在白名单」与「无值」两种情况。
+- 三处共同语义：值≤256 字符、非空白、无控制字符（manifest 侧校验，真值侧由宿主保证）；覆盖值只影响**声明包自身**观察到的宿主语义，不改变宿主、其他包或存量书源的任何值。
+- 配套样例：`sample-packs/demo-device-profile/`（覆盖 `packageName`/`filesDir`/model/sdk，未声明 brand/manufacturer/release/dataDir 透传）。设备测试 `Batch4SamplePackTriadDeviceTest` 已在 emulator-5554 实测覆盖值与真机透传；`applicationInfo()` 与 native 回调的设备端执行仍需批末统一门禁。
+
 ## 13. 未实现 / 未验证
 
 - 验证状态（2026-11-29 第 3 轮同步）：工作流统一门禁已执行并通过（debug 变体）——`app` JVM 单测 2251 用例 0 失败（2 skipped）、`modules:pack` debug JVM 单测 271 用例 0 失败（1 skipped）、连接设备测试 40 用例 0 失败、`lintAppDebug` 0 errors（1045 warnings）、debug APK 构建产物存在；结果文件见 `app/build/test-results/`、`app/build/outputs/androidTest-results/connected/debug/` 与 `app/build/reports/lint-results-appDebug.txt`。本文本次同步（第 3 轮）未另行运行 Gradle；release 变体单测/构建不在本次 P1 验证声明内。
 - §11 WebView 页分档网络隔离（`none`：`blockNetworkLoads` + `connect-src 'none'`；`patterns`/`open`：CSP `connect-src` 白名单，2026-11-29 P1 修复、2026-11-30 第 4 轮补白名单契约）的机制对照公开源码论证：Chromium `android_webview/browser/aw_content_browser_client.cc`（WS 拒绝仅由 BlockNetworkLoads 触发）、`android_webview/common/aw_features.cc`（`kWebViewBlockNetworkLoadsForWebSockets` 默认开启）、`android_webview/browser/aw_settings.cc` + `AwSettings.java`（设置存取）、Blink `modules/websockets/websocket_common.cc`（WS 建连前校验 connect-src）与 `dom_websocket.cc`（拒绝时异步派发 error）；官方 `WebSettings`/`WebViewClient`/`WebResourceResponse` 文档核实默认值与 file 拦截范围。注入算法经脱离 Gradle 的 Java 镜像 16 向量机械自检（插入位置/编码对齐/字节保真）；JVM 单测（`PackPageNetworkIsolationTest`）、契约断言（`PackUiMountsContractTest`）与设备级 PoC（`PackWebPageNetworkIsolationDeviceTest`：真实 activity + 真实导入的未声明 network 的 mock 包，断言 wss 被拒并触发 connect-src 违规）已落码，由工作流统一门禁执行。2026-11-29 第 1 轮门禁定向实跑：机制断言全部达预期（`blockNetworkLoads=true`、CSP meta 注入 `META_OK`、WS 未进入 OPEN 即被拒、wss 与 https 探测均触发 `securitypolicyviolation`），唯探测脚本误读事件上**不存在的** `directive` 属性（真机恒 `undefined`）导致断言失败——Blink `core/events/security_policy_violation_event.idl` 只定义 `violatedDirective`/`effectiveDirective`，`core/frame/csp/content_security_policy.cc` 对 connect 类违规把二者填为 `"connect-src"`；第 2 轮改读 `e.violatedDirective` 后，门禁复跑通过：`PackWebPageNetworkIsolationDeviceTest.webPageRefusesWebSocketUnderTheBothIsolationLayers`（第 4 轮拆分为 `webPageWithoutNetworkDeclarationRefusesWebSocket`）在连接设备套件（40 用例，0 失败）中通过，断言覆盖 `blockNetworkLoads=true`、宿主 CSP meta 注入 `META_OK`、wss 触发 `connect-src@wss://` 违规、WS 未进入 OPEN、fetch 被拒与包内 `rel.js` 正常加载；JVM 侧 `PackPageNetworkIsolationTest`（16 用例）与 `PackUiMountsContractTest`（6 用例）同批 0 失败。2026-11-30 第 4 轮（白名单 WS）：`PackPageNetworkIsolation.cspFor`（`none`/`patterns`/`open` → CSP）、`PackUiMounts.networkPolicy`（只认与渲染 ref 同一修订的 manifest，缺失/不一致 fail-closed 到 `none`）与主文档「CSP 响应头 + HTML meta」双通道已落码；设备断言升级为两个方向——未声明 network 仍 `blockNetworkLoads=true` 且 wss 被拒，声明白名单时 `blockNetworkLoads=false`，探测脚本刻意放在 `<head>` 之前，白名单外 wss 仍必须触发 connect-src 违规（证明响应头覆盖文档首字节），白名单内 wss 不得触发违规，两者均不进入 OPEN。**本轮按调度要求未运行 Gradle/JVM/设备测试**，新断言待统一门禁执行；第 1–3 轮门禁结果对应旧版「页面一律禁网」，不覆盖 `patterns`/`open` 路径。
 - §11 UI 挂载命令契约的界面侧实现（`PackUiMounts`、`PackPagesActivity`/`PackFormPageActivity`/`PackWebPageActivity`、发现页栏位、阅读菜单动态区及 JVM/设备测试文件）已落码，由工作流统一门禁执行；`ui.icons` 首图标渲染、导入期 512 KB 与显示前 512 px 校验已随本批实现（见 §11），表单页字段类型扩展仍属后续批次。2026-11-29 第 1 轮门禁定向实跑：`PackUiMountsUiTest` 六用例中五个通过，`exploreBarMountsOnAccessAndWithdrawsOnUninstall` 失败于 MainActivity 首启「设置本地密码」对话框抢走窗口焦点——Espresso 的 `RootViewPicker` 在多根时优先返回 dialog 根，`onView` 只在对话框窗口内查找，主窗口已挂载的栏位报 `NoMatchingViewException`（栏位挂载本身已通过直接视图轮询断言）。第 2 轮在测试夹具里归一首启状态（`privacyPolicyOk`/`versionCode`/`password` 置为已处理，tearDown 恢复原值），不改产品行为；门禁复跑通过：`PackUiMountsUiTest` 六用例全部通过（连接设备套件 40 用例 0 失败）。
 - §12 内容 hook 命令契约（`PackContentHook` 运行器、`ContentProcessor.getContent` 挂点、`ReadBook.processChapterContent` 接线及 JVM 测试文件）已落码，随工作流统一门禁执行：`PackContentHookTest`（10 用例）与 `ContentHookMountContractTest`（4 用例）均 0 失败；搜索/替换预览/导出/Web 正文不传 hook 的口径边界见 §12 末尾。
+- §12.1 定时任务命令契约（`PackTaskSync` 投影、`PackTaskRunner` 执行门与 `AutoTaskRunner` 接线）已落码；本轮只跑 JVM 定向自测（解析/投影/执行门）。设备验收：`sample-packs/demo-task-tick/` + `Batch4SamplePackTriadDeviceTest` 于 2026-12-05 在 emulator-5554（Android 16/API 36）实测 JobScheduler 真实触发、停用 70s 无新 tick、重新启用只 +1；全量门禁仍由批末统一执行。
+- §12.2 deviceProfile 读取契约（`api/PackDeviceProfile.kt`、`PackContext.device`、JS `device` 子对象、native `get_device_property` 尾部扩展与 `hello_native_smoke` 兼容用例、JVM header 契约测试）已落码；导入/更新确认与已装包详情的声明明示（`PackTextFormat`，en/zh，源码级接线契约测试 `PackDeviceProfileWiringContractTest`）亦已落码。设备验收：`sample-packs/demo-device-profile/` 已实测覆盖值与真机透传；`applicationInfo()` 数据载体与 native 回调的设备端执行、预编译老 ABI 样例库在扩展后宿主上的设备复载（归批四统一门禁）。
+- 批四项 19 三个示范包（`demo-account-pool`/`demo-device-profile`/`demo-task-tick`）由
+  `Batch4SamplePackTriadDeviceTest` 以生产 `prepareImport`/`commitImport`/`setEnabled`/`uninstall`
+  管线真实导入并验证：3 tests / 0 failures / 0 errors（emulator-5554，Android 16/API 36，2026-12-05）；
+  XML 与 logcat 见 `.zcode/b4-item19-device-xml/`。
 - `sample-packs/demo-source-tools/` 与 `sample-packs/demo-sources/` 本轮只做了本机 Node 语法/命令冒烟、JSON 解析与 ZIP 条目校验，**未在 App 内导入、搜索或阅读验收**；教程 `docs/pack-authoring.md` 记录了实际执行的命令与输出。
 - JS 沙箱的 Rhino 实装细节（`runtime/js/JsPackRuntimeProvider.kt`、`ContextPrimitives.kt`）与 DEX/native provider（`runtime/dex/`、`runtime/nativebridge/`）本轮只核对了契约层，未逐行复核。
 - `CRYPTO_UNSUPPORTED` 覆盖的算法集合、KV 键格式限制在 `primitives/PackCryptoImpl.kt`、`PackKeyValueStoreImpl.kt`，本文未展开；包作者勿假设超出本文列出的算法可用。

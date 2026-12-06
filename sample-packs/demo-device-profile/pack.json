@@ -1,0 +1,37 @@
+{
+    "schemaVersion": 1,
+    "id": "demo-device-profile",
+    "name": "设备档案示范（覆盖与透传）",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "packLib": ">=1.0.0 <2.0.0",
+    "description": "deviceProfile 示范：声明的 packageName/filesDir/属性被覆盖，未声明的 dataDir 与系统属性透传真机值；纯只读展示。",
+    "author": "Legado Pack Samples",
+    "capabilities": ["SELF_TEST", "LOG"],
+    "deviceProfile": {
+        "packageName": "io.example.device-profile",
+        "filesDir": "/data/local/tmp/demo-device-profile/files",
+        "properties": {
+            "ro.product.model": "Profiled Model X",
+            "ro.build.version.sdk": "33"
+        }
+    },
+    "components": [
+        { "id": "main", "type": "js", "entry": "main.js" }
+    ],
+    "commands": [
+        {
+            "name": "probe",
+            "component": "main",
+            "description": "返回 manifest 覆盖值（packageName/filesDir/model/sdk）与未声明字段的真机透传值。"
+        },
+        {
+            "name": "snapshot",
+            "component": "main",
+            "description": "返回 8 个闭合键的只读全量快照。"
+        }
+    ],
+    "selfTests": [
+        { "name": "probe-default", "command": "probe", "timeoutMs": 5000 }
+    ]
+}

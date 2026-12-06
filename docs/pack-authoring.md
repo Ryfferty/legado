@@ -10,6 +10,9 @@
 
 - 演示包：`sample-packs/demo-source-tools/`（纯离线 JS 包，含 `demo-source-tools.zip`）
 - 示范书源集：`sample-packs/demo-sources/`（JS 书源 / 规则书源 / RSS 源各一个）
+- 命名 Cookie 罐：`sample-packs/demo-account-pool/`（A→B→A 双账号轮换，`cookieJar`/`cookieClear`）
+- 设备档案：`sample-packs/demo-device-profile/`（`deviceProfile` 覆盖与真机透传）
+- 定时任务：`sample-packs/demo-task-tick/`（`tasks` + 既有自动任务调度器，每分钟真实触发）
 
 ---
 

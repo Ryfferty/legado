@@ -1798,6 +1798,7 @@
     <string name="auto_task_cron_invalid">Enter a valid five-field cron schedule</string>
     <string name="auto_task_batch_cron">Change schedule</string>
     <string name="auto_task_script_empty">Enter a JavaScript task</string>
+    <string name="auto_task_pack_task_managed">Declared by an extension pack: use the switch to stop it, or disable/uninstall the pack to remove it</string>
     <string name="auto_task_no_tasks">No automatic tasks</string>
     <string name="auto_task_no_log">This task has not produced a log yet</string>
     <string name="auto_task_log">Last run log</string>

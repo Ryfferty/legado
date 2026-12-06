@@ -17,6 +17,7 @@ import io.legado.app.databinding.ActivityAutoTaskBinding
 import io.legado.app.databinding.DialogEditTextBinding
 import io.legado.app.help.DirectLinkUpload
 import io.legado.app.help.SourceSharePassphrase
+import io.legado.app.help.pack.PackTaskId
 import io.legado.app.lib.dialogs.alert
 import io.legado.app.lib.dialogs.sourceSharePassphraseButton
 import io.legado.app.lib.theme.primaryColor
@@ -163,7 +164,13 @@ class AutoTaskActivity : BaseActivity<ActivityAutoTaskBinding>(), AutoTaskAdapte
     }
 
     private fun deleteSelection() {
-        val ids = adapter.selection.map { it.id }
+        val selected = adapter.selection.map { it.id }
+        // 扩展包声明的任务由 manifest 投影生成：删除会被下一次同步重建，
+        // 因此批量删除跳过它们并提示用行内开关停用。
+        val ids = selected.filterNot { PackTaskId.isPackTaskId(it) }
+        if (ids.size != selected.size) {
+            toastOnUi(R.string.auto_task_pack_task_managed)
+        }
         if (ids.isEmpty()) return
         alert(R.string.delete, R.string.sure_del) {
             yesButton {
@@ -246,6 +253,10 @@ class AutoTaskActivity : BaseActivity<ActivityAutoTaskBinding>(), AutoTaskAdapte
     }
 
     override fun edit(task: AutoTaskRule) {
+        if (PackTaskId.isPackTaskId(task.id)) {
+            toastOnUi(R.string.auto_task_pack_task_managed)
+            return
+        }
         startActivity(AutoTaskEditActivity.intent(this, task.id))
     }
 
@@ -255,7 +266,13 @@ class AutoTaskActivity : BaseActivity<ActivityAutoTaskBinding>(), AutoTaskAdapte
 
     override fun toggle(task: AutoTaskRule, enabled: Boolean) {
         lifecycleScope.launch(Dispatchers.IO) {
-            AutoTask.upsert(task.copy(enable = enabled), this@AutoTaskActivity)
+            if (PackTaskId.isPackTaskId(task.id)) {
+                // 投影行只改 enable 列，避免与包同步并发时用整行旧快照覆盖
+                // manifest 新声明的 name/cron/script。
+                AutoTask.updateEnabled(listOf(task.id), enabled, this@AutoTaskActivity)
+            } else {
+                AutoTask.upsert(task.copy(enable = enabled), this@AutoTaskActivity)
+            }
         }
     }
 
@@ -288,6 +305,10 @@ class AutoTaskActivity : BaseActivity<ActivityAutoTaskBinding>(), AutoTaskAdapte
     }
 
     override fun delete(task: AutoTaskRule) {
+        if (PackTaskId.isPackTaskId(task.id)) {
+            toastOnUi(R.string.auto_task_pack_task_managed)
+            return
+        }
         alert(R.string.delete) {
             setMessage(getString(R.string.auto_task_delete_confirm, task.name))
             yesButton {

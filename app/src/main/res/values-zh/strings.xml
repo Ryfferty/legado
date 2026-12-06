@@ -1681,6 +1681,7 @@
     <string name="auto_task_cron_invalid">请输入有效的五段 Cron 计划</string>
     <string name="auto_task_batch_cron">批量修改定时</string>
     <string name="auto_task_script_empty">请输入 JavaScript 任务脚本</string>
+    <string name="auto_task_pack_task_managed">该任务由扩展包声明：可用行内开关停用，停用或卸载扩展包后移除</string>
     <string name="auto_task_no_tasks">暂无定时任务</string>
     <string name="auto_task_no_log">该任务还没有执行日志</string>
     <string name="auto_task_log">最近执行日志</string>

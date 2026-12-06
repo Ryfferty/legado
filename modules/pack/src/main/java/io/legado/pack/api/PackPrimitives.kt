@@ -76,6 +76,12 @@ interface PackKeyValueStore {
  * Request passed to the pack's isolated HTTP client. [url] must be an absolute
  * http/https URL; implementations must reject other schemes, strip host-level
  * Cookie/Host overrides and check the pack network policy before connecting.
+ *
+ * [cookieJar] optionally selects an isolated named cookie jar
+ * (`cookies/<name>.json`); null keeps the default jar (`cookies.json`)
+ * unchanged. Implementations must validate the name with the same rules as
+ * [PackJsHttpJson.validateCookieJarName] before any jar is created, because
+ * DEX callers do not pass through the JSON codec.
  */
 data class PackHttpRequest(
     val method: String,
@@ -84,6 +90,7 @@ data class PackHttpRequest(
     val body: ByteArray? = null,
     val followRedirects: Boolean = true,
     val maxResponseBytes: Long? = null,
+    val cookieJar: String? = null,
 ) {
     init {
         require(method.isNotBlank()) { "HTTP method must not be blank" }
@@ -116,6 +123,16 @@ interface PackHttpResponse : AutoCloseable {
  */
 interface PackHttpClient {
     fun execute(request: PackHttpRequest, call: PackCallContext): PackHttpResponse
+
+    /**
+     * Clears the cookies of one jar: [jar] selects the named jar addressed by
+     * [PackHttpRequest.cookieJar]; null clears the default jar. Both the
+     * in-memory and the persisted state are emptied (the file is rewritten
+     * with an empty cookie list). Requires the same declared network policy
+     * as [execute]; a closed or inactive client fails closed instead of
+     * silently succeeding. Jars never cross packs.
+     */
+    fun cookieClear(jar: String?)
 }
 
 /**
@@ -176,4 +193,20 @@ interface PackContext {
     val logger: PackLogger
     val components: PackComponentInvoker
     val limits: PackResourceLimits
+
+    /**
+     * Effective device-profile view, present only when the manifest declared
+     * a `deviceProfile` section. Packs without the section see null and none
+     * of the three runtimes mounts a device surface, so their observable
+     * contract is byte-identical to the pre-deviceProfile build. Still no
+     * Android Context: DEX host-semantics wrapping goes through the view's
+     * fake [android.content.pm.ApplicationInfo] data carrier, which is a
+     * compatibility facade for trusted in-process code, not a sandbox.
+     *
+     * Default null keeps every existing implementation (including test
+     * fixtures) compiling and behaving exactly as before; production wiring
+     * overrides it in the manager's context assembly.
+     */
+    val device: PackDeviceView?
+        get() = null
 }

@@ -247,6 +247,19 @@ interface PackHostEnvironment {
     val frameworkPackLibVersion: PackLibVersion
     val defaultNativeLoadMode: NativeLoadMode
 
+    /**
+     * Real device facts behind `deviceProfile` passthrough. The framework
+     * module never reads `android.os.Build` or an Android Context: production
+     * wiring injects them from the app layer, and JVM tests inject fixtures
+     * so "undeclared = real device value" is provable without a device.
+     *
+     * The default returns [PackHostDeviceFacts.NOT_PROVIDED] so existing
+     * implementations keep compiling with unchanged behavior (every
+     * passthrough value stays null); production must override it.
+     */
+    val deviceFacts: PackHostDeviceFacts
+        get() = PackHostDeviceFacts.NOT_PROVIDED
+
     /** Must return null when a runtime kind is not installed/supported. */
     fun runtimeProvider(kind: ComponentKind): PackRuntimeProvider?
 }

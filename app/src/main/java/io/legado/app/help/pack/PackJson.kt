@@ -146,6 +146,16 @@ object PackJson {
                 })
             }
         }
+        putJsonArray("tasks") {
+            info.manifest.tasks.forEach { task ->
+                add(buildJsonObject {
+                    put("name", task.name)
+                    put("command", task.command)
+                    put("cron", task.cron)
+                    put("description", task.description)
+                })
+            }
+        }
     }
 
     fun tool(tool: ToolSpec, writeEnabled: Boolean? = null): JsonObject = buildJsonObject {

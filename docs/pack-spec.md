@@ -47,6 +47,8 @@
 | `ttsEngines` | 数组 | 否 | 需能力 `TTS`，见 §11 |
 | `ui` | 对象 | 否 | 需能力 `UI`，见 §12 |
 | `hooks` | 数组 | 否 | 需能力 `CONTENT_HOOK`，见 §13 |
+| `tasks` | 数组 | 否 | 需能力 `SCHEDULER`，见 §13.1 |
+| `deviceProfile` | 对象 | 否 | 无需能力，闭合字段集，见 §13.2 |
 
 JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字段、非约定类型、浮点数当整数、未知字段都是红牌错误 `MANIFEST_INVALID`。解析是纯函数：不执行 JS、不读 ZIP、不加载类、不碰文件系统。
 
@@ -62,7 +64,7 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 
 可选值（`PackCapability`，精确大写）：`KV`、`HTTP`、`CRYPTO`、`LOG`、`MCP_TOOLS`、`API_ROUTES`、`SOURCE_COMMANDS`、`SELF_TEST`、`TTS`、`UI`、`CONTENT_HOOK`、`SCHEDULER`。
 
-能力只是**声明**：不声明对应能力却使用对应功能（mcpTools/apiRoutes/selfTests/ttsEngines/ui/hooks/source 导出命令）在 manifest 校验阶段即被拒绝。能力与运行时配额由宿主执行层落实。
+能力只是**声明**：不声明对应能力却使用对应功能（mcpTools/apiRoutes/selfTests/ttsEngines/ui/hooks/tasks/source 导出命令）在 manifest 校验阶段即被拒绝。能力与运行时配额由宿主执行层落实。
 
 书源侧 `pack://` URL 路由（见 `docs/pack-api.md` §10）同样只调用声明了 `SOURCE_COMMANDS` 且 `source:true` 的命令，不新增能力值、不新增 manifest 字段。
 
@@ -209,11 +211,66 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 - 样例现状：`demo-source-tools` 演示包**未声明** `hooks`——hook 会对启用期间所有书籍的阅读正文生效，
   演示包刻意不启用；最小声明示例见 `docs/pack-authoring.md` §7.6。
 
+## 13.1 tasks（定时任务）
+
+`tasks` 数组把包声明的周期任务接入宿主**既有**自动任务（`AutoTaskScheduler`/`AutoTaskRunner`），
+不新增 jobId、不做常驻服务、不注册开机自启。
+
+| 字段 | 必填 | 约束 |
+| --- | --- | --- |
+| `name` | 是 | `[a-z][a-z0-9_-]{0,63}`，不以 `_`/`-` 结尾，包内唯一 |
+| `command` | 是 | 必须引用已声明命令；宿主以 `PackCaller.Host` + `DirectCommand` 直调，不需要 `source:true` |
+| `cron` | 是 | 五段 `分 时 日 月 周`；token 仅 `*`、数字、区间、步长与逗号列表；宿主用既有 `CronSchedule` 做语义校验（越界/步长 0/不存在的日期均非法） |
+| `description` | 否 | ≤512 |
+
+要点：
+
+- 声明 `tasks`（非空）必须同时声明能力 `SCHEDULER`，否则 manifest 校验即红牌；每包最多 8 个（`TaskSpec.MAX_PER_PACK`）。
+- 声明只是登记元数据：导入/启用只在宿主「自动任务」列表里生成一条投影行，**不执行包代码**；首次到期才由既有包调用机制懒加载组件（默认 10s、硬上限 30s、红牌与配额不变）。
+- 导入确认与升级确认都会明示任务清单（名称/周期/命令）与影响；宿主「运行自动任务」总开关关闭时不会调度。
+- 设置中可见、可停：每条任务在「自动任务」列表里有开关；停用扩展包不删除投影行（保留 `lastRunAt` 与日志），由执行门在到期时按 `PACK_DISABLED`/`NEEDS_RESTART` 红牌拦截；卸载扩展包删除全部投影行。
+- 错过不补偿：沿用既有 `AutoTaskSchedulePolicy` 的到期语义——错过多期最多只跑一次，不回放多次、不额外补偿。
+- 宿主无法调度解析的 cron（例如 `*/0 * * * *` 或 `0 0 31 2 *`）会生成一条**可见但已停用**的行并写入 `[MANIFEST_INVALID]` 红牌日志，不会被静默忽略；包修复 cron 后该行保持停用，需用户在列表里重新打开。
+- `tasks` 不进入 `PackPermissionSet.digest()`（升 v3 会让所有存量授权失效）；可见性由已在摘要内的 `SCHEDULER` 能力与导入确认明示兜底。
+- 无包/无 `tasks` 时宿主不生成任何行、不产生额外调度，与原版一致。
+- 配套样例：`sample-packs/demo-task-tick/`（cron `* * * * *`）。设备测试
+  `Batch4SamplePackTriadDeviceTest` 在 emulator-5554（Android 16/API 36）实测 JobScheduler 真实触发、
+  停用后不再触发、重新启用只执行一次（错过不补偿）；详见 `sample-packs/demo-task-tick/README.md`。
+
+## 13.2 deviceProfile（设备档案）
+
+`deviceProfile` 对象声明一组**闭合**的宿主语义覆盖值：声明的字段可覆盖，未声明字段透传真机。
+三个运行时读同一份生效值（`api/PackDeviceProfile.kt`）：JS 只读 `__packApi.device.get()`；DEX 经 `PackContext.device`
+（含 Shadow 式 fake `ApplicationInfo` 数据载体）；native 经 `pack_api_v1` host API 尾部追加的
+`get_device_property` 回调（`struct_size` 兼容扩展，见 `docs/pack-api.md` §5/§12.2）。
+
+| 字段 | 必填 | 约束 |
+| --- | --- | --- |
+| `packageName` | 否 | 非空白、≤256、无控制字符；纯展示值，不做包名格式/指向性校验 |
+| `filesDir` | 否 | 同上；**不**重定向真实存储（包真实文件仍在自身 `data/` 目录） |
+| `dataDir` | 否 | 同上 |
+| `properties` | 否 | 键限闭合白名单：`ro.product.model`、`ro.product.manufacturer`、`ro.product.brand`、`ro.build.version.release`、`ro.build.version.sdk`；值同上 |
+
+要点：
+
+- **段存在才挂载**：未声明 `deviceProfile` 的包零新增面——JS 没有 `device` 成员、`PackContext.device` 为 null、
+  native host API 的属性回调指针为 NULL；旧 manifest 的解析结果与 canonical 编码字节不变。段存在但为空对象 `{}` 也挂载（全部透传真机）。
+- 值只回流到**声明包自身**的代码，不改变宿主、其他包或存量书源观察到的任何值；不是权限、不进 `PackPermissionSet.digest()`
+  （`pack-permissions/v2` 不动，存量授权不失效），无新独立能力项。
+- 真值由宿主 app 层注入（`AndroidPackHostEnvironment`：`Build.MODEL` 等映射五键 + `appCtx` 包名/目录）；框架模块不读 `Build`，
+  JVM 测试用 fixture 真值证明「未声明字段透传真机」。
+- 未知字段/未知属性键/空白、超长、含控制字符的值＝`MANIFEST_INVALID` 红牌；导入确认与升级确认明示 deviceProfile 声明与覆盖值。
+- DEX/native 是进程内可信代码：fake `ApplicationInfo` 是兼容性数据载体，**不是安全隔离**；JS 仍走 Rhino 沙箱。
+- 单文件 JS 包不支持 `deviceProfile`（同 `ui` 的先例，`@deviceProfile` 头键按未知键拒绝），需要时请用 ZIP 包。
+- 配套样例：`sample-packs/demo-device-profile/`（覆盖 `packageName`/`filesDir`/model/sdk，透传
+  `brand`/`manufacturer`/`release`/`dataDir`）。设备测试 `Batch4SamplePackTriadDeviceTest` 已在
+  emulator-5554 同时验证覆盖值与未声明真机透传。
+
 ## 14. 单文件 JS 包头
 
-头键（`// @key value`，未知键拒绝）：`id`、`name`、`version`、`versionCode`、`packLib`、`description`、`author`、`capability`（可重复）、`network`（`none` | `patterns:<逗号列表>` | `open` | `open:<reason>`）、`command`（可重复：`<name> [source]`，自动绑定组件 `main`）、`mcpTool`（可重复：`<name> <command> [write|read] [schema-json]`）、`apiRoute`（可重复：`<name> <GET|POST> <command> [write]`）、`selfTest`（可重复：`<name> <command> [timeoutMs]`）、`ttsEngine`（可重复：`<name> <command> [description]`）、`contentHook`（可重复：`<name> <command> [description]`，语义同 §13 的 `hooks` 条目）。
+头键（`// @key value`，未知键拒绝）：`id`、`name`、`version`、`versionCode`、`packLib`、`description`、`author`、`capability`（可重复）、`network`（`none` | `patterns:<逗号列表>` | `open` | `open:<reason>`）、`command`（可重复：`<name> [source]`，自动绑定组件 `main`）、`mcpTool`（可重复：`<name> <command> [write|read] [schema-json]`）、`apiRoute`（可重复：`<name> <GET|POST> <command> [write]`）、`selfTest`（可重复：`<name> <command> [timeoutMs]`）、`ttsEngine`（可重复：`<name> <command> [description]`）、`contentHook`（可重复：`<name> <command> [description]`，语义同 §13 的 `hooks` 条目）、`task`（可重复：`<name> <command> <cron>`，cron 为五段且不能带描述，语义同 §13.1）。
 
-**不支持 `ui`**：单文件包没有可引用的图标/页面文件，`@ui` 头键会被当作未知键拒绝（与 DEX/native 同样不可表示）；需要 UI 挂载请使用 ZIP 包格式。
+**不支持 `ui`**：单文件包没有可引用的图标/页面文件，`@ui` 头键会被当作未知键拒绝（与 DEX/native 同样不可表示）；需要 UI 挂载请使用 ZIP 包格式。同样**不支持 `deviceProfile`**（`@deviceProfile` 头键按未知键拒绝；需要设备档案请用 ZIP 包，见 §13.2）。
 
 头之后必须是非空 JS 正文（导入器存为 `main.js`）。
 
@@ -230,7 +287,8 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
     code/<revision>/    # 只读代码目录，revision 为内容 SHA-256
     data/  kv/  logs/  cookies/  opt/
   ```
-- 每包文件、KV、cookie、日志、HTTP 客户端互相隔离；卸载撤销注册并输出残留报告（`UninstallReport`：`residualPaths`、`loadedCodeStillResident`、`needsRestart`、`clean`）。
+  `cookies/` 内是 `cookies.json`（默认罐）＋ 命名罐 `cookies/<jarName>.json`（每包 ≤8 个；`jarName` 规则与 HTTP 原语 `cookieJar` 参数一致，见 `docs/pack-api.md` §3；每罐沿用 `PackCookieJar` 的 256 条/512 KB 限额）。配套样例：`sample-packs/demo-account-pool/`（A→B→A 双账号轮换，默认罐与两个命名罐三向互不污染，clear/卸载无残留）。
+- 每包文件、KV、cookie（含全部命名罐，罐间互不可读、不串线）、日志、HTTP 客户端互相隔离；卸载撤销注册并随整包目录删除全部罐文件，输出残留报告（`UninstallReport`：`residualPaths`、`loadedCodeStillResident`、`needsRestart`、`clean`）。
 
 ## 16. 最佳实践（建议，非强制）
 
@@ -248,6 +306,12 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 - `ui` **界面侧已落码**（随工作流统一门禁执行并通过）：阅读菜单动态区（内置项与用户配置不动，`ui.buttons` 追加显示）、发现页栏位（`ui.bars`，快照版本驱动重建）、设置 → 其它设置 → 「扩展页面」入口（`ui.pages` 列表）与页面两模板（表单自描述渲染/包内 WebView 页，外网与越界资源一律空响应拦截，页面网络按包 `network` 分档：`none` 网络层全禁 + `connect-src 'none'`，`patterns` 只放行声明域的 connect 类（WS 白名单），`open` 需显式确认后放行 connect 类——2026-11-29 P1 修复，2026-11-30 第 4 轮补白名单契约，机制与验证状态见 `docs/pack-api.md` §13）、扩展包管理列表行图标（`ui.icons` 第一个图标，显示前完成像素尺寸校验，超限/缺失/不可解码红牌呈现）；点击/取数经 `PackRef` 绑定的 `DirectCommand` + `PackCaller.Host` 准入，界面保存渲染时 ref 并在交互时校验，陈旧引用不重定向到新 revision。协议细节见 `docs/pack-api.md` §11。剩余：导入确认对话框展示 UI 声明未实现。旧宿主（不含 `ui` 支持的构建）导入含 `ui` 的包会以未知字段红牌拒绝，不会静默丢段。
 - `ttsEngines`（§11）**框架侧与应用侧均已实现**：manifest 解析/校验/canonical 编码、朗读引擎选择值 `pack:<packId>:<engineName>`、专用 `PackReadAloudService`（宿主直调 `DirectCommand` → 音频落缓存临时文件 → ExoPlayer）、失败红牌与系统 TTS 防误入，并附 JVM 单测（解析/拒绝/单文件头/不可变/编码往返/选择值/响应格式）；相关 JVM 单测随工作流统一门禁执行并通过（`PackTtsEnginesTest` 7 用例、`PackTtsSelectionDispatchTest` 4 用例，0 失败）。仍有限制：JS 包只能用 `audioBase64`（受 1 MiB JSON 上限约束），长段需按句切分；未提供 `sample-packs/hello-tts` 示例，界面行也未展示引擎 `description`。
 - `hooks`（§13）**框架侧与应用侧均已落码**（随工作流统一门禁执行并通过）：manifest 解析/校验/能力门、`name:command` 进权限 digest、canonical 编码往返、`PackContentHook` 运行器（`manager.list()` 快照筛选 + `DirectCommand` 阻塞调用、默认 10s 超时、红牌失败保留原文）、`ContentProcessor.getContent` 可选 `contentHook` 参数挂点与 `ReadBook.processChapterContent` 接线，并附 JVM 单测（解析/能力门/上限/digest/编码往返/运行器顺序与失败语义/源契约；`PackContentHookTest` 10 用例、`ContentHookMountContractTest` 4 用例，0 失败）。已知边界：搜索文本、替换预览、导出、Web 正文与编辑正文**不经过** hook（阅读与搜索/预览的文本口径可能不一致，锚点失配需重新定位）；包启停/卸载后已排版的 `TextChapter` 不自动回滚，需重新加载章节；导入确认对话框暂无 hook 专属分区（声明经权限 digest 与能力 diff 变化触发重新确认）。
+- `tasks`（§13.1）**框架侧与应用侧已落码**（本轮波一实现，JVM 定向自测见回合报告）：manifest 解析/校验/能力门/canonical 编码往返、`PackTaskSync` 投影（保留命名空间 `pack_task:<packId>:<taskName>`、停用/手改 cron 保留、卸载删行）、`PackTaskRunner`（Host + `DirectCommand`、包状态/能力执行门、超时与红牌沿用包 worker）与 `AutoTaskRunner` 接线。设备验收：`sample-packs/demo-task-tick/` + `Batch4SamplePackTriadDeviceTest` 于 2026-12-05 在 emulator-5554（Android 16/API 36）实测 JobScheduler 真实触发、停用 70s 无新 tick、重新启用只 +1；全量门禁仍由批末统一执行。
+- `deviceProfile`（§13.2）**框架侧已落码**（本轮波一·项 17 实现，JVM 定向自测见回合报告）：manifest 解析/闭合字段校验/canonical 编码往返（段存在才挂载、空对象合法）、`PackContext.device` 生效视图（覆盖优先、未声明白名单键透传真值，真值经 `PackHostEnvironment.deviceFacts` 由 app 层注入）、JS `__packApi.device.get()` 只读子对象、native `pack_host_api_v1` 尾部追加 `get_device_property` 回调（ABI 版本仍为 1，老库可加载/新库自查 `struct_size` 不足给红牌，`hello_native_smoke` 增补兼容用例、JVM header 契约测试与老样例库设备复载证据归批四统一门禁）、导入/更新确认与已装包详情的 deviceProfile 声明明示（`PackTextFormat`，en/zh 字符串，源码级接线契约测试 `PackDeviceProfileWiringContractTest`）。设备验收：`sample-packs/demo-device-profile/` + `Batch4SamplePackTriadDeviceTest` 已实测覆盖值与真机透传；`applicationInfo()` 数据载体与 native 回调的设备端执行仍归批四统一门禁。
+- 批四项 19 三个示范包（`demo-account-pool`/`demo-device-profile`/`demo-task-tick`）的设备测试
+  `Batch4SamplePackTriadDeviceTest` 于 2026-12-05 在 emulator-5554（Android 16/API 36）以生产
+  `prepareImport`/`commitImport`/`setEnabled`/`uninstall` 管线导入并执行，3 tests / 0 failures / 0 errors；
+  证据（XML + logcat）见 `.zcode/b4-item19-device-xml/`。本文件未重新跑全量 connected/JVM/Lint/APK。
 - `modules/pack` 的 Rhino/OkHttp/JNI/NDK 构建依赖按交接文档仍未统一核对；`hello-dex`/`hello-native` 的 zip 已随仓库提供，本批未重新编译或设备复验。
 - `sample-packs/demo-source-tools/` 与 `sample-packs/demo-sources/` 本批只做了本机 Node 语法/命令冒烟、JSON 解析与 ZIP 条目校验，**未在 App 内导入、搜索或阅读验收**；书源规则/评论协议字段的最终行为以构建后的宿主为准。教程 `docs/pack-authoring.md` 记录了实际执行的命令与输出。
 - 网络配额、worker 数、日志 100MB 落盘上限等执行层机制的实现细节在 `manager/`、`primitives/`、`diagnostics/`，本文未逐一复核，规范只固化 manifest 层契约。
