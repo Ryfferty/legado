@@ -19,6 +19,7 @@ import io.legado.pack.api.PackState
 import io.legado.pack.api.TaskSpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -69,7 +70,6 @@ object PackTaskRunner {
                 error,
             )
         }
-        currentCoroutineContext().ensureActive()
         val finishedAt = System.currentTimeMillis()
         return if (outcome.success) {
             val resultText = outcome.text?.take(MAX_RESULT_CHARS)
@@ -80,8 +80,9 @@ object PackTaskRunner {
                 resultText,
             )
             if (persist) {
-                AutoTask.updateRunState(task.id, finishedAt, resultText, null, log)
+                persistCompletedRunState(task, finishedAt, resultText, null, log)
             }
+            currentCoroutineContext().ensureActive()
             report("AutoTask[${task.id}] ${task.name} completed", null)
             trace(task, "Task completed", 1000)
             AutoTaskRunner.Result(true, resultText, log = log)
@@ -95,12 +96,33 @@ object PackTaskRunner {
                 outcome.cause?.stackTraceStr,
             )
             if (persist) {
-                AutoTask.updateRunState(task.id, finishedAt, null, message, log)
+                persistCompletedRunState(task, finishedAt, null, message, log)
             }
+            currentCoroutineContext().ensureActive()
             report("AutoTask[${task.id}] ${task.name} failed: $message", outcome.cause)
             trace(task, message, -1)
             AutoTaskRunner.Result(false, error = message, log = log)
         }
+    }
+
+    /**
+     * 命令已经执行完成（包侧效果已发生）后，运行状态必须落库。执行协程可能在
+     * invoke 返回之后被取消：`AutoTaskScheduler.refresh` 会取消「已在
+     * JobScheduler 侧启动、但 `markRunning` 尚未在主线程落地」的同 id 作业
+     * （内存 runningJobIds 集合滞后于 JobScheduler 的 START），旧实现在此处
+     * 直接抛取消，`lastRunAt`/`lastResult`/`lastError` 永不写入——效果已发生
+     * 而任务行显示“从未运行”，下一轮到期还会按 FIRST_RUN_GRACE 立即重算造成
+     * 同周期重复执行。用 NonCancellable 保证已完成执行的记录不被取消打断，
+     * 落库之后再让取消照常传播。
+     */
+    private suspend fun persistCompletedRunState(
+        task: AutoTaskRule,
+        finishedAt: Long,
+        resultText: String?,
+        lastError: String?,
+        log: String,
+    ) = withContext(NonCancellable) {
+        AutoTask.updateRunState(task.id, finishedAt, resultText, lastError, log)
     }
 
     private suspend fun execute(identity: PackTaskIdentity): Outcome {
