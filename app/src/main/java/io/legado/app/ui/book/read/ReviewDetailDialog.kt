@@ -7,6 +7,7 @@ import android.graphics.drawable.ShapeDrawable
 import android.os.Bundle
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.method.LinkMovementMethod
 import android.text.style.ForegroundColorSpan
 import android.util.Size
 import android.view.Gravity
@@ -45,6 +46,7 @@ import io.legado.app.help.glide.OkHttpModelLoader
 import io.legado.app.model.ReadBook
 import io.legado.app.model.analyzeRule.AnalyzeUrl
 import io.legado.app.model.analyzeRule.AnalyzeUrl.Companion.getMediaItem
+import io.legado.app.model.analyzeRule.ReviewRichText
 import io.legado.app.model.analyzeRule.ReviewRuleParser
 import io.legado.app.model.analyzeRule.ReviewRuleParser.DetailItem as ReviewDetailItem
 import io.legado.app.model.jsSource.JsSourceReview
@@ -774,6 +776,8 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
         val replyToName: String?,
         val badges: List<String>,
         val content: String?,
+        // null＝纯文本；"html"＝已净化 HTML
+        val contentFormat: String? = null,
         val imageUrl: String?,
         val audioUrl: String?,
         val time: String?,
@@ -849,6 +853,7 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
         replyToName = replyToName,
         badges = badges,
         content = content,
+        contentFormat = contentFormat,
         imageUrl = imageUrl,
         audioUrl = audioUrl,
         time = time,
@@ -916,6 +921,7 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
                 binding.ivMedia.gone()
                 binding.tvAudio.gone()
                 binding.tvContent.visible()
+                binding.tvContent.movementMethod = null
                 binding.tvContent.text = if (item.isLoading) {
                     context.getString(R.string.loading)
                 } else {
@@ -966,10 +972,18 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
             binding.tvName.text = item.name.orEmpty()
             binding.tvName.visibility = if (item.name.isNullOrBlank()) View.GONE else View.VISIBLE
             binding.tvName.setTextColor(primaryColor)
+            binding.tvContent.movementMethod = null
+            val richContent = item.contentFormat == ReviewRichText.FORMAT_HTML &&
+                    !item.content.isNullOrBlank()
             if (item.isReply) {
                 val content = item.content.orEmpty().trim()
                 val replyToName = item.replyToName.orEmpty().trim()
                 binding.tvContent.text = when {
+                    richContent -> ReviewRichTextSpan.buildReplyContent(
+                        content,
+                        replyToName,
+                        secondaryColor
+                    )
                     content.isEmpty() || replyToName.isEmpty() -> content
                     else -> SpannableStringBuilder().apply {
                         val prefix = "回复 $replyToName："
@@ -984,7 +998,14 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
                     }
                 }
             } else {
-                binding.tvContent.text = item.content.orEmpty()
+                binding.tvContent.text = if (richContent) {
+                    ReviewRichTextSpan.buildContent(item.content.orEmpty())
+                } else {
+                    item.content.orEmpty()
+                }
+            }
+            if (richContent) {
+                binding.tvContent.movementMethod = LinkMovementMethod.getInstance()
             }
             val hasText = binding.tvContent.text?.isNotBlank() == true
             binding.tvContent.visibility = if (hasText) View.VISIBLE else View.GONE

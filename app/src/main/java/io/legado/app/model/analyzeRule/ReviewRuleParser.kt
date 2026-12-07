@@ -39,6 +39,8 @@ internal object ReviewRuleParser {
         val replyToName: String?,
         val badges: List<String>,
         val content: String?,
+        // null＝纯文本；"html"＝已净化 HTML（ReviewRichText.sanitize 的输出）
+        val contentFormat: String? = null,
         val imageUrl: String?,
         val audioUrl: String?,
         val time: String?,
@@ -271,6 +273,7 @@ internal object ReviewRuleParser {
             replyToName = protocol?.replyToName,
             badges = badges,
             content = content,
+            contentFormat = protocol?.contentFormat,
             imageUrl = protocol?.imageUrl,
             audioUrl = protocol?.audioUrl,
             time = protocol?.time,
@@ -315,6 +318,8 @@ internal object ReviewRuleParser {
 
     internal data class ContentProtocol(
         val text: String?,
+        // null＝纯文本；"html"＝text 已净化
+        val contentFormat: String?,
         val replyToName: String?,
         val imageUrl: String?,
         val audioUrl: String?,
@@ -328,6 +333,7 @@ internal object ReviewRuleParser {
         if (!value.startsWith("{") || !value.endsWith("}")) return null
         val content = GSON.fromJsonObject<Map<String, Any?>>(value).getOrNull() ?: return null
         val text = content.stringValue("text")
+        val htmlDeclared = text != null && ReviewRichText.isHtmlFormat(content["format"])
         val replyToName = content.stringValue("replyToName")
         val image = content.stringValue("img")
         val audio = content.stringValue("audio")
@@ -340,7 +346,8 @@ internal object ReviewRuleParser {
             return null
         }
         return ContentProtocol(
-            text = text,
+            text = if (htmlDeclared) ReviewRichText.sanitize(text!!) else text,
+            contentFormat = if (htmlDeclared) ReviewRichText.FORMAT_HTML else null,
             replyToName = replyToName,
             imageUrl = image?.let { NetworkUtils.getAbsoluteURL(baseUrl, it) },
             audioUrl = audio?.let { NetworkUtils.getAbsoluteURL(baseUrl, it) },

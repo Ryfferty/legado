@@ -174,6 +174,7 @@ internal object JsSourceReview {
                 .flatMap { ReviewRuleParser.splitBadgeValue(it) }
                 .distinct(),
             content = content,
+            contentFormat = protocol?.contentFormat,
             imageUrl = protocol?.imageUrl,
             audioUrl = protocol?.audioUrl,
             time = protocol?.time,

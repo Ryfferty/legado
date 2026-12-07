@@ -34,6 +34,7 @@ declare module 'vue' {
     PopCatalog: typeof import('./components/PopCatalog.vue')['default']
     ReadSettings: typeof import('./components/ReadSettings.vue')['default']
     ReviewDialog: typeof import('./components/ReviewDialog.vue')['default']
+    ReviewRichText: typeof import('./components/ReviewRichText.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
     SourceCheckControls: typeof import('./components/SourceCheckControls.vue')['default']

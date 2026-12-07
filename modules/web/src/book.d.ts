@@ -122,6 +122,8 @@ export type ReviewItem = {
   replyToName?: string | null
   badges?: string[]
   content?: string | null
+  // null＝纯文本；'html'＝已净化 HTML（服务端解析层 jsoup 净化后的规范化串）
+  contentFormat?: string | null
   imageUrl?: string | null
   audioUrl?: string | null
   time?: string | null

@@ -69,7 +69,12 @@
             </div>
           </header>
 
-          <p v-if="item.content" class="review-content">{{ item.content }}</p>
+          <p v-if="item.content" class="review-content">
+            <ReviewRichText
+              :content="item.content"
+              :content-format="item.contentFormat"
+            />
+          </p>
           <img
             v-if="item.imageUrl"
             class="review-image"
@@ -115,7 +120,11 @@
                   </template>
                 </header>
                 <p v-if="reply.content" class="review-content">
-                  <span v-if="reply.replyToName" class="reply-target">回复 {{ reply.replyToName }}：</span>{{ reply.content }}
+                  <span v-if="reply.replyToName" class="reply-target">回复 {{ reply.replyToName }}：</span>
+                  <ReviewRichText
+                    :content="reply.content"
+                    :content-format="reply.contentFormat"
+                  />
                 </p>
                 <img
                   v-if="reply.imageUrl"
@@ -199,6 +208,7 @@
 <script setup lang="ts">
 import API from '@api'
 import type { ReviewItem, ReviewTarget } from '@/book'
+import ReviewRichText from '@/components/ReviewRichText.vue'
 import {
   ArrowDown,
   ChatDotRound,
