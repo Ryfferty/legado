@@ -175,6 +175,71 @@ class JsSourceReviewTest {
     }
 
     @Test
+    fun `detail object content carries html format after sanitization`() = runBlocking {
+        val source = source(
+            """
+            function getReviewSummary() { return []; }
+            function getReviewDetail() {
+                return { items: [{
+                    id: "c1",
+                    name: "用户",
+                    content: {
+                        text: "<b>富文本</b><script>bad()</script><a href='javascript:x'>链接</a>",
+                        format: "html"
+                    },
+                    replies: [{
+                        id: "r1",
+                        name: "回复者",
+                        content: { text: "<i>回复富文本</i>", format: "html", replyToName: "用户" }
+                    }, {
+                        id: "r2",
+                        name: "普通",
+                        content: "普通回复 <b>字面</b>"
+                    }]
+                }] };
+            }
+            """.trimIndent(),
+        )
+
+        val item = JsSourceReview.getReviewDetailAwait(
+            source, book, chapter, 1, "", 1,
+        )!!.items.single()
+
+        assertEquals("<b>富文本</b><a>链接</a>", item.content)
+        assertEquals("html", item.contentFormat)
+        val htmlReply = item.replies[0]
+        assertEquals("<i>回复富文本</i>", htmlReply.content)
+        assertEquals("html", htmlReply.contentFormat)
+        assertEquals("用户", htmlReply.replyToName)
+        val plainReply = item.replies[1]
+        assertEquals("普通回复 <b>字面</b>", plainReply.content)
+        assertEquals(null, plainReply.contentFormat)
+    }
+
+    @Test
+    fun `detail string content with markup stays plain without format`() = runBlocking {
+        val source = source(
+            """
+            function getReviewSummary() { return []; }
+            function getReviewDetail() {
+                return { items: [{
+                    id: "c1",
+                    content: "<b>looks like html</b> &lt;literal&gt;"
+                }] };
+            }
+            """.trimIndent(),
+        )
+
+        val item = JsSourceReview.getReviewDetailAwait(
+            source, book, chapter, 1, "", 1,
+        )!!.items.single()
+
+        // JS 字符串 content 且无 format 声明：字面纯文本，零改动
+        assertEquals("<b>looks like html</b> &lt;literal&gt;", item.content)
+        assertEquals(null, item.contentFormat)
+    }
+
+    @Test
     fun `detail flattens recursive replies for the native dialog`() = runBlocking {
         val source = source(
             """

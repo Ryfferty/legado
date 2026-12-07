@@ -302,9 +302,19 @@ class Batch4SamplePackTriadDeviceTest {
             val ticksNow = statusAfterFirst.getInt("ticks")
             assertTrue("包 KV ticks 应持续递增", ticksNow >= firstTicks)
             assertFalse(statusAfterFirst.isNull("lastTickAt"))
-            val rowAfterFirst = AutoTask.get(taskRowId)
-            assertNotNull(rowAfterFirst)
-            assertTrue("任务行应记录 lastRunAt", rowAfterFirst!!.lastRunAt > 0L)
+            // 行状态与包 KV 不是同一提交点：PackTaskRunner.run 在 execute()（包
+            // worker 串行执行 run-tick、先写包 KV ticks/lastTickAt）返回之后，才
+            // 调 AutoTask.updateRunState 落库 lastRunAt/lastResult（AutoTaskJobService
+            // 的 IO 协程）。测试经 status 命令观察到包 KV tick 的时刻因此可以早于
+            // 行更新提交——首 tick 越快窗口越宽（失败轮整个用例 3.5s 即红在此，
+            // 而慢首 tick 的轮次同一断言通过）。先等被断言的行状态就绪再断言：
+            // 断言内容不变（lastRunAt>0、无 lastError、lastResult 逐项校验原样
+            // 保留）；等待超时仍按原失败语义报“任务行应记录 lastRunAt”。
+            val rowAfterFirst = awaitValue("任务行应记录 lastRunAt", 30_000) {
+                AutoTask.get(taskRowId)?.takeIf { it.lastRunAt > 0L }
+            }
+            assertNotNull("真实触发后任务行必须存在", rowAfterFirst)
+            assertTrue("任务行应记录 lastRunAt", rowAfterFirst.lastRunAt > 0L)
             assertNull("真实执行不得留下 lastError", rowAfterFirst.lastError)
             val lastResult = JSONObject(rowAfterFirst.lastResult ?: error("lastResult 为空"))
             assertTrue(lastResult.getBoolean("ok"))

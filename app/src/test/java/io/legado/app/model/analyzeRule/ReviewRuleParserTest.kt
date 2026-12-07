@@ -175,6 +175,51 @@ class ReviewRuleParserTest {
     }
 
     @Test
+    fun `legacy content protocol text with markup stays literal without format`() {
+        val result = ReviewRuleParser.parseDetailPage(
+            body = """
+                {
+                  "items": [
+                    {"id": "m1", "content": "{\"text\":\"<b>x</b> &lt;y&gt;\"}"},
+                    {"id": "m2", "content": "a < b && b > c"},
+                    {"id": "m3", "content": "{\"text\":\"<i>y</i>\",\"format\":\"html\"}"}
+                  ]
+                }
+            """.trimIndent(),
+            rule = ReviewRule(
+                detailListRule = "$.items",
+                detailIdRule = "$.id",
+                detailContentRule = "$.content",
+            ),
+            nextPageRule = null,
+            baseUrl = chapter.url,
+            source = source,
+            book = book,
+            chapter = chapter,
+            context = EmptyCoroutineContext,
+            paraIndex = "1",
+            paraData = "",
+            page = "1",
+        )
+
+        // 无 format 声明：字面文本，不按内容猜测 HTML
+        with(result.items[0]) {
+            assertEquals("<b>x</b> &lt;y&gt;", content)
+            assertEquals(null, contentFormat)
+        }
+        // 非协议纯字符串原样
+        with(result.items[1]) {
+            assertEquals("a < b && b > c", content)
+            assertEquals(null, contentFormat)
+        }
+        // 声明 html：净化后放回 text，contentFormat 随行
+        with(result.items[2]) {
+            assertEquals("<i>y</i>", content)
+            assertEquals("html", contentFormat)
+        }
+    }
+
+    @Test
     fun `parses a standalone reply page with reply rules`() {
         val replies = ReviewRuleParser.parseReplyPage(
             body = """

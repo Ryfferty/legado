@@ -3,9 +3,11 @@ package io.legado.app.api
 import com.google.gson.JsonParser
 import io.legado.app.api.controller.rewriteLegacyReviewImages
 import io.legado.app.api.controller.rewriteLegacyReviewResult
+import io.legado.app.model.analyzeRule.ReviewRuleParser
 import io.legado.app.utils.GSON
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -74,9 +76,47 @@ class ReviewWebApiContractTest {
             "app/src/main/java/io/legado/app/api/controller/ReviewController.kt"
         )
 
-        assertTrue(parser.contains("@Keep\n    internal data class SummaryResult("))
         assertTrue(parser.contains("@Keep\n    internal data class DetailItem("))
+        assertTrue(parser.contains("@Keep\n    internal data class SummaryResult("))
         assertTrue(controller.contains("@Keep\n    private data class ReviewPage("))
+    }
+
+    @Test
+    fun `detail items serialize contentFormat for the web and omit it for legacy text`() {
+        val parser = readProjectFile(
+            "app/src/main/java/io/legado/app/model/analyzeRule/ReviewRuleParser.kt"
+        )
+        // 字段名随 @Keep 序列化到 Web（book.d.ts ReviewItem.contentFormat）
+        assertTrue(parser.contains("val contentFormat: String? = null"))
+
+        val rich = ReviewRuleParser.DetailItem(
+            id = "m1",
+            avatar = null,
+            name = "Alice",
+            replyToName = null,
+            badges = emptyList(),
+            content = "<b>hi</b>",
+            contentFormat = "html",
+            imageUrl = null,
+            audioUrl = null,
+            time = null,
+            likeCount = null,
+            replyCount = null,
+            replies = emptyList(),
+        )
+        val richJson = JsonParser.parseString(GSON.toJson(rich)).asJsonObject
+        assertEquals("html", richJson["contentFormat"].asString)
+        assertEquals("<b>hi</b>", richJson["content"].asString)
+
+        // 旧数据：contentFormat 为 null 时字段缺省（GSON 默认省略 null），旧 JSON 形态不变
+        val legacyJsonText = GSON.toJson(rich.copy(contentFormat = null, content = "plain <b>literal</b>"))
+        val legacyJson = JsonParser.parseString(legacyJsonText).asJsonObject
+        assertFalse(legacyJson.has("contentFormat"))
+        assertEquals("plain <b>literal</b>", legacyJson["content"].asString)
+        // 序列化再读仍缺省纯文本（无迁移）
+        val roundTrip = GSON.fromJson(legacyJsonText, ReviewRuleParser.DetailItem::class.java)
+        assertNull(roundTrip.contentFormat)
+        assertEquals("plain <b>literal</b>", roundTrip.content)
     }
 
     @Test

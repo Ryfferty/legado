@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.view.View
 import android.webkit.WebChromeClient
 import android.webkit.WebView
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.GeneralClickAction
@@ -51,13 +52,24 @@ class WebViewFullscreenTest {
             """.trimIndent())
         })
         val deadline = SystemClock.uptimeMillis() + 10_000
+        var bridgeReady = false
         while (SystemClock.uptimeMillis() < deadline) {
             if (evaluate("String(screen.orientation.lock).includes('lockOrientation')") == "true") {
-                return
+                bridgeReady = true
+                break
             }
             SystemClock.sleep(50)
         }
-        error("The loaded document did not receive the orientation bridge")
+        if (!bridgeReady) error("The loaded document did not receive the orientation bridge")
+        // ActivityScenario.launch only blocks until the activity reaches *a* steady state
+        // (RESUMED, STARTED or CREATED). In a long full-suite run the freshly launched
+        // activity can still be CREATED while the previous transition or display rotation
+        // settles. Back dispatch is lifecycle-scoped (ON_STOP removes the activity's
+        // OnBackPressedCallback), so a CREATED activity silently ignores
+        // onBackPressedDispatcher.onBackPressed() and the fullscreen orientation is never
+        // restored (observed: expected 1, actual 6). Every test here needs a truly resumed
+        // activity at the moment its body starts; the call is a no-op when already RESUMED.
+        scenario.moveToState(Lifecycle.State.RESUMED)
     }
 
     @After

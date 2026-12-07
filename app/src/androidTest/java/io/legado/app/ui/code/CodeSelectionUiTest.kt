@@ -26,6 +26,7 @@ import android.widget.ArrayAdapter
 import android.widget.MultiAutoCompleteTextView
 import androidx.core.view.ViewCompat
 import androidx.core.graphics.ColorUtils
+import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
 import androidx.core.view.children
@@ -1171,6 +1172,37 @@ class CodeSelectionUiTest {
                 assertFalse("Code preview must not invoke prose spell checking", dialog.binding.codeView.isSuggestionsEnabled)
                 assertFalse("Code preview must not run EmojiCompat over the whole document", dialog.binding.codeView.isEmojiCompatEnabled)
             }
+            // The window insets report the IME visible when its show animation starts, not when
+            // it finishes. On the software-rendered emulator that animation can keep the main
+            // thread and frame pipeline busy for seconds (logcat attributes the jank to
+            // CUJ=IME_INSETS_SHOW_ANIMATION); a frame committed meanwhile is charged to the
+            // typed character even though no typing work ran. Track the animation and let it
+            // finish before starting the timed edit below.
+            val imeAnimationEnded = CountDownLatch(1)
+            var imeWasAlreadyVisible = false
+            instrumentation.runOnMainSync {
+                val view = dialog.binding.codeView
+                imeWasAlreadyVisible = ViewCompat.getRootWindowInsets(view)
+                    ?.isVisible(WindowInsetsCompat.Type.ime()) == true
+                ViewCompat.setWindowInsetsAnimationCallback(
+                    view,
+                    object : WindowInsetsAnimationCompat.Callback(
+                        WindowInsetsAnimationCompat.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE
+                    ) {
+                        override fun onProgress(
+                            insets: WindowInsetsCompat,
+                            runningAnimations: MutableList<WindowInsetsAnimationCompat>,
+                        ): WindowInsetsCompat = insets
+
+                        override fun onEnd(animation: WindowInsetsAnimationCompat) {
+                            if (animation.typeMask and WindowInsetsCompat.Type.ime() != 0) {
+                                imeAnimationEnded.countDown()
+                            }
+                        }
+                    },
+                )
+            }
+            timings["imeInitiallyVisible"] = if (imeWasAlreadyVisible) 1 else 0
             val focusStart = SystemClock.uptimeMillis()
             onView(withId(R.id.code_view)).inRoot(isDialog()).perform(click())
             await {
@@ -1180,6 +1212,29 @@ class CodeSelectionUiTest {
                         ?.isVisible(WindowInsetsCompat.Type.ime()) == true
                 }
                 visible
+            }
+            val imeAnimationStart = SystemClock.uptimeMillis()
+            if (!imeWasAlreadyVisible) {
+                assertTrue(
+                    "The keyboard show animation never finished",
+                    imeAnimationEnded.await(60, TimeUnit.SECONDS),
+                )
+            }
+            timings["imeAnimationWaitMs"] = SystemClock.uptimeMillis() - imeAnimationStart
+            // Let the settled window commit frames so the typing measurement starts from a
+            // completed pipeline instead of racing the freshly ended animation. Two commits
+            // flush the final insets layout and then an idle frame.
+            repeat(2) {
+                val settledFrame = CountDownLatch(1)
+                instrumentation.runOnMainSync {
+                    val view = dialog.binding.codeView
+                    view.viewTreeObserver.registerFrameCommitCallback { settledFrame.countDown() }
+                    view.postInvalidateOnAnimation()
+                }
+                assertTrue(
+                    "The keyboard show animation did not settle into a committed frame",
+                    settledFrame.await(60, TimeUnit.SECONDS),
+                )
             }
             timings["focusAndImeMs"] = SystemClock.uptimeMillis() - focusStart
             val offset = code.length - 2
@@ -1192,7 +1247,9 @@ class CodeSelectionUiTest {
                 timings["selectionMs"] = SystemClock.uptimeMillis() - selectionStart
                 assertTrue(view.isHardwareAccelerated)
                 view.viewTreeObserver.registerFrameCommitCallback { frame.countDown() }
+                val editStart = SystemClock.uptimeMillis()
                 assertTrue(checkNotNull(view.onCreateInputConnection(EditorInfo())).commitText("中", 1))
+                timings["editMs"] = SystemClock.uptimeMillis() - editStart
                 view.postInvalidateOnAnimation()
             }
             assertTrue("The typed character never reached a committed frame", frame.await(10, TimeUnit.SECONDS))
