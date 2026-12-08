@@ -12,6 +12,8 @@ import io.legado.app.constant.AppLog
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.config.LocalConfig
+import io.legado.app.help.pack.PackCrashLogSections
+import io.legado.app.help.pack.PackHost
 import io.legado.app.model.ReadAloud
 import io.legado.app.utils.FileDoc
 import io.legado.app.utils.FileUtils
@@ -140,7 +142,15 @@ class CrashHandler(val context: Context) : Thread.UncaughtExceptionHandler {
             printWriter.close()
             val result = writer.toString()
             sb.append(result)
-            val crashLog = sb.toString()
+            // Batch 6 C1/C3: the original params map + exception text is
+            // built exactly as before. Only when a pack trace exists is the
+            // published immutable snapshot appended; the no-pack branch never
+            // evaluates the snapshot reader and never touches pack state.
+            val crashLog = PackCrashLogSections.enrichCrashLog(
+                original = sb.toString(),
+                hasPackTrace = runCatching { PackHost.hasPackTrace() }.getOrDefault(false),
+                readSnapshot = { PackHost.publishedPackSupportSnapshot() },
+            )
             val timestamp = System.currentTimeMillis()
             val time = format.format(Date())
             val fileName = "crash-$time-$timestamp.log"

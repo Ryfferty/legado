@@ -17,6 +17,7 @@ import io.legado.pack.api.PackInvocation
 import io.legado.pack.api.PackResult
 import io.legado.pack.api.PackState
 import io.legado.pack.api.TaskSpec
+import io.legado.pack.diagnostics.PackScheduledTaskContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -190,14 +191,19 @@ object PackTaskRunner {
                 null,
             )
         val result: PackResult = withContext(Dispatchers.IO) {
-            PackHost.manager.invokeBlocking(
-                PackInvocation(
-                    expectedRef = info.ref,
-                    entry = PackEntryPoint.DirectCommand(command.name),
-                    argJson = "",
-                    caller = PackCaller.Host,
-                ),
-            )
+            // Admission labels this real call as `task` for the C1 active
+            // snapshot. The hint only spans the synchronous invocation, so a
+            // rejected/unrelated call elsewhere still reports `call`.
+            PackScheduledTaskContext.asScheduledTask {
+                PackHost.manager.invokeBlocking(
+                    PackInvocation(
+                        expectedRef = info.ref,
+                        entry = PackEntryPoint.DirectCommand(command.name),
+                        argJson = "",
+                        caller = PackCaller.Host,
+                    ),
+                )
+            }
         }
         return if (result.isError) {
             val diagnostic = result.error

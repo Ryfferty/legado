@@ -7,6 +7,9 @@ import io.legado.app.BuildConfig
 import io.legado.pack.api.ComponentKind
 import io.legado.pack.api.NativeAbi
 import io.legado.pack.api.NativeLoadMode
+import io.legado.pack.api.PackDiagnostic
+import io.legado.pack.api.PackDiagnosticsReader
+import io.legado.pack.api.PackErrorCode
 import io.legado.pack.api.PackException
 import io.legado.pack.api.PackGrant
 import io.legado.pack.api.PackHostEnvironment
@@ -20,8 +23,12 @@ import io.legado.pack.api.PackResourceLimits
 import io.legado.pack.api.PackResult
 import io.legado.pack.api.PackRuntimeProvider
 import io.legado.pack.api.PackStorageLayout
+import io.legado.pack.api.SelfTestReport
 import io.legado.pack.api.ToolSpec
 import io.legado.pack.api.UninstallReport
+import io.legado.pack.diagnostics.PackLogEntry
+import io.legado.pack.diagnostics.PackSupportSnapshot
+import io.legado.pack.diagnostics.PackSupportSnapshotPublisher
 import io.legado.pack.manager.DefaultPackManager
 import io.legado.pack.registry.PackRegistry
 import io.legado.pack.registry.PackUiRegistry
@@ -56,6 +63,21 @@ object PackHost {
     private var permissionsInstance: PackToolPermissionStore? = null
 
     /**
+     * Crash-path witness of the resolved packs root, published outside the
+     * manager-initialization monitor.
+     *
+     * [manager] holds [lock] while it constructs [DefaultPackManager] and
+     * recovers from disk; [hasPackTrace] must never wait on that monitor, or a
+     * crash write (and the default handler after it) would block behind the
+     * first concurrent manager initialization. The witness is a plain volatile
+     * value: it is set before the manager constructor runs and read without
+     * locking. A null witness means nothing has been resolved in this process
+     * yet and the crash path uses the direct `files/packs` fallback.
+     */
+    @Volatile
+    private var crashWitnessRoot: File? = null
+
+    /**
      * 包生命周期变更通知（导入/启停/升级/卸载真正提交之后触发）。生产启动时由
      * App 注册一个后台刷新调度器的监听器；测试或未注册时是 no-op，不影响既有
      * 生命周期语义。回调在调用线程同步执行，实现方必须自己切到后台线程。
@@ -84,8 +106,14 @@ object PackHost {
 
     val environment: PackHostEnvironment
         get() = synchronized(lock) {
-            testEnvironment ?: environmentInstance ?: AndroidPackHostEnvironment.create()
-                .also { environmentInstance = it }
+            val resolved = testEnvironment ?: environmentInstance
+                ?: AndroidPackHostEnvironment.create().also { environmentInstance = it }
+            // Publish the crash witness before returning; the manager getter
+            // constructs DefaultPackManager (and recovers from disk) after
+            // this getter returned, still holding the same monitor. The crash
+            // path reads only the volatile value and never takes the monitor.
+            crashWitnessRoot = resolved.packsRoot
+            resolved
         }
 
     /**
@@ -160,6 +188,48 @@ object PackHost {
             packsRoot.listFiles { file -> file.isDirectory && !file.name.startsWith(".") }
                 ?.isNotEmpty() == true
     }
+
+    /**
+     * Pure read-only "extension exists" witness for the crash path (C1).
+     *
+     * Unlike [mayHaveInstalledPacks] this never falls back to [environment]
+     * (which would allocate the host environment): when nothing has been
+     * resolved in this process it checks `files/packs` directly. It never
+     * constructs a manager, never recovers from disk and never creates a file
+     * or directory. A missing root, an empty root, or a root left with only
+     * hidden host metadata (`.`-prefixed) all count as "no extension".
+     */
+    fun hasPackTrace(): Boolean {
+        // Crash path: no monitor, no manager, no environment allocation. The
+        // volatile witness is published before any manager initialization can
+        // hold the monitor; the fallback reads `files/packs` directly.
+        val packsRoot = crashWitnessRoot ?: try {
+            File(appCtx.filesDir, PackStorageLayout.PACKS_DIR_NAME)
+        } catch (_: Throwable) {
+            return false
+        }
+        return try {
+            packsRoot.isDirectory &&
+                packsRoot.listFiles { file -> !file.name.startsWith(".") }
+                    ?.isNotEmpty() == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * The last published immutable active-pack snapshot (C1). This is a plain
+     * volatile read; it never constructs the manager or touches manager locks.
+     */
+    fun publishedPackSupportSnapshot(): PackSupportSnapshot? =
+        PackSupportSnapshotPublisher.current()
+
+    /**
+     * Read-only diagnostics facade over an already-resolved manager. It never
+     * constructs the manager; null means no manager exists in this process.
+     */
+    fun diagnosticsReader(): PackDiagnosticsReader? =
+        synchronized(lock) { testManager ?: managerInstance } as? PackDiagnosticsReader
 
     /**
      * Host-owned write grants for pack MCP tools. Default state is empty, so
@@ -279,6 +349,7 @@ object PackHost {
             managerInstance = null
             registryInstance = null
             permissionsInstance = null
+            crashWitnessRoot = environment.packsRoot
             // The UI registry is attached to whatever `registry` resolves to;
             // swapping the registry detaches the old sink so it cannot keep
             // receiving updates from a previous test's registry.
@@ -297,6 +368,7 @@ object PackHost {
             managerInstance = null
             registryInstance = null
             permissionsInstance = null
+            crashWitnessRoot = null
             uiRegistryInstance?.close()
             uiRegistryInstance = null
         }
@@ -321,7 +393,33 @@ object PackHost {
 internal class HostPackManager(
     private val delegate: PackManager,
     private val permissions: PackToolPermissionStore,
-) : PackManager by delegate {
+) : PackManager by delegate, PackDiagnosticsReader {
+
+    /**
+     * The production delegate is the only diagnostics provider; an injected
+     * test manager that does not implement the facade fails closed instead of
+     * silently exporting an empty/partial log set.
+     */
+    private val diagnosticsDelegate: PackDiagnosticsReader? =
+        delegate as? PackDiagnosticsReader
+
+    override fun readLogEvents(id: PackId, limit: Int): List<PackLogEntry> =
+        diagnosticsReader().readLogEvents(id, limit)
+
+    override fun readLogBytes(id: PackId): Long = diagnosticsReader().readLogBytes(id)
+
+    override fun readLogFile(id: PackId): File = diagnosticsReader().readLogFile(id)
+
+    override fun readSelfTestReports(id: PackId, limit: Int): List<SelfTestReport> =
+        diagnosticsReader().readSelfTestReports(id, limit)
+
+    private fun diagnosticsReader(): PackDiagnosticsReader =
+        diagnosticsDelegate ?: throw PackException(
+            PackDiagnostic(
+                code = PackErrorCode.INTERNAL,
+                message = "pack diagnostics reader is not available for this manager",
+            ),
+        )
 
     /**
      * Serializes the auto-reload's install-identity publication with the

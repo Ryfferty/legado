@@ -11,6 +11,7 @@ import io.legado.pack.api.PackCallStatus
 import io.legado.pack.api.PackCaller
 import io.legado.pack.api.PackCancelledException
 import io.legado.pack.api.PackDiagnostic
+import io.legado.pack.api.PackDiagnosticsReader
 import io.legado.pack.api.PackEntryPoint
 import io.legado.pack.api.PackErrorCode
 import io.legado.pack.api.PackException
@@ -48,6 +49,9 @@ import io.legado.pack.diagnostics.PackDiagnosticsStore
 import io.legado.pack.diagnostics.PackLogEntry
 import io.legado.pack.diagnostics.PackLogStore
 import io.legado.pack.diagnostics.PackMetricsTracker
+import io.legado.pack.diagnostics.PackScheduledTaskContext
+import io.legado.pack.diagnostics.PackSupportActivityTracker
+import io.legado.pack.diagnostics.PackSupportEventType
 import io.legado.pack.diagnostics.SelfTestReportStore
 import io.legado.pack.primitives.PackComponentInvokerImpl
 import io.legado.pack.primitives.PackCryptoImpl
@@ -115,7 +119,7 @@ class DefaultPackManager internal constructor(
      */
     private val dynamicWriteToolGrant: ((PackRef, PackManifest, String) -> Boolean)?,
     cleanupFileOps: PackCleanupFileOps,
-) : PackManager, AutoCloseable {
+) : PackManager, PackDiagnosticsReader, AutoCloseable {
 
     /**
      * Production constructor. The cleanup I/O seam stays on the internal
@@ -165,6 +169,15 @@ class DefaultPackManager internal constructor(
     private val records = LinkedHashMap<PackId, PackRecord>()
     private val previews = LinkedHashMap<String, PreparedPack>()
     private val activeCalls = LinkedHashMap<String, ActiveCall>()
+
+    /**
+     * Process-lifetime active-pack witness for the crash snapshot (batch 6,
+     * contract C1). It is updated only on real execution admission/completion
+     * and on lifecycle transitions that invalidate an identity; reads by the
+     * crash handler go through the published immutable snapshot only and never
+     * reach this manager or its locks.
+     */
+    private val supportActivity = PackSupportActivityTracker()
 
     /**
      * Load failures whose trusted code stayed mapped in this process (native
@@ -602,6 +615,9 @@ class DefaultPackManager internal constructor(
                     current!!.metrics = PackMetricsTracker()
                 }
             }
+            // Revision/epoch replacement is an identity change: the previous
+            // identity must disappear from the active witness (C1).
+            supportActivity.onRemoved(id)
             synchronized(stateLock) { previews.remove(previewToken) }
 
             var drainFailed = false
@@ -771,6 +787,9 @@ class DefaultPackManager internal constructor(
             record.transition = true
             record.runtimeNeedsRestart = false
         }
+        // Enabling advances the admission epoch: an old identity must never be
+        // reported as the active one (C1). The drop runs after the durable
+        // write so a failed enable keeps the previous state's witness.
         if (!persistRecord(record)) {
             synchronized(stateLock) {
                 record.stored = oldStored
@@ -778,6 +797,7 @@ class DefaultPackManager internal constructor(
             }
             return failure(requestId, IO_FAILED, "cannot persist enabled state", startNanos)
         }
+        supportActivity.onRemoved(id)
         val registration = replaceRegistrations(currentRegistrations())
         if (registration is RegistrationResult.Rejected) {
             synchronized(stateLock) {
@@ -820,6 +840,9 @@ class DefaultPackManager internal constructor(
             record.stored = newStored
             record.transition = true
         }
+        // A disabled pack is no longer active; in-flight completions are
+        // ignored by the tracker because the entry is gone (C1). The drop runs
+        // after the durable write so a failed disable keeps the entry.
         if (!persistRecord(record)) {
             synchronized(stateLock) {
                 record.stored = oldStored
@@ -827,6 +850,7 @@ class DefaultPackManager internal constructor(
             }
             return failure(requestId, IO_FAILED, "cannot persist disabled state", startNanos)
         }
+        supportActivity.onRemoved(id)
         cancelActiveCalls(id, null)
         val registration = replaceRegistrations(currentRegistrations())
         var registrationFailure: PackDiagnostic? = null
@@ -947,6 +971,7 @@ class DefaultPackManager internal constructor(
                 logStore.onPackRemoved(id)
             }
             diagnosticsStore.onPackRemoved(id)
+            supportActivity.onRemoved(id)
             return UninstallReport(
                 packId = id,
                 registrationRevoked = registration is RegistrationResult.Applied,
@@ -1024,6 +1049,9 @@ class DefaultPackManager internal constructor(
         }
         synchronized(stateLock) { records.remove(id) }
         cancelActiveCalls(id, null)
+        // Uninstalled packs leave the active witness immediately; late worker
+        // completions carry the old ref and are ignored by the tracker (C1).
+        supportActivity.onRemoved(id)
         val registration = replaceRegistrations(currentRegistrations())
         var registrationFailure: PackDiagnostic? = null
         var sinkFailure: PackDiagnostic? = null
@@ -1379,6 +1407,10 @@ class DefaultPackManager internal constructor(
             val worker = record.worker ?: PackWorker(id, executionPolicy).also { record.worker = it }
             val start = System.nanoTime()
             activeCalls[requestId] = ActiveCall(id, currentRef, cancellation)
+            // Publish the C1 active witness only after every admission gate
+            // passed: this is the point where package code is really going to
+            // execute. Import/enable/disable/uninstall never reach here.
+            supportActivity.onAdmission(id, currentRef, eventTypeFor(caller))
             return Admission.Ready(
                 InvocationPlan(
                     packId = id,
@@ -1402,6 +1434,12 @@ class DefaultPackManager internal constructor(
     private sealed interface EntryResolution {
         data class Success(val command: CommandSpec) : EntryResolution
         data class Failure(val diagnostic: PackDiagnostic) : EntryResolution
+    }
+
+    private fun eventTypeFor(caller: PackCaller): PackSupportEventType = when {
+        caller is PackCaller.SelfTest -> PackSupportEventType.SELF_TEST
+        PackScheduledTaskContext.isScheduledTask() -> PackSupportEventType.TASK
+        else -> PackSupportEventType.CALL
     }
 
     private fun resolveEntry(
@@ -1549,6 +1587,7 @@ class DefaultPackManager internal constructor(
             plan.worker.submit { runPlan(plan) }
         } catch (e: RejectedExecutionException) {
             synchronized(stateLock) { activeCalls.remove(plan.requestId) }
+            supportActivity.onCompletion(plan.packId, plan.ref, succeeded = false)
             return PackResult.failure(
                 plan.requestId,
                 PackDiagnostic(
@@ -1558,6 +1597,7 @@ class DefaultPackManager internal constructor(
                 elapsed(plan.startNanos),
             )
         }
+        var succeeded = false
         try {
             val remaining = plan.deadlineNanos - System.nanoTime()
             val outcome = try {
@@ -1592,9 +1632,12 @@ class DefaultPackManager internal constructor(
                 recordExecutionDiagnostic(plan, diagnostic)
                 return PackResult.failure(plan.requestId, diagnostic, elapsed(plan.startNanos))
             }
-            return deliver(plan, outcome)
+            val result = deliver(plan, outcome)
+            succeeded = !result.isError
+            return result
         } finally {
             synchronized(stateLock) { activeCalls.remove(plan.requestId) }
+            supportActivity.onCompletion(plan.packId, plan.ref, succeeded)
         }
     }
 
@@ -2187,6 +2230,19 @@ class DefaultPackManager internal constructor(
 
     fun logBytes(id: PackId): Long = logStore.diskBytes(id)
 
+    override fun readLogEvents(id: PackId, limit: Int): List<PackLogEntry> =
+        logStore.snapshot(id, limit)
+
+    override fun readLogBytes(id: PackId): Long = logStore.diskBytes(id)
+
+    override fun readLogFile(id: PackId): File = logStore.logFile(id)
+
+    override fun readSelfTestReports(id: PackId, limit: Int): List<SelfTestReport> {
+        val exists = synchronized(stateLock) { records.containsKey(id) }
+        if (!exists) return emptyList()
+        return selfTestStore.recent(id, limit)
+    }
+
     fun metrics(id: PackId): PackMetrics = synchronized(stateLock) {
         records[id]?.let { record ->
             record.metrics.snapshot(trustNotes(record.manifest))
@@ -2233,6 +2289,7 @@ class DefaultPackManager internal constructor(
                 }
             }
             logStore.close()
+            supportActivity.clear()
         }
     }
 

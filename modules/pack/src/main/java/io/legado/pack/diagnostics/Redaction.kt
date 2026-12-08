@@ -39,7 +39,7 @@ internal object Redaction {
     private val BASIC = Regex("(?i)\\bBasic\\s+[A-Za-z0-9+/=]+")
     private val SECRET_ASSIGNMENT = Regex(
         "(?i)\\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|" +
-            "refresh[_-]?token|client[_-]?secret)\\b(\\s*[:=]\\s*)([^\\s,;&]+)",
+            "refresh[_-]?token|client[_-]?secret|cookie|set[_-]?cookie)\\b(\\s*[:=]\\s*)([^\\s,;&]+)",
     )
 
     const val MASK: String = "[redacted]"
