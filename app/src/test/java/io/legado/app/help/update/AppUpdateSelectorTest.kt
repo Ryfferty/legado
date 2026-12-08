@@ -444,6 +444,159 @@ class AppUpdateSelectorTest {
         assertTrue(update.isBeta)
     }
 
+    @Test
+    fun sameDisplayNameWithDifferentCodesSelectsTheHigherCode() {
+        val olderCode = release(
+            "legado_app_3.26082121_release_vc38194.apk",
+            versionName = "3.26082121",
+            versionCode = 38194,
+            createdAt = 2
+        )
+        val higherCode = release(
+            "legado_app_3.26082121_release_vc38195.apk",
+            versionName = "3.26082121",
+            versionCode = 38195,
+            createdAt = 1
+        )
+
+        assertSame(
+            higherCode,
+            selectUpdateRelease(
+                releases = listOf(olderCode, higherCode),
+                appVariant = AppVariant.BETA_RELEASE,
+                currentVersionName = "3.26082121",
+                supportedAbis = listOf("arm64-v8a"),
+                currentVersionCode = 38193
+            )
+        )
+    }
+
+    @Test
+    fun missingAssetVersionCodeFallsBackToVersionNameComparison() {
+        val olderByName = release(
+            "legado_app_3.26082120_release.apk",
+            versionName = "3.26082120",
+            versionCode = 0
+        )
+        val newerByName = release(
+            "legado_app_3.26082121_release.apk",
+            versionName = "3.26082121",
+            versionCode = 0
+        )
+
+        assertSame(
+            newerByName,
+            selectUpdateRelease(
+                releases = listOf(olderByName, newerByName),
+                appVariant = AppVariant.BETA_RELEASE,
+                currentVersionName = "3.26082119",
+                supportedAbis = listOf("arm64-v8a"),
+                currentVersionCode = 38193
+            )
+        )
+        assertTrue(newerByName.isNewerThan("3.26082119", 38193))
+        assertFalse(olderByName.isNewerThan("3.26082121", 38193))
+    }
+
+    @Test
+    fun unknownCurrentCodeFallsBackToVersionNameComparison() {
+        val sameNameHigherCode = release(
+            "legado_app_3.26082121_release_vc38195.apk",
+            versionName = "3.26082121",
+            versionCode = 38195
+        )
+        val olderNameHigherCode = release(
+            "legado_app_3.26082120_release_vc38200.apk",
+            versionName = "3.26082120",
+            versionCode = 38200
+        )
+
+        assertFalse(sameNameHigherCode.isNewerThan("3.26082121", 0))
+        assertFalse(olderNameHigherCode.isNewerThan("3.26082121", 0))
+        assertTrue(sameNameHigherCode.isNewerThan("3.26082120", 0))
+    }
+
+    @Test
+    fun assetCodeZeroIsNotComparableWhenAnotherCandidateExposesACode() {
+        val comparableLowerName = release(
+            "legado_app_3.26082120_release_vc38194.apk",
+            versionName = "3.26082120",
+            versionCode = 38194
+        )
+        val newerNameWithoutCode = release(
+            "legado_app_3.26082121_release.apk",
+            versionName = "3.26082121",
+            versionCode = 0
+        )
+
+        assertSame(
+            comparableLowerName,
+            selectUpdateRelease(
+                releases = listOf(comparableLowerName, newerNameWithoutCode),
+                appVariant = AppVariant.BETA_RELEASE,
+                currentVersionName = "3.26082119",
+                supportedAbis = listOf("arm64-v8a"),
+                currentVersionCode = 38193
+            )
+        )
+    }
+
+    @Test
+    fun invalidOrOverflowedAssetCodeFallsBackToZero() {
+        assertEquals(0L, parseAssetVersionCode("legado_app_release_vc.apk"))
+        assertEquals(0L, parseAssetVersionCode("legado_app_release_vc0.apk"))
+        assertEquals(
+            0L,
+            parseAssetVersionCode("legado_app_release_vc9223372036854775808.apk")
+        )
+        assertEquals(
+            Long.MAX_VALUE,
+            parseAssetVersionCode("legado_app_release_vc9223372036854775807.apk")
+        )
+    }
+
+    @Test
+    fun longVersionCodesCompareMonotonically() {
+        val maxCode = release(
+            "legado_app_max_release.apk",
+            versionCode = Long.MAX_VALUE
+        )
+
+        assertTrue(maxCode.isNewerThan("3.26082119", Long.MAX_VALUE - 1))
+        assertFalse(maxCode.isNewerThan("3.26082119", Long.MAX_VALUE))
+        assertFalse(
+            release("legado_app_lower_release.apk", versionCode = Long.MAX_VALUE - 1)
+                .isNewerThan("3.26082119", Long.MAX_VALUE)
+        )
+    }
+
+    @Test
+    fun sameCodePrefersTheLatestUploadTimestamp() {
+        val earlier = release(
+            "legado_app_3.26082121_release_vc38195.apk",
+            versionName = "3.26082121",
+            versionCode = 38195,
+            createdAt = 1
+        )
+        val later = release(
+            "legado_app_3.26082121_release_vc38195.apk",
+            versionName = "3.26082121",
+            versionCode = 38195,
+            createdAt = 2
+        )
+
+        assertSame(
+            later,
+            selectUpdateRelease(
+                releases = listOf(later, earlier),
+                appVariant = AppVariant.BETA_RELEASE,
+                currentVersionName = "3.26082120",
+                supportedAbis = listOf("arm64-v8a"),
+                currentVersionCode = 38194
+            )
+        )
+    }
+
     private fun release(
         name: String,
         appVariant: AppVariant = AppVariant.BETA_RELEASE,

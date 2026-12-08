@@ -74,7 +74,8 @@ object AppUpdateGitHub : AppUpdate.AppUpdateInterface {
                 releases = getLatestRelease(),
                 appVariant = checkVariant,
                 currentVersionName = AppConst.appInfo.versionName,
-                supportedAbis = Build.SUPPORTED_ABIS.toList()
+                supportedAbis = Build.SUPPORTED_ABIS.toList(),
+                currentVersionCode = AppConst.appInfo.versionCode
             )
                 ?.let { return@async it.toUpdateInfo() }
             throw NoStackTraceException("已是最新版本")
@@ -119,6 +120,7 @@ internal fun AppReleaseInfo.toUpdateInfo(isBeta: Boolean = false): AppUpdate.Upd
         alternateMirrorDownloadUrl = null,
         size = size,
         createdAt = createdAt,
-        isBeta = isBeta
+        isBeta = isBeta,
+        versionCode = versionCode
     )
 }

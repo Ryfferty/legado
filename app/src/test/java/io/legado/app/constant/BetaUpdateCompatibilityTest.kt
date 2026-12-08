@@ -35,4 +35,24 @@ class BetaUpdateCompatibilityTest {
             )
         )
     }
+
+    @Test
+    fun betaSignatureMatchingIsCaseInsensitive() {
+        assertEquals(
+            AppVariant.BETA_RELEASE,
+            resolveBetaUpdateVariant("io.legado.ryz", listOf(betaSignature.lowercase()))
+        )
+    }
+
+    @Test
+    fun forkCertificateDoesNotUnlockTheBetaChannel() {
+        // 公开证书摘要（C6 旧件验签基准），非私钥材料；用于记录单 keystore fork
+        // 无法通过 beta 签名的现状，避免把任意证书误判为 beta 通道。
+        val forkCertificateSha256 =
+            "5C2FFB306D3C636796A2919F20B34593573F62FB29C923E7895E527CCD6391EB"
+
+        assertNull(
+            resolveBetaUpdateVariant("io.legado.ryz", listOf(forkCertificateSha256))
+        )
+    }
 }

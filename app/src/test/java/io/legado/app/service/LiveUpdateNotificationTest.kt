@@ -123,6 +123,36 @@ class LiveUpdateNotificationTest {
     }
 
     @Test
+    fun `app update check is pending work that blocks the service self stop`() {
+        val service = source("app/src/main/java/io/legado/app/service/DownloadService.kt")
+        assertTrue(service.contains("private var pendingAppUpdateOpens = 0"))
+        assertTrue(service.contains("private fun beginPendingAppUpdateOpen()"))
+        assertTrue(service.contains("private fun endPendingAppUpdateOpen()"))
+        assertTrue(service.contains("downloads.isEmpty() && pendingAppUpdateOpens == 0"))
+        // The terminal cleanup (4.6 s after the download became terminal) may
+        // remove the last download while the IO check is still reading the
+        // APK; self-stop would cancel lifecycleScope before the installer or
+        // the confirmation dialog is dispatched.
+        val finishStart = service.indexOf("private fun finishDownload(downloadId: Long)")
+        val finishEnd = service.indexOf("/** True only when")
+        assertTrue(finishStart >= 0 && finishEnd > finishStart)
+        assertTrue(service.substring(finishStart, finishEnd).contains("if (mayStopSelf())"))
+        // The check itself is tracked from launch to completion, including the
+        // cancellation-before-start case.
+        val openStart = service.indexOf("private fun openAppUpdateApk(")
+        val openEnd = service.indexOf("private fun handleAppUpdateAction(")
+        assertTrue(openStart >= 0 && openEnd > openStart)
+        val open = service.substring(openStart, openEnd)
+        assertTrue(open.contains("beginPendingAppUpdateOpen()"))
+        assertTrue(
+            "pending work must be registered before the coroutine starts",
+            open.indexOf("beginPendingAppUpdateOpen()") < open.indexOf("lifecycleScope.launch"),
+        )
+        assertTrue(open.contains("invokeOnCompletion"))
+        assertTrue(open.contains("endPendingAppUpdateOpen()"))
+    }
+
+    @Test
     fun `web and MCP services reuse one live notification through stop`() {
         val web = source("app/src/main/java/io/legado/app/service/WebService.kt")
         val mcp = source("app/src/main/java/io/legado/app/service/McpService.kt")

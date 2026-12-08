@@ -262,6 +262,12 @@
             android:name=".ui.about.AboutActivity"
             android:launchMode="singleTask"
             android:screenOrientation="behind" />
+        <!-- App 更新安装确认（C4 同版/降级对话框宿主） -->
+        <activity
+            android:name=".ui.about.AppUpdateInstallActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Activity.Permission" />
         <!-- 书源管理 -->
         <activity
             android:name=".ui.book.source.manage.BookSourceActivity"

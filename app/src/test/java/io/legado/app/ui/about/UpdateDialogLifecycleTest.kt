@@ -118,6 +118,29 @@ class UpdateDialogLifecycleTest {
         assertFalse(shared.contains("getString(R.string.check_beta_update)"))
     }
 
+    @Test
+    fun `installed version comparison relies on PackageManager not LocalConfig`() {
+        val github = projectFile(
+            "src/main/java/io/legado/app/help/update/AppUpdateGitHub.kt"
+        ).readText()
+        assertTrue(github.contains("currentVersionCode = AppConst.appInfo.versionCode"))
+
+        val main = functionBody(
+            "src/main/java/io/legado/app/ui/main/MainActivity.kt",
+            "private suspend fun upVersion()",
+            "private suspend fun setLocalPassword()"
+        )
+        // LocalConfig.versionCode 只用于已打开版本记录/更新日志，不是实装版本来源。
+        assertTrue(main.contains("LocalConfig.versionCode == appInfo.versionCode"))
+        assertTrue(main.contains("LocalConfig.versionCode = appInfo.versionCode"))
+        assertTrue(main.contains("if (AppConfig.autoUpdateVariant)"))
+
+        val service = projectFile(
+            "src/main/java/io/legado/app/service/DownloadService.kt"
+        ).readText()
+        assertFalse(service.contains("LocalConfig"))
+    }
+
     private fun assertGuardBeforeDialog(source: String, guard: String) {
         assertTrue(source.indexOf(guard) in 0 until source.indexOf("UpdateDialog(it)"))
     }

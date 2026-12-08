@@ -254,6 +254,14 @@
     <string name="beta_update_no_compatible_apk">A newer beta exists, but it has no APK compatible with this device</string>
     <string name="latest_beta_version">Already on the latest beta version</string>
     <string name="beta_update_now">Update now</string>
+    <string name="app_update_install">Install</string>
+    <string name="app_update_same_version_title">Reinstall same version</string>
+    <string name="app_update_same_version_message">The downloaded package has the same version code (%1$d) as the installed app. Reinstall it?</string>
+    <string name="app_update_downgrade_title">Install older version</string>
+    <string name="app_update_downgrade_message">The downloaded package version code (%1$d) is lower than the installed version code (%2$d). The system installer may refuse to install it. Continue?</string>
+    <string name="app_update_invalid_package">The downloaded file is not a valid update package.</string>
+    <string name="app_update_different_package">The downloaded package does not belong to this app.</string>
+    <string name="app_update_current_version_unknown">Unable to read the installed app version. The update was not opened.</string>
     <string name="camera_scan">Scan QR code</string>
     <string name="scan_image">Scan local images</string>
     <string name="rule_summary">Rules description</string>

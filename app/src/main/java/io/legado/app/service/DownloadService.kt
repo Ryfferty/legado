@@ -18,16 +18,25 @@ import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.IntentAction
 import io.legado.app.constant.NotificationId
+import io.legado.app.help.update.ApkInstallAction
+import io.legado.app.help.update.ApkVersionInfo
+import io.legado.app.help.update.decideApkInstallAction
+import io.legado.app.help.update.readDownloadedApkVersion
+import io.legado.app.help.update.readInstalledApkVersion
+import io.legado.app.ui.about.AppUpdateInstallActivity
 import io.legado.app.utils.IntentType
 import io.legado.app.utils.applyPromotedProgress
 import io.legado.app.utils.openFileUri
 import io.legado.app.utils.progressPercent
 import io.legado.app.utils.servicePendingIntent
 import io.legado.app.utils.toastOnUi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import splitties.init.appCtx
 import splitties.systemservices.downloadManager
 import splitties.systemservices.notificationManager
@@ -62,6 +71,19 @@ class DownloadService : BaseService() {
     private val terminalJobs = hashMapOf<Long, Job>()
     private var nextNotificationId = NotificationId.Download
     private var upStateJob: Job? = null
+
+    /**
+     * App-update APK checks that have not finished dispatching yet. They run on
+     * [Dispatchers.IO] (content-URI copy + PackageManager read) and hop back to
+     * Main to start the installer or the confirmation dialog. A check can
+     * outlive the 4.6 s terminal-notification cleanup that removes the last
+     * download from [downloads]; stopping the service then would destroy
+     * `lifecycleScope`, cancel the check before it dispatched anything and
+     * leave the user without installer/confirmation or an explicit failure.
+     * Self-stop therefore also requires this counter to be zero. Guarded by
+     * the service monitor ([Synchronized] methods).
+     */
+    private var pendingAppUpdateOpens = 0
     private val downloadReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             queryState()
@@ -102,20 +124,32 @@ class DownloadService : BaseService() {
                 intent.getStringExtra("url"),
                 intent.getStringExtra("fileName"),
                 intent.getBooleanExtra("isAppUpdate", false),
+                intent.getLongExtra("versionCode", 0L),
                 intent.getIntExtra("notificationId", 0)
             )
 
             IntentAction.play -> {
                 val id = intent.getLongExtra("downloadId", 0)
                 val fileName = intent.getStringExtra("fileName")
-                when (downloads[id]?.state) {
-                    DownloadState.COMPLETED -> openDownload(id, downloads[id]?.fileName)
+                val downloadInfo = downloads[id]
+                val isAppUpdate = downloadInfo?.isAppUpdate
+                    ?: intent.getBooleanExtra("isAppUpdate", false)
+                val versionCode = downloadInfo?.versionCode
+                    ?: intent.getLongExtra("versionCode", 0L)
+                when (downloadInfo?.state) {
+                    DownloadState.COMPLETED -> openDownload(
+                        id,
+                        downloadInfo.fileName,
+                        isAppUpdate,
+                        versionCode
+                    )
+
                     DownloadState.CANCELED -> toastOnUi("下载已取消")
                     DownloadState.FAILED -> toastOnUi("下载失败")
                     null -> if (fileName.isNullOrBlank()) {
                         toastOnUi("未完成,下载的文件夹Download")
                     } else {
-                        openDownload(id, fileName)
+                        openDownload(id, fileName, isAppUpdate, versionCode)
                     }
 
                     else -> toastOnUi("未完成,下载的文件夹Download")
@@ -130,7 +164,7 @@ class DownloadService : BaseService() {
             }
         }
         val result = super.onStartCommand(intent, flags, startId)
-        if (downloads.isEmpty()) {
+        if (mayStopSelf()) {
             stopSelfResult(startId)
         }
         return result
@@ -144,10 +178,11 @@ class DownloadService : BaseService() {
         url: String?,
         fileName: String?,
         isAppUpdate: Boolean,
+        versionCode: Long = 0L,
         preferredNotificationId: Int = 0
     ) {
         if (url == null || fileName == null) {
-            if (downloads.isEmpty()) {
+            if (mayStopSelf()) {
                 stopSelf()
             }
             return
@@ -171,7 +206,8 @@ class DownloadService : BaseService() {
                     url,
                     fileName,
                     allocateNotificationId(url, fileName, preferredNotificationId),
-                    isAppUpdate
+                    isAppUpdate,
+                    versionCode
                 )
             queryState()
             if (upStateJob == null) {
@@ -210,7 +246,7 @@ class DownloadService : BaseService() {
         val downloadInfo = downloads[downloadId] ?: return
         if (downloadInfo.state != DownloadState.ACTIVE) return
         downloadInfo.state = DownloadState.COMPLETED
-        openDownload(downloadId, downloadInfo.fileName)
+        openDownload(downloadId, downloadInfo.fileName, downloadInfo.isAppUpdate, downloadInfo.versionCode)
         updateTerminalNotification(
             downloadInfo,
             if (downloadInfo.isAppUpdate) {
@@ -249,7 +285,25 @@ class DownloadService : BaseService() {
         ) {
             updateResultNotification(downloadInfo)
         }
-        if (downloads.isEmpty()) {
+        if (mayStopSelf()) {
+            stopSelf()
+        }
+    }
+
+    /** True only when no download and no pending app-update dispatch remain. */
+    @Synchronized
+    private fun mayStopSelf(): Boolean =
+        downloads.isEmpty() && pendingAppUpdateOpens == 0
+
+    @Synchronized
+    private fun beginPendingAppUpdateOpen() {
+        pendingAppUpdateOpens++
+    }
+
+    @Synchronized
+    private fun endPendingAppUpdateOpen() {
+        if (pendingAppUpdateOpens > 0) pendingAppUpdateOpens--
+        if (mayStopSelf()) {
             stopSelf()
         }
     }
@@ -272,7 +326,7 @@ class DownloadService : BaseService() {
         if (downloads.isEmpty()) {
             upStateJob?.cancel()
             upStateJob = null
-            stopSelf()
+            if (pendingAppUpdateOpens == 0) stopSelf()
             return
         }
         val activeIds = downloads
@@ -369,16 +423,150 @@ class DownloadService : BaseService() {
 
     /**
      * 打开下载文件
+     *
+     * 只有 App 更新下载（isAppUpdate）进入 C4 安装策略；普通文件打开路径保持不变。
      */
-    private fun openDownload(downloadId: Long, fileName: String?) {
+    private fun openDownload(
+        downloadId: Long,
+        fileName: String?,
+        isAppUpdate: Boolean = false,
+        releaseVersionCode: Long = 0L
+    ) {
         kotlin.runCatching {
-            downloadManager.getUriForDownloadedFile(downloadId)?.let { uri ->
+            val uri = downloadManager.getUriForDownloadedFile(downloadId)
+            if (uri == null) {
+                if (isAppUpdate) {
+                    rejectAppUpdate(R.string.app_update_invalid_package)
+                }
+                return@runCatching
+            }
+            if (isAppUpdate) {
+                openAppUpdateApk(uri, fileName, releaseVersionCode)
+            } else {
                 val type = IntentType.from(fileName)
                 openFileUri(uri, type)
             }
         }.onFailure {
             AppLog.put("打开下载文件${fileName}出错", it)
         }
+    }
+
+    /**
+     * C4：读取下载 APK 的实际 PackageInfo 与当前实装版本比较。
+     *
+     * 读取/复制 APK 放在 IO 线程，决策与跳转回到主线程；
+     * releaseVersionCode 只是发布元数据（用于日志对照），不参与决策。
+     *
+     * The check/dispatch is tracked as pending service work: the terminal
+     * notification cleanup can remove the last download while the content-URI
+     * copy or PackageManager read is still running, and a self-stop there would
+     * cancel this coroutine before the installer/confirmation is dispatched.
+     */
+    private fun openAppUpdateApk(uri: Uri, fileName: String?, releaseVersionCode: Long) {
+        beginPendingAppUpdateOpen()
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val installedVersion = packageManager.readInstalledApkVersion(packageName)
+                val archiveVersion = readDownloadedApkVersion(this@DownloadService, uri)
+                val action = decideApkInstallAction(
+                    candidate = archiveVersion,
+                    currentPackageName = packageName,
+                    currentVersionCode = installedVersion?.versionCode ?: 0L
+                )
+                withContext(Dispatchers.Main) {
+                    handleAppUpdateAction(
+                        action = action,
+                        archiveVersion = archiveVersion,
+                        installedVersion = installedVersion,
+                        uri = uri,
+                        fileName = fileName,
+                        releaseVersionCode = releaseVersionCode
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Throwable) {
+                // Never leave the update flow silent: surface a real failure
+                // prompt instead of only a log line.
+                AppLog.put("检查应用更新安装包出错", failure)
+                withContext(Dispatchers.Main) {
+                    rejectAppUpdate(R.string.app_update_invalid_package)
+                }
+            }
+        }.invokeOnCompletion {
+            // Runs even if the job is cancelled before its body starts, so the
+            // pending counter can never strand the service.
+            endPendingAppUpdateOpen()
+        }
+    }
+
+    private fun handleAppUpdateAction(
+        action: ApkInstallAction,
+        archiveVersion: ApkVersionInfo?,
+        installedVersion: ApkVersionInfo?,
+        uri: Uri,
+        fileName: String?,
+        releaseVersionCode: Long
+    ) {
+        kotlin.runCatching {
+            if (releaseVersionCode > 0L &&
+                archiveVersion != null &&
+                archiveVersion.versionCode != releaseVersionCode
+            ) {
+                AppLog.put(
+                    "更新资产 versionCode(${archiveVersion.versionCode}) " +
+                        "与发布标注($releaseVersionCode) 不一致"
+                )
+            }
+            when (action) {
+                ApkInstallAction.INSTALL -> {
+                    openFileUri(uri, IntentType.from(fileName))
+                }
+
+                ApkInstallAction.CONFIRM_SAME_VERSION -> {
+                    if (archiveVersion == null || installedVersion == null) return
+                    val intent = AppUpdateInstallActivity.sameVersionIntent(
+                        this,
+                        uri,
+                        fileName,
+                        archiveVersion.versionCode,
+                        installedVersion.versionCode
+                    )
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                }
+
+                ApkInstallAction.CONFIRM_DOWNGRADE -> {
+                    if (archiveVersion == null || installedVersion == null) return
+                    val intent = AppUpdateInstallActivity.downgradeIntent(
+                        this,
+                        uri,
+                        fileName,
+                        archiveVersion.versionCode,
+                        installedVersion.versionCode
+                    )
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                }
+
+                ApkInstallAction.REJECT_UNREADABLE_APK ->
+                    rejectAppUpdate(R.string.app_update_invalid_package)
+
+                ApkInstallAction.REJECT_CURRENT_VERSION_UNKNOWN ->
+                    rejectAppUpdate(R.string.app_update_current_version_unknown)
+
+                ApkInstallAction.REJECT_FOREIGN_PACKAGE ->
+                    rejectAppUpdate(R.string.app_update_different_package)
+            }
+        }.onFailure {
+            AppLog.put("处理应用更新安装包出错", it)
+        }
+    }
+
+    private fun rejectAppUpdate(message: Int) {
+        val text = getString(message)
+        AppLog.put(text)
+        toastOnUi(text)
     }
 
     override fun startForegroundNotification() {
@@ -419,9 +607,10 @@ class DownloadService : BaseService() {
                         servicePendingIntent<DownloadService>(action, downloadInfo.id.toInt()) {
                             putExtra("downloadId", downloadInfo.id)
                             putExtra("fileName", downloadInfo.fileName)
+                            putExtra("isAppUpdate", downloadInfo.isAppUpdate)
+                            putExtra("versionCode", downloadInfo.versionCode)
                             if (action == IntentAction.start) {
                                 putExtra("url", downloadInfo.url)
-                                putExtra("isAppUpdate", downloadInfo.isAppUpdate)
                                 putExtra("notificationId", downloadInfo.notificationId)
                             }
                         }
@@ -521,6 +710,7 @@ class DownloadService : BaseService() {
         val fileName: String,
         val notificationId: Int,
         val isAppUpdate: Boolean,
+        val versionCode: Long = 0L,
         val startTime: Long = System.currentTimeMillis(),
         var progress: Int = 0,
         var max: Int = 0,
