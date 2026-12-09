@@ -40,7 +40,7 @@
 | 单文件 JS（`// ==Pack==` 头） | 只有 JS 组件、无图标/页面文件 | 不能声明 DEX/native；不能声明 `ui`（无文件可引用）；仍可用 `@ttsEngine`/`@contentHook` 头键；头键与正文有行数/长度上限 |
 | ZIP（根条目 `pack.json`） | JS/DEX/native 任意组合、`ui` 图标与页面、需要随包资源 | `pack.json` 必须在 ZIP 根目录，不能包一层目录；条目名走 `RelativePath` 规则 |
 
-本教程的演示包用 ZIP：它既能演示 manifest 全字段写法，也方便演示“构建”这一步。
+本教程的演示包用 ZIP：它既能演示 manifest 全字段写法，也方便演示“构建”这一步。单文件 JS 的头键写法、校验与免构建用法见 §2.5。
 
 ---
 
@@ -91,8 +91,8 @@ demo-source-tools/
 - `versionCode` 用于覆盖升级，必须从 1 起严格递增；
 - `packLib` 是版本门，推荐 `">=1.0.0 <2.0.0"`；
 - `components` 与 `commands` 不能为空；命令必须引用已声明组件；
-- 能力只是声明：使用 `mcpTools`/`apiRoutes`/`selfTests`/`ttsEngines`/`ui`/`hooks`/`source:true` 命令时，
-  必须同时声明对应能力，否则 manifest 校验直接拒绝；
+- 能力只是声明：使用 `mcpTools`/`apiRoutes`/`selfTests`/`ttsEngines`/`ui`/`hooks`/`tasks`/`source:true` 命令时，
+  必须同时声明对应能力（`tasks` 对应 `SCHEDULER`），否则 manifest 校验直接拒绝；
 - 不声明 `network` 就是“无网络”，包内 HTTP 原语会拒绝一切请求。
 
 ### 2.2 JS 命令协议
@@ -108,6 +108,9 @@ globalThis.__packExports = {
 };
 ```
 
+- **语法按 ES5 写**：宿主 JS 运行时是 Rhino 沙箱，不保证完整支持 ES6+（`let`/`const`、箭头函数、
+  模板字符串、`class`、`Promise` 等以设备实际 Rhino 为准）；样例 `main.js:3` 明确要求“语法保持 ES5”。
+  Node `--check`/§3.3 的 `node:vm` 能通过 ES2020 语法，不代表设备能编译执行（见 §3.6）。
 - 命令名与 `__packExports` 属性一一对应；
 - 入参是唯一一个 JSON 值（对象/数组/标量/null）；空字符串表示 `null`；
 - 返回值必须可 JSON 序列化：函数、循环引用、Java 对象、超过 1,048,576 字符或 64 层深度的值会被拒绝；
@@ -137,12 +140,49 @@ globalThis.__packExports = {
 - `hooks`：内容净化挂点。每个 hook 绑定一个命令，宿主在阅读净化链里调用；需要能力
   `CONTENT_HOOK`。详见本文 §7.6。
 
+### 2.5 单文件 JS 包（可选格式）
+
+只含 JS 组件、没有图标/页面文件时，可以不建目录、不打包 ZIP：把 `// ==Pack==` 头放在文件开头，
+`// ==/Pack==` 之后写正文（导入器把头之后的正文存为 `main.js`）。头键一行一个 `// @键 值`，
+`@capability`/`@command`/`@selfTest` 等可重复；完整头键表见 `docs/pack-spec.md` §14。
+
+```js
+// ==Pack==
+// @id hello-js
+// @name Hello JS
+// @version 1.0.0
+// @versionCode 1
+// @packLib >=1.0.0 <2.0.0
+// @description Minimal single-file JS pack sample
+// @capability SELF_TEST
+// @command hello
+// @command echo
+// @selfTest smoke hello
+// ==/Pack==
+globalThis.__packExports = {
+    hello: function (arg) {
+        return { ok: true, runtime: "js", echo: arg === null ? null : arg };
+    },
+    echo: function (arg) {
+        return arg;
+    }
+};
+```
+
+- 该形态不能声明 DEX/native、`ui`、`deviceProfile`（头键按未知键拒绝）；需要它们时用 ZIP 包；
+- 单文件不需要 §4 的 ZIP 构建：文件本身就是交付物，可直接交给 §3.5 的
+  `node tools/pack-check.mjs <文件>` 校验，并按 §5 的 `.js` 入口导入；
+- 完整样例：`sample-packs/hello-js/hello-js.pack.js`。
+
 ---
 
 ## 3. 本地验证（可执行）
 
 App 导入校验是最终权威；在打包前可以先做下面这些**本机检查**。它们不能替代 Gradle 构建/单测/设备验收。
-推荐先跑 §3.5 的仓库自带校验工具（与导入器规则同源），再用 §3.1–§3.4 的手写检查补充命令逻辑冒烟。
+
+推荐顺序：先做 §3.1–§3.4 的手写检查（`node --check`、JSON、命令冒烟、manifest 结构），再按 §4 构建 ZIP，
+最后跑 §3.5 的仓库自带校验工具。**§3.5 的 CLI/HTML 都按文件读取，不接受目录**（传目录会报
+`EISDIR` 读文件失败）；ZIP 包必须先按 §4 构建，单文件 JS 包则可以直接把 `.js` 文件交给 §3.5。
 
 ### 3.1 JS 语法
 
@@ -205,6 +245,10 @@ if (!JSON.parse(detail.items[0].content).text) throw new Error('review protocol 
 console.log('harness OK', search.total, chapters.length, polished.paragraphs);
 ```
 
+脚本里的命令名（`search`/`book`/`chapters`/`chapter`/`polish`/`reviews`）和 `search.total !== 2` 是
+`demo-source-tools` 的固定断言，**不能原样套到别的包**：换成你自己 `__packExports` 的命令名、参数与
+预期返回值（不存在的命令会让脚本直接报错）。
+
 上面是精简版脚本（只打印一行 `harness OK …`）。本教程交付时另跑了覆盖全部 8 个命令与 `pack://` arg
 解码的扩展版脚本，实际输出：
 
@@ -235,6 +279,7 @@ allowed = {
     "schemaVersion", "id", "name", "version", "versionCode", "packLib",
     "description", "author", "capabilities", "network", "components",
     "commands", "mcpTools", "apiRoutes", "selfTests", "ttsEngines", "ui", "hooks",
+    "tasks", "deviceProfile",
 }
 assert set(m) <= allowed, set(m) - allowed
 caps = set(m["capabilities"])
@@ -246,7 +291,7 @@ for command in m["commands"]:
         assert "SOURCE_COMMANDS" in caps
 for case in m["selfTests"]:
     assert case["command"] in commands
-print("manifest structural check OK")
+print(f"manifest structural check OK: {m['id']} {len(m['commands'])} commands, {len(m['selfTests'])} self-tests")
 ```
 
 本机实际输出：
@@ -295,6 +340,9 @@ node tools/pack-check.mjs --no-self-test <包>   # 只做静态检查，不运�
 node tools/pack-check.mjs --verbose <包>        # 人类可读输出中列出全部检查与更多日志
 ```
 
+- 输入是**文件**：`.zip`、`.pack`、`.js`（单文件 JS 包，按文件头识别格式，扩展名只作提示）。
+  **目录不是输入**——传入含 `pack.json` 的目录会以 `EISDIR: illegal operation on a directory`
+  读文件失败并退出 1；ZIP 包请先按 §4 构建，单文件 JS 可直接传。
 - `--json`：stdout 只含一个 JSON 对象，包含 `packages[].checks`（最多 2000 条）、完整
   `packages[].counts`、`checksTruncated`、`selfTests`、`boundaries` 与 `summary.exitCode`。
 - 退出码：
@@ -323,13 +371,16 @@ node tools/pack-check.mjs --verbose <包>        # 人类可读输出中列出�
 ### 3.6 本地检查覆盖不到什么
 
 - manifest 的语义校验（组件引用、能力门、路径包含性、UI 图标/页面存在性）由宿主导入器执行；
-- JS 沙箱可用的全局对象与原语由宿主 Rhino 运行时决定，Node 通过不代表 Rhino 通过；
+- JS 沙箱可用的全局对象与原语由宿主 Rhino 运行时决定，Node 通过不代表 Rhino 通过；Rhino 也不保证完整
+  ES6+，`node --check` 能过的箭头函数/模板字符串等写法仍可能在设备上编译失败——按 §2.2 保持 ES5；
 - DEX/native 的装载、ABI、memfd 行为必须用对应构建与设备验证；
 - 自检、超时、配额、红牌展示只有 App 内才能验收。
 
 ---
 
 ## 4. 构建 ZIP（实际执行）
+
+单文件 JS 包跳过本节：头块 + 正文的文件本身就是交付物，直接按 §3.5 校验、按 §5 导入。以下只针对 ZIP 包。
 
 ### 4.1 Windows PowerShell
 
@@ -391,14 +442,14 @@ ef230a75508458b1d0d9de743362da298ab6f12aba978b5c42b629dfde77139c *demo-source-to
 
    本仓库的工具链环境变量（JDK/SDK/Gradle 缓存位置）见工作区根 `AGENTS.md`。
 
-2. 打开 **设置 → 其它设置 → 扩展包管理**。
+2. 打开 **我的（底部导航）→ 其它设置 → 扩展包管理**（英文界面：**Me → Other settings → Extension packs**）。
 3. 选择导入入口：
-   - 右上角菜单 → **本地导入**，选择 `demo-source-tools.zip`（导入器接受 `.zip`/`.pack`/`.js`）；
-   - 右上角菜单 → **网络导入**：输入 HTTPS 包地址，或 §8 的深链（`legado://`/`legado-ryz://`/`yuedu://` 的 `/import/pack`）。地址经受限下载器获取后进入确认框。纯 URL 不携带声明哈希；需要校验下载完整性时用含 `sha256` 的深链——该参数比对的是**原始下载字节**的 SHA-256（即 §4.3 `sha256sum` 的值），确认框会以“下载字节 SHA-256”展示同一口径的实际值，可与该参数/发布值核对；它与确认框里的“内容 SHA-256”（`pack-content/v1` 内容树摘要，见 §5.2）不是同一口径，两者不能互相替代；
-   - 右上角菜单 → **粘贴导入**：读取剪贴板中的同一类链接（HTTPS/深链/`content://`、`file://`），走同一下载/确认链路；剪贴板为空时只提示，不发请求；
-   - 右上角菜单 → **扫码导入**：扫描包含上述链接的二维码，结果走同一链路；
-   - 右上角菜单 → **仅验证导入**：选同一个包文件后执行与导入完全相同的 prepare 校验，逐项显示 通过/失败（含错误码）/未执行，随后立即丢弃暂存；不安装、不登记预览、不执行包代码。发布前建议先跑一遍，细节见 §5.1；
-   - 右上角菜单 → **开发模式：本地文件夹直载**：直接选择扩展包目录（`pack.json` 必须在该目录根下），App 把目录内容打成临时 ZIP 后汇入与“本地导入”完全相同的预览、确认与授权管线，用于作者联调；提交后在扩展包管理页存续期间于同进程内监听该目录，改 `main.js` 等文件即自动覆盖重载（包 id/权限变化需重新确认），目录 URI 不落盘。规则与边界见 §5.2；
+   - 右上角菜单 → **本地导入 (Import local)**，选择 `demo-source-tools.zip`（导入器接受 `.zip`/`.pack`/`.js`）；
+   - 右上角菜单 → **网络导入 (Import from URL)**：输入 HTTPS 包地址，或 §8 的深链（`legado://`/`legado-ryz://`/`yuedu://` 的 `/import/pack`）。地址经受限下载器获取后进入确认框。纯 URL 不携带声明哈希；需要校验下载完整性时用含 `sha256` 的深链——该参数比对的是**原始下载字节**的 SHA-256（即 §4.3 `sha256sum` 的值），确认框会以“下载字节 SHA-256”展示同一口径的实际值，可与该参数/发布值核对；它与确认框里的“内容 SHA-256”（`pack-content/v1` 内容树摘要，见 §5.2）不是同一口径，两者不能互相替代；
+   - 右上角菜单 → **粘贴导入 (Paste import)**：读取剪贴板中的同一类链接（HTTPS/深链/`content://`、`file://`），走同一下载/确认链路；剪贴板为空时只提示，不发请求；
+   - 右上角菜单 → **扫码导入 (Scan QR code)**：扫描包含上述链接的二维码，结果走同一链路；
+   - 右上角菜单 → **仅验证导入 (Validate only)**：选同一个包文件后执行与导入完全相同的 prepare 校验，逐项显示 通过/失败（含错误码）/未执行，随后立即丢弃暂存；不安装、不登记预览、不执行包代码。发布前建议先跑一遍，细节见 §5.1；
+   - 右上角菜单 → **开发模式：本地文件夹直载 (Dev mode: load local folder)**：直接选择扩展包目录（`pack.json` 必须在该目录根下），App 把目录内容打成临时 ZIP 后汇入与“本地导入”完全相同的预览、确认与授权管线，用于作者联调；提交后在扩展包管理页存续期间于同进程内监听该目录，改 `main.js` 等文件即自动覆盖重载（包 id/权限变化需重新确认），目录 URI 不落盘。规则与边界见 §5.2；
    - 在文件管理器里用“打开方式”打开 `.pack`、`.pack.zip`、`.pack.js`，或把 ZIP 包/`.pack` 分享到 App。App 先按内容探测（ZIP 根条目 `pack.json`，或单文件第一个非空行 `// ==Pack==`），命中后进入扩展包确认框，不会把 `.pack.js` 当书源 JS 执行；
    - 点击作者发布的深链：`legado://import/pack?src=<HTTPS 包地址>`，可附加 `&sha256=<64 位十六进制>`。本 fork 另注册 `legado-ryz://import/pack?...`，与其它 Legado 构建并存时用它可避免抢 `legado` scheme。
 4. 深链 / 分享 / 打开，以及管理页内的网络 / 粘贴 / 扫码 / 开发模式入口，都会先下载或读取文件（开发模式先把目录打成临时 ZIP），再弹出**同一个**导入确认对话框。核对：
@@ -410,14 +461,15 @@ ef230a75508458b1d0d9de743362da298ab6f12aba978b5c42b629dfde77139c *demo-source-to
    - DEX/native 可信代码警告（本包没有）；
    - `network=open` 必须勾选同意才能安装（本包没有）；写工具默认不勾选。
 5. 点“安装”。此阶段只发布 manifest 元数据，不执行包代码。
-6. 回到列表，打开右侧开关**启用**包。
+6. 回到列表：新导入的包提交后默认**已启用**（右侧开关为开、状态显示「已启用」/`Enabled`），一般无需再操作。
+   只有你此前手动关过开关（升级会保留原开关状态），或列表显示已停用时，才需要打开右侧开关**启用**。
 7. 首次被书源/自检/路由调用时才加载 `main.js`。
 
 导入入口为本地文件（SAF）、本地文件夹（开发模式）、文件打开/分享、包链接（浏览器打开深链，或管理页内的网络/粘贴/扫码入口）几类；没有仓库索引或包签名校验。深链与管理页文本入口的下载仍会弹确认与授权对话框，不是无提示安装；默认只接受公网 HTTPS。目标为明文 HTTP 或解析到私网/环回/链路本地地址时，下载前必须由用户显式选择「局域网开发用途」（深链同样要确认，不能借宿主隐式访问）；公网明文一律拒绝。深链的发布与校验和用法见 §8，设备验收由仓库统一门禁执行。
 
 ### 5.1 仅验证不安装
 
-**设置 → 其它设置 → 扩展包管理 → 右上角菜单 → 仅验证导入**，选择 `.zip`/`.pack`/`.js` 后不会弹出安装确认框，而是直接展示校验报告。它复用正式导入的同一套 `prepareImport` 暂存/校验，因此报告呈现的导入校验结论与正式导入一致（注册冲突与运行期项目见下文）；区别只在收尾：
+**我的 → 其它设置 → 扩展包管理 → 右上角菜单 → 仅验证导入 (Validate only)**，选择 `.zip`/`.pack`/`.js` 后不会弹出安装确认框，而是直接展示校验报告。它复用正式导入的同一套 `prepareImport` 暂存/校验，因此报告呈现的导入校验结论与正式导入一致（注册冲突与运行期项目见下文）；区别只在收尾：
 
 - 不登记预览 token、不写 `current.json`、不更新注册表，也不授权任何工具/路由；
 - 校验结束后立即丢弃本次暂存（`.staging/<token>`）、输入临时文件（`.incoming/<token>.import`）、无内容的 `.incoming` 目录与包骨架；任一项清理失败会作为 `[IO_FAILED]` 红牌出现在报告的「丢弃暂存」项，而不是静默忽略。若校验在清理阶段被取消（没有报告可返回），本次全部清理失败会直接持久写入管理器的诊断存储（同样 `[IO_FAILED]` 红牌），不会随取消一起丢失；
@@ -431,7 +483,7 @@ ef230a75508458b1d0d9de743362da298ab6f12aba978b5c42b629dfde77139c *demo-source-to
 | 探测包格式 | 按内容判定 ZIP / 单文件 JS，文件名只是提示 |
 | ZIP 结构、路径与限额 | 条目数/总解压/单文件上限、路径包含性、压缩方法、重复与符号链接条目 |
 | 定位并读取 pack.json | 根条目存在、字节/字符上限、严格 UTF-8 |
-| manifest JSON 与语义校验 | 严格 JSON、未知字段、`schemaVersion`、id/版本、`packLib` 版本门、能力门、network、components/commands/mcpTools/apiRoutes/selfTests/ttsEngines/ui/hooks 交叉引用（§2–§13） |
+| manifest JSON 与语义校验 | 严格 JSON、未知字段、`schemaVersion`、id/版本、`packLib` 版本门、能力门、network、components/commands/mcpTools/apiRoutes/selfTests/ttsEngines/ui/hooks/tasks/deviceProfile 交叉引用（§2–§13） |
 | 单文件包头与 manifest | `// ==Pack==` 头、行数/字符上限、重复指令、空正文（§14） |
 | 解包/写入暂存 | 实际字节与声明一致、目录/条目不冲突 |
 | 声明的组件文件 | 组件路径存在且不越出包目录 |
@@ -442,7 +494,7 @@ ef230a75508458b1d0d9de743362da298ab6f12aba978b5c42b629dfde77139c *demo-source-to
 
 ### 5.2 开发模式：本地文件夹直载（作者联调）
 
-**设置 → 其它设置 → 扩展包管理 → 右上角菜单 → 开发模式：本地文件夹直载**，直接选择扩展包目录：系统文件夹选择器返回 `content://` 树，应用内文件夹选择与手动输入返回 `file://` 目录。所选目录的 `pack.json` 必须位于**根目录**（不是 `demo/pack.json` 这种多套一层）。App 会先把目录内容打包成缓存中的临时 ZIP，再走与“本地导入”**完全相同**的 `prepareImport` → 确认对话框 → 授权 → `commitImport` 管线；首次装载以及权限/包 id 变化时都必须确认，不执行包代码。提交成功后，在扩展包管理页存续期间，App 会在当前进程内持续监听该目录：包 id 与权限哈希不变时沿用上次授权自动覆盖提交（改 `main.js` 即生效、免打包），权限或包 id 变化则停止自动重载并要求重新确认。
+**我的 → 其它设置 → 扩展包管理 → 右上角菜单 → 开发模式：本地文件夹直载 (Dev mode: load local folder)**，直接选择扩展包目录：系统文件夹选择器返回 `content://` 树，应用内文件夹选择与手动输入返回 `file://` 目录。所选目录的 `pack.json` 必须位于**根目录**（不是 `demo/pack.json` 这种多套一层）。App 会先把目录内容打包成缓存中的临时 ZIP，再走与“本地导入”**完全相同**的 `prepareImport` → 确认对话框 → 授权 → `commitImport` 管线；首次装载以及权限/包 id 变化时都必须确认，不执行包代码。提交成功后，在扩展包管理页存续期间，App 会在当前进程内持续监听该目录：包 id 与权限哈希不变时沿用上次授权自动覆盖提交（改 `main.js` 即生效、免打包），权限或包 id 变化则停止自动重载并要求重新确认。
 
 规则与边界：
 
@@ -458,12 +510,12 @@ ef230a75508458b1d0d9de743362da298ab6f12aba978b5c42b629dfde77139c *demo-source-to
 
 ## 6. 自检
 
-1. 扩展包管理列表 → 条目右侧菜单 → **运行自检**；
+1. 扩展包管理列表 → 条目右侧菜单 → **运行自检 (Run self-test)**；
 2. 报告按 runId 展示用例状态、耗时、输出与诊断；
 3. 演示包声明了两个用例：
    - `search-default`：以空参数调用 `search`，应 PASS；
    - `reviews-summary`：以空参数调用 `reviews`（默认 summary），应 PASS。
-4. 菜单 → **查看自检报告** 可在不执行包代码的情况下重新读取最近一次报告。
+4. 菜单 → **查看自检报告 (View self-test report)** 可在不执行包代码的情况下重新读取最近一次报告。
 
 自检的边界：
 
@@ -486,6 +538,22 @@ var json = java.engineCall("demo-source-tools", "search",
     JSON.stringify({ keyword: key, page: page }));
 var data = JSON.parse(json);
 ```
+
+**放在哪里、怎么触发**：
+
+- **JS 书源**：写在 `search(key, page)` 等函数体里，函数返回值就是书源结果；导入 JS 书源后搜索任意
+  关键字即触发一次真实调用。完整写法见 `sample-packs/demo-sources/demo.engine-source.js` 的
+  `search`/`getContent`。
+- **规则书源**：写在已有可执行规则的 `@js:` 或 `<js>…</js>` 里（如 `ruleContent.content`）；规则字段
+  要等一次抓取响应之后才执行，所以 `searchUrl` 本身必须是真实网址或 §7.3 的 `pack://`。触发时机跟随
+  规则所在链路：搜索时宿主先请求 `searchUrl` 再把响应交给搜索规则；`ruleContent.content` 这类正文
+  规则在打开章节、抓到正文后执行（其中都可调用 `engineCall`）。
+  `sample-packs/demo-sources/demo.rule-source.json` 的 `ruleContent.content` 就是抓取正文后调用 `polish`。
+- **`searchUrl` 的 `@js:` 必须返回可抓取 URL**：`AnalyzeUrl` 把求值结果当作下一次请求的地址。返回
+  `engineCall` 的 HTML/JSON 文本不会成为响应体——它会被拼成 `bookSourceUrl` 下的相对路径（如
+  `https://demo.invalid/...`）或原样当作 URL，请求通常以 `UnknownHost`/非法 URL 失败；`data:` 也不在
+  字符串抓取出口的支持范围内（只用于字节/流出口）。要让包结果直接充当搜索/详情/目录的抓取响应，
+  改用 §7.3 的 `pack://`。
 
 契约（实现：`app/src/main/java/io/legado/app/help/pack/PackSourceBridge.kt`）：
 
@@ -522,7 +590,7 @@ var data = JSON.parse(json);
 
 ### 7.3 `pack://` 路由（把包结果当抓取响应）
 
-开启 **设置 → 其它设置 → 「pack:// 路由」**（默认关闭）后，书源/订阅源可以把抓取 URL 写成：
+开启 **我的 → 其它设置 → 「pack:// 路由」 (pack:// URL routing)**（默认关闭）后，书源/订阅源可以把抓取 URL 写成：
 
 ```text
 pack://<包id>/<命令>?arg=<URL 编码的 JSON>
@@ -691,12 +759,12 @@ manifest：
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
 | `MANIFEST_INVALID`，指向未知字段 | manifest 写了当前版本不支持的字段（如拼错的 `hook`/`ui` 子字段） | 对照 `docs/pack-spec.md` 字段表；未知字段一律删除 |
-| `MANIFEST_INVALID`，能力门 | 用了 `source:true`/`selfTests`/`ttsEngines`/`ui`/`hooks` 但没声明对应能力 | 补 `SOURCE_COMMANDS`/`SELF_TEST`/`TTS`/`UI`/`CONTENT_HOOK` |
+| `MANIFEST_INVALID`，能力门 | 用了 `source:true`/`selfTests`/`ttsEngines`/`ui`/`hooks`/`tasks` 但没声明对应能力 | 补 `SOURCE_COMMANDS`/`SELF_TEST`/`TTS`/`UI`/`CONTENT_HOOK`/`SCHEDULER` |
 | `PACKLIB_INCOMPATIBLE` | `packLib` 与宿主框架版本不匹配 | 改为 `">=1.0.0 <2.0.0"` 或按宿主版本调整 |
 | `PACK_NOT_FOUND` | 包未安装，或 id 写错 | 安装包；书源可加 `requiredPacks` 获得安装指引 |
 | `PACK_DISABLED` / `NEEDS_RESTART` | 包被停用/需重启 | 启用；必要时重启进程 |
 | `PERMISSION_DENIED` | 命令没有 `source:true`，或书源调了未导出命令 | 在 manifest 命令上加 `"source": true` 并声明 `SOURCE_COMMANDS` |
-| `PACK_ROUTE_DISABLED` | 总开关未开 | 设置 → 其它设置 → 打开「pack:// 路由」 |
+| `PACK_ROUTE_DISABLED` | 总开关未开 | 我的 → 其它设置 → 打开「pack:// 路由」 |
 | `PACK_ROUTE_TEXT_ONLY` | 用 pack:// 取图片/音频/上传/字节流 | 一期只支持文本响应；这些出口改用真实 URL |
 | `PACK_ROUTE_INVALID` | URL 路径/arg/百分号编码不合法，或带 `,{...}` 选项 | 用 `encodeURIComponent(JSON.stringify(...))` 生成 arg |
 | 自检失败但命令手测正常 | 自检参数为空，命令未处理 `null` | 命令对空参数给默认值 |
@@ -711,7 +779,7 @@ manifest：
 - [ ] `versionCode` 已递增；`packLib` 与目标宿主匹配；
 - [ ] 每个命令引用已声明组件；JS 入口定义了对应 `__packExports`；
 - [ ] 需要书源调用的命令有 `source:true` 且声明 `SOURCE_COMMANDS`；
-- [ ] 每个可选段都有对应能力声明（`MCP_TOOLS`/`API_ROUTES`/`SELF_TEST`/`TTS`/`UI`/`CONTENT_HOOK`）；
+- [ ] 每个可选段都有对应能力声明（`MCP_TOOLS`/`API_ROUTES`/`SELF_TEST`/`TTS`/`UI`/`CONTENT_HOOK`/`SCHEDULER`）；
 - [ ] 未声明 `network` 时包内没有任何网络调用；声明 `open` 时有 `reason` 并准备导入告知；
 - [ ] 所有包内路径是 `RelativePath`，不越出包目录；
 - [ ] 自检覆盖最小路径，且能处理空参数；
