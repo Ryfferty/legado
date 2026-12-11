@@ -45,7 +45,26 @@ globalThis.__packExports = {
 | `cookieClear` | `(jarName?: string) → void` | 清空默认罐或命名罐（内存＋磁盘全清，写回空 `{"cookies":[]}`）；门与 `http` 完全一致（需 `HTTP` 能力且网络非 `none`）；`jarName` 规则见 §3 |
 | `cryptoDigest` | `(algorithm, dataBase64) → string` | 摘要，Base64 出 |
 | `cryptoHmac` | `(algorithm, keyBase64, dataBase64) → string` | HMAC |
-| `cryptoCipher` | `(spec, keyBase64, ivBase64?, dataBase64) → string` | 加解密 |
+| `cryptoCipher` | `(spec, keyBase64, ivBase64?, dataBase64) → string` | **加密**（`Cipher.ENCRYPT_MODE`），不会执行解密 |
+| `cryptoDecipher` | `(spec, keyBase64, ivBase64?, dataBase64) → string` | **解密**（`Cipher.DECRYPT_MODE`）；自宿主 `3.2612xx00` 起提供（占位，发版时回填精确版号） |
+
+**`cryptoCipher` 与 `cryptoDecipher`（加密/解密分离）**：旧 `cryptoCipher` 只做加密，签名、结果与错误行为保持不变；解密必须调用新增的 `cryptoDecipher`。两者共享 spec/算法映射，但互不代替——框架不会用加密结果回答解密请求。
+
+- JS 精确形式：`__packApi.cryptoDecipher(spec, keyBase64, ivBase64, dataBase64)`。**四个位置固定**；IV 无值时第三位写 `null` 或 `undefined`（`optionalString` 同款解析），空字符串表示提供了空 IV，二者不等价；不得把 `dataBase64` 移到第三位。
+- `spec`：`ALG[/MODE[/PADDING]]`，与 `cryptoCipher` 同款解析（整体 trim、1～3 段、无空白段）；算法 token 大小写不敏感，mode/padding 转大写后交真实 JCA provider。框架不猜方向、不自动换算法或 padding，也不宣称任意 mode/padding 组合在目标平台可用。
+- key/IV/data：`keyBase64` 为原始 key bytes；RSA 接受 DER PKCS#8 私钥或 DER X.509 公钥，PEM／PKCS#1 文本不自动解码（`INVALID_REQUEST`）。**RSA 语义点名：X.509 公钥方向的 `decipher` 是验签式／公钥逆向用途（与旧 `cryptoCipher` 的公钥优先顺序一致），不是标准 RSA 解密；标准 RSA 解密请用 PKCS#8 私钥。** `ivBase64` 为 `null` 表示未提供；RSA／RC4／ARCFOUR 禁非 null IV（含空数组）；CBC/CTR 等缺失 IV 由 JCA 拒绝，框架不生成随机 IV 假装成功。`dataBase64` 为原始密文字节。
+- 返回编码：解密后**原始明文字节**的 RFC 4648 标准带 padding Base64 字符串（二进制安全：明文可含 NUL／非 UTF-8，不做文本解码猜测）；入参族同为标准 Base64，空字符串表示空 bytes；结果受 `MAX_JSON_CHARS = 1,048,576` 上限约束。
+- 能力与错误：需要 `CRYPTO`（未声明＝`PERMISSION_DENIED`）；不认识算法、provider 缺 transformation 或 padding＝`CRYPTO_UNSUPPORTED`；spec/key/IV/块长/坏 padding 等＝`INVALID_REQUEST`；取消保持 `PackCancelledException` 原类型；诊断 path 为 `crypto.decipher`。错误信息不包含 key、IV、密文或明文。
+- provider：框架不安装、不替换 JCA provider；SM4 等只有在宿主 provider 真实实现时可用，缺失即显式 `CRYPTO_UNSUPPORTED`，不会用别的算法兜底。
+- 版本边界：`cryptoDecipher` 自本批实际发行的宿主版本起提供，占位 `3.2612xx00`（**发版时回填精确版号**，发布说明同步）。更早的宿主没有该函数，调用会显式缺函数失败；旧宿主上的 `cryptoCipher` 语义不变。包可用 `typeof __packApi.cryptoDecipher === 'function'` 探测并在旧宿主提示“宿主过旧请升级”（作者侧优雅降级），框架侧仍 fail-loud，禁止回落 `cryptoCipher` 冒充解密。`packLib` 保持 `1.0.0`，manifest 版本门不变。
+- 示例（AES/CBC/PKCS5Padding；`ivBase64` 无值时写 `null`）：
+
+  ```js
+  const plainTextBase64 = __packApi.cryptoDecipher(
+      'AES/CBC/PKCS5Padding', keyBase64, ivBase64, cipherTextBase64);
+  ```
+
+  算法识别与映射的逐项清单见 §13.1。
 
 另有 `invokeComponent(componentId, command, argJson, call)` 供包内组件互调（由运行时提供 call，不由脚本传参）。
 
@@ -324,4 +343,62 @@ manifest 声明的字段＝覆盖值，未声明的白名单字段＝宿主真�
   XML 与 logcat 见 `.zcode/b4-item19-device-xml/`。
 - `sample-packs/demo-source-tools/` 与 `sample-packs/demo-sources/` 本轮只做了本机 Node 语法/命令冒烟、JSON 解析与 ZIP 条目校验，**未在 App 内导入、搜索或阅读验收**；教程 `docs/pack-authoring.md` 记录了实际执行的命令与输出。
 - JS 沙箱的 Rhino 实装细节（`runtime/js/JsPackRuntimeProvider.kt`、`ContextPrimitives.kt`）与 DEX/native provider（`runtime/dex/`、`runtime/nativebridge/`）本轮只核对了契约层，未逐行复核。
-- `CRYPTO_UNSUPPORTED` 覆盖的算法集合、KV 键格式限制在 `primitives/PackCryptoImpl.kt`、`PackKeyValueStoreImpl.kt`，本文未展开；包作者勿假设超出本文列出的算法可用。
+- KV 键格式限制在 `PackKeyValueStoreImpl.kt`，本文不展开。
+- `CRYPTO_UNSUPPORTED` 覆盖的算法集合见 §13.1（按 `primitives/PackCryptoImpl.kt` 实际映射逐项列出）；包作者勿假设超出 §13.1 列出的能力可用。
+
+### 13.1 加密算法映射（`primitives/PackCryptoImpl.kt` 实际实现）
+
+以下表格逐条对应当前源码中的 `mapDigest`、`mapHmac` 与 `cipher`/`decipher` 的分支，是**实现事实**，不属于 §13 的未验证项。别名匹配只发生在框架层；真正的算法实现由平台 JCA provider 提供，框架不安装、不替换 provider。
+
+#### digest（`mapDigest`）
+
+匹配前对输入 `trim`、转大写并把 `_` 替换为 `-`；空算法名＝`CRYPTO_UNSUPPORTED`。未命中时把 **trim 后的原名**（保留原始大小写）交给 `MessageDigest.getInstance`，因此不是封闭白名单，但也不代表目标平台一定实现。
+
+| 识别名 | 映射到的 JCA 算法名 | 当前实现可用性 |
+| --- | --- | --- |
+| `MD5` | `MD5` | 平台 provider（常见 JDK/Android 提供） |
+| `SHA1`、`SHA-1` | `SHA-1` | 平台 provider |
+| `SHA224`、`SHA-224` | `SHA-224` | 平台 provider |
+| `SHA256`、`SHA-256` | `SHA-256` | 平台 provider |
+| `SHA384`、`SHA-384` | `SHA-384` | 平台 provider |
+| `SHA512`、`SHA-512` | `SHA-512` | 平台 provider |
+| `SHA3-256` | `SHA3-256` | **受平台 provider 影响**（旧 Android/JVM 可能不支持） |
+| `SHA3-512` | `SHA3-512` | **受平台 provider 影响** |
+| `SM3` | `SM3` | **受平台 provider 影响**（标准 OpenJDK 默认无；Android 依赖厂商 provider） |
+| 其他非空输入 | trim 后的原名 | 交 `MessageDigest`，由 provider 决定；不存在时 `CRYPTO_UNSUPPORTED` |
+| 空字符串 | — | `CRYPTO_UNSUPPORTED` |
+
+#### HMAC（`mapHmac`）
+
+匹配前 `trim`、删除 `-` 与 `_`、转大写；空 key（任意算法）＝`INVALID_REQUEST`。
+
+| 识别名（归一化后） | 映射到的 JCA 算法名 | 当前实现可用性 |
+| --- | --- | --- |
+| `HMACMD5`、`MD5` | `HmacMD5` | 平台 provider |
+| `HMACSHA1`、`SHA1` | `HmacSHA1` | 平台 provider |
+| `HMACSHA224`、`SHA224` | `HmacSHA224` | 平台 provider |
+| `HMACSHA256`、`SHA256` | `HmacSHA256` | 平台 provider |
+| `HMACSHA384`、`SHA384` | `HmacSHA384` | 平台 provider |
+| `HMACSHA512`、`SHA512` | `HmacSHA512` | 平台 provider |
+| `HMACSM3`、`SM3` | `HmacSM3` | **受平台 provider 影响** |
+| 其他 `HMAC` 前缀（归一化后长度 > 4） | `Hmac` + 后缀 | 交 provider，不保证；实际不存在时 `CRYPTO_UNSUPPORTED` |
+| 其他（含空串） | — | `CRYPTO_UNSUPPORTED` |
+
+#### cipher / decipher（封闭算法别名）
+
+`spec` 整体 trim 后按 `/` 分 1～3 段，任一段空白＝`INVALID_REQUEST`；首段转大写后只接受下表别名（不在表内＝`CRYPTO_UNSUPPORTED`），后续 mode/padding 段转大写后原样交给 JCA（框架不校验组合可用性，也不猜默认值）。`cipher` 只用 `Cipher.ENCRYPT_MODE`，`decipher` 只用 `Cipher.DECRYPT_MODE`。
+
+| 识别名 | JCA 算法名 | 约束与可用性 |
+| --- | --- | --- |
+| `AES` | `AES` | 平台 provider；mode/padding 组合由 provider 决定 |
+| `DES` | `DES` | **仅列兼容能力，不建议用于新安全设计** |
+| `DESEDE`、`3DES`、`TRIPLEDES`、`TRIPLE-DES` | `DESede` | **仅列兼容能力，不建议用于新安全设计** |
+| `RC4`、`ARCFOUR` | `ARCFOUR` | **仅列兼容能力，不建议用于新安全设计**；禁 mode/padding，禁非 null IV |
+| `SM4` | `SM4` | **受平台 provider 影响**；provider 缺失显式 `CRYPTO_UNSUPPORTED`，不用其他算法兜底 |
+| `RSA` | `RSA` | 禁 IV；key 为 DER X.509 公钥或 DER PKCS#8 私钥；公钥方向 `decipher` 是验签式/公钥逆向用途，标准解密用 PKCS#8 私钥 |
+
+补充：
+
+- provider 无对应 transformation/padding 时 `Cipher.getInstance` 失败＝`CRYPTO_UNSUPPORTED`；spec/key/IV/块长/坏 padding 等＝`INVALID_REQUEST`。
+- `SM3`／`SM4`／`SHA3-*` 与额外 `HMAC*` 后缀受平台 provider 影响：JVM 可用不代表所有 Android 版本可用，以目标设备实际 provider 为准。
+- `DES`／`3DES`／`RC4` 只作为兼容既有数据的识别能力列出，不建议用于新安全设计。

@@ -146,6 +146,11 @@ internal class ContextPrimitives(private val context: PackContext) : PackJsPrimi
         requireCapability(PackCapability.CRYPTO)
         return BinaryText.encode(context.crypto.cipher(spec, BinaryText.decode(keyBase64), ivBase64?.let(BinaryText::decode), BinaryText.decode(dataBase64)))
     }
+
+    override fun cryptoDecipher(spec: String, keyBase64: String, ivBase64: String?, dataBase64: String): String {
+        requireCapability(PackCapability.CRYPTO)
+        return BinaryText.encode(context.crypto.decipher(spec, BinaryText.decode(keyBase64), ivBase64?.let(BinaryText::decode), BinaryText.decode(dataBase64)))
+    }
 }
 
 /** RFC 4648, usable on minSdk 23 and the plain JVM without Android Base64. */

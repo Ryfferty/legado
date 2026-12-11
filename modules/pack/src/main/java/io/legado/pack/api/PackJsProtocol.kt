@@ -110,6 +110,35 @@ interface PackJsPrimitiveFacade {
         ivBase64: String?,
         dataBase64: String,
     ): String
+
+    /**
+     * Decrypts `dataBase64` under the same spec/key/IV contract as
+     * [cryptoCipher] and returns the raw plaintext bytes as RFC 4648 Base64
+     * (binary-safe: the plaintext may contain NUL or non-UTF-8 bytes and is
+     * never text-decoded). The JS bridge form is
+     * `__packApi.cryptoDecipher(spec, keyBase64, ivBase64, dataBase64)` with
+     * the four argument positions fixed; `null`/`undefined` for the third
+     * position means "no IV" (an empty IV string is a provided empty IV).
+     *
+     * The default body fails with [PackErrorCode.CRYPTO_UNSUPPORTED] (path
+     * `crypto.decipher`, message stating that the implementation does not
+     * provide decryption), exactly like [PackCrypto.decipher]'s default; it
+     * never delegates to [cryptoCipher], so a facade implementation that has
+     * not been updated to decrypt can never answer a decryption request with
+     * an encryption result.
+     */
+    fun cryptoDecipher(
+        spec: String,
+        keyBase64: String,
+        ivBase64: String?,
+        dataBase64: String,
+    ): String = throw PackException(
+        PackDiagnostic(
+            code = PackErrorCode.CRYPTO_UNSUPPORTED,
+            message = "this facade implementation does not provide decipher",
+            path = "crypto.decipher",
+        ),
+    )
 }
 
 /**

@@ -139,6 +139,9 @@ interface PackHttpClient {
  * Minimal crypto facade. Algorithms not actually implemented must throw a
  * [PackException] with [PackErrorCode.CRYPTO_UNSUPPORTED], never return empty
  * bytes or silently substitute another algorithm.
+ *
+ * [cipher] performs encryption and [decipher] performs decryption; there is
+ * no direction parameter and neither operation may stand in for the other.
  */
 interface PackCrypto {
     fun digest(algorithm: String, data: ByteArray): ByteArray
@@ -146,6 +149,24 @@ interface PackCrypto {
     fun hmac(algorithm: String, key: ByteArray, data: ByteArray): ByteArray
 
     fun cipher(spec: String, key: ByteArray, iv: ByteArray?, data: ByteArray): ByteArray
+
+    /**
+     * Decrypts [data] under the same spec/key/IV contract as [cipher], but
+     * with `Cipher.DECRYPT_MODE`. The default body fails with
+     * [PackErrorCode.CRYPTO_UNSUPPORTED] (path `crypto.decipher`, message
+     * stating that the implementation does not provide decryption) so a
+     * [PackCrypto] implementation that has not been updated to decrypt
+     * fails explicitly instead of silently encrypting; the default never
+     * delegates to [cipher].
+     */
+    fun decipher(spec: String, key: ByteArray, iv: ByteArray?, data: ByteArray): ByteArray =
+        throw PackException(
+            PackDiagnostic(
+                code = PackErrorCode.CRYPTO_UNSUPPORTED,
+                message = "this PackCrypto implementation does not provide decipher",
+                path = "crypto.decipher",
+            ),
+        )
 }
 
 /** Pack-scoped logger. The host applies ring-buffer and 100 MB disk budgets. */

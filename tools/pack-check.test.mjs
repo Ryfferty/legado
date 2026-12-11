@@ -318,6 +318,240 @@ test('CLI: a self-test that swallows an undeclared kvGet fails with PERMISSION_D
     }
 });
 
+/* 批七 cryptoDecipher：校验工具只做输入形状校验，不实现解密。以下用例
+ * 同时驱动 HTML worker 与 CLI，锁住：
+ *   1. 声明 CRYPTO 时 cryptoDecipher 一律「未验证」，绝不显示 PASS；
+ *   2. 未声明 CRYPTO 时确定性 PERMISSION_DENIED，包内 try/catch 不能吞成成功；
+ *   3. 解密未验证结果被吞掉后仍不能变成 PASS；
+ *   4. 旧 cryptoCipher 的 AES 固定向量不变（加密路径未被新桩影响）。 */
+const NIST_AES128_CBC_KEY = '2b7e151628aed2a6abf7158809cf4f3c';
+const NIST_AES128_CBC_IV = '000102030405060708090a0b0c0d0e0f';
+const NIST_AES128_CBC_PLAINTEXT = '6bc1bee22e409f96e93d7e117393172a';
+const NIST_AES128_CBC_CIPHERTEXT = '7649abac8119b246cee98e9b12e9197d';
+const DECIPHER_UNVERIFIED_TEXT = /本工具未实现解密，须在 App 验证/;
+
+function hexToBase64(hex) {
+    return Buffer.from(hex, 'hex').toString('base64');
+}
+
+function decipherFixturePack(capabilities) {
+    return {
+        id: 'decipher-worker',
+        capabilities,
+        network: { mode: 'none' },
+        components: [{ id: 'main', type: 'js' }],
+        commands: [{ name: 'hello', component: 'main' }]
+    };
+}
+
+/* 四个位置固定：第三位 IV 分别用 null / undefined 传入，data 保持在第四位。 */
+function decipherCallSource(ivLiteral, swallow) {
+    const key = JSON.stringify(hexToBase64(NIST_AES128_CBC_KEY));
+    const cipher = JSON.stringify(hexToBase64(NIST_AES128_CBC_CIPHERTEXT));
+    const call = "__packApi.cryptoDecipher('AES/CBC/NoPadding', " + key + ', ' + ivLiteral + ', ' + cipher + ')';
+    if (swallow) {
+        return 'globalThis.__packExports = { hello: function () {' +
+            'try { ' + call + '; } catch (e) {}' +
+            'return { ok: true }; } };';
+    }
+    return 'globalThis.__packExports = { hello: function () { return { plain: ' + call + ' }; } };';
+}
+
+test('shared HTML sandbox core: cryptoDecipher validates input and stays unverified', () => {
+    const workerSource = extractWorkerSource();
+    for (const [label, ivLiteral] of [['null', 'null'], ['undefined', 'undefined']]) {
+        const messages = driveWorker(
+            workerSource,
+            decipherFixturePack(['SELF_TEST', 'CRYPTO']),
+            { main: decipherCallSource(ivLiteral, false) }
+        );
+        const result = sandboxResultOf(messages);
+        assert.equal(result.status, 'unverified', 'IV ' + label + ' must stay unverified');
+        assert.notEqual(result.status, 'pass', 'the stub must never report PASS');
+        assert.equal(result.code, 'CRYPTO_UNSUPPORTED');
+        assert.match(result.message, DECIPHER_UNVERIFIED_TEXT);
+        assert.equal(result.dataJson, undefined, 'the stub must not fabricate a decrypted result');
+    }
+});
+
+test('shared HTML sandbox core: cryptoDecipher rejects bad argument types and non-canonical Base64', () => {
+    const workerSource = extractWorkerSource();
+    const cases = [
+        ["__packApi.cryptoDecipher('AES/CBC/NoPadding', 42, null, 'AA==')", 'non-string key'],
+        ["__packApi.cryptoDecipher('AES/CBC/NoPadding', 'AA==', null, 'not-base64!')", 'non-canonical Base64']
+    ];
+    for (const [call, label] of cases) {
+        const messages = driveWorker(
+            workerSource,
+            decipherFixturePack(['SELF_TEST', 'CRYPTO']),
+            { main: 'globalThis.__packExports = { hello: function () { return { plain: ' + call + ' }; } };' }
+        );
+        const result = sandboxResultOf(messages);
+        assert.equal(result.status, 'fail', label + ' must fail');
+        assert.equal(result.code, 'INVALID_REQUEST', label + ' must be INVALID_REQUEST');
+    }
+});
+
+test('shared HTML sandbox core: a swallowed cryptoDecipher unverified error still cannot pass', () => {
+    const workerSource = extractWorkerSource();
+    const messages = driveWorker(
+        workerSource,
+        decipherFixturePack(['SELF_TEST', 'CRYPTO']),
+        { main: decipherCallSource('null', true) }
+    );
+    const result = sandboxResultOf(messages);
+    assert.equal(result.status, 'unverified');
+    assert.notEqual(result.status, 'pass');
+    assert.match(result.message, DECIPHER_UNVERIFIED_TEXT);
+    assert.equal(JSON.parse(result.dataJson).ok, true, 'the pack code did run to its return');
+});
+
+test('shared HTML sandbox core: cryptoDecipher without CRYPTO fails even when swallowed', () => {
+    const workerSource = extractWorkerSource();
+    const messages = driveWorker(
+        workerSource,
+        decipherFixturePack(['SELF_TEST']),
+        { main: decipherCallSource('null', true) }
+    );
+    const result = sandboxResultOf(messages);
+    assert.equal(result.status, 'fail');
+    assert.equal(result.code, 'PERMISSION_DENIED');
+});
+
+test('shared HTML sandbox core: legacy cryptoCipher AES-CBC fixed vector is unchanged', () => {
+    const workerSource = extractWorkerSource();
+    const key = JSON.stringify(hexToBase64(NIST_AES128_CBC_KEY));
+    const iv = JSON.stringify(hexToBase64(NIST_AES128_CBC_IV));
+    const plain = JSON.stringify(hexToBase64(NIST_AES128_CBC_PLAINTEXT));
+    const messages = driveWorker(
+        workerSource,
+        decipherFixturePack(['SELF_TEST', 'CRYPTO']),
+        {
+            main: 'globalThis.__packExports = { hello: function () {' +
+                "return { cipher: __packApi.cryptoCipher('AES/CBC/NoPadding', " +
+                key + ', ' + iv + ', ' + plain + ') }; } };'
+        }
+    );
+    const result = sandboxResultOf(messages);
+    assert.equal(result.status, 'pass');
+    /* cryptoCipher returns Base64 of the ciphertext bytes; the NIST hex
+     * vector 7649abac8119b246cee98e9b12e9197d is dkmrrIEZskbO6Y6bEukZfQ==. */
+    assert.equal(JSON.parse(result.dataJson).cipher, hexToBase64(NIST_AES128_CBC_CIPHERTEXT));
+});
+
+test('CLI: a cryptoDecipher self-test is reported unverified, never as a pass', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'pack-check-decipher-'));
+    try {
+        const zipPath = join(directory, 'decipher-unverified.zip');
+        writeFileSync(zipPath, buildZip({
+            'pack.json': JSON.stringify({
+                schemaVersion: 1,
+                id: 'decipher-unverified',
+                name: 'Decipher Unverified',
+                version: '1.0.0',
+                versionCode: 1,
+                packLib: '>=1.0.0 <2.0.0',
+                capabilities: ['SELF_TEST', 'CRYPTO'],
+                components: [{ id: 'main', type: 'js', entry: 'main.js' }],
+                commands: [{ name: 'hello', component: 'main' }],
+                selfTests: [{ name: 'decipher', command: 'hello' }]
+            }),
+            'main.js': decipherCallSource('null', false)
+        }));
+        const result = spawnSync(process.execPath, [TOOL, '--json', zipPath], {
+            encoding: 'utf8',
+            maxBuffer: 64 * 1024 * 1024
+        });
+        /* The pre-existing CLI contract keeps exit 0 for an unverified self-test;
+         * consumers must read the status instead of treating exit 0 as a pass. */
+        assert.equal(result.status, 0, 'unverified keeps the existing exit-0 semantics, stderr=' + result.stderr);
+        const report = JSON.parse(result.stdout).packages[0];
+        assert.equal(report.ok, true);
+        assert.equal(report.selfTests.length, 1);
+        assert.equal(report.selfTests[0].status, 'unverified');
+        assert.notEqual(report.selfTests[0].status, 'pass');
+        assert.equal(report.selfTests[0].code, 'CRYPTO_UNSUPPORTED');
+        assert.match(report.selfTests[0].message, DECIPHER_UNVERIFIED_TEXT);
+        assert.equal(report.selfTests[0].dataJson, undefined);
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+});
+
+test('CLI: a cryptoDecipher self-test without CRYPTO fails with PERMISSION_DENIED', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'pack-check-decipher-denied-'));
+    try {
+        const zipPath = join(directory, 'decipher-denied.zip');
+        writeFileSync(zipPath, buildZip({
+            'pack.json': JSON.stringify({
+                schemaVersion: 1,
+                id: 'decipher-denied',
+                name: 'Decipher Denied',
+                version: '1.0.0',
+                versionCode: 1,
+                packLib: '>=1.0.0 <2.0.0',
+                capabilities: ['SELF_TEST'],
+                components: [{ id: 'main', type: 'js', entry: 'main.js' }],
+                commands: [{ name: 'hello', component: 'main' }],
+                selfTests: [{ name: 'decipher', command: 'hello' }]
+            }),
+            'main.js': decipherCallSource('null', true)
+        }));
+        const result = spawnSync(process.execPath, [TOOL, '--json', zipPath], {
+            encoding: 'utf8',
+            maxBuffer: 64 * 1024 * 1024
+        });
+        assert.equal(result.status, 1, 'a swallowed PERMISSION_DENIED must fail the CLI, stderr=' + result.stderr);
+        const report = JSON.parse(result.stdout).packages[0];
+        assert.equal(report.ok, false);
+        assert.equal(report.selfTests.length, 1);
+        assert.equal(report.selfTests[0].status, 'fail');
+        assert.equal(report.selfTests[0].code, 'PERMISSION_DENIED');
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+});
+
+test('CLI: the legacy cryptoCipher AES-CBC fixed vector still passes', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'pack-check-cipher-vector-'));
+    try {
+        const zipPath = join(directory, 'cipher-vector.zip');
+        const key = JSON.stringify(hexToBase64(NIST_AES128_CBC_KEY));
+        const iv = JSON.stringify(hexToBase64(NIST_AES128_CBC_IV));
+        const plain = JSON.stringify(hexToBase64(NIST_AES128_CBC_PLAINTEXT));
+        const expected = JSON.stringify(hexToBase64(NIST_AES128_CBC_CIPHERTEXT));
+        writeFileSync(zipPath, buildZip({
+            'pack.json': JSON.stringify({
+                schemaVersion: 1,
+                id: 'cipher-vector',
+                name: 'Cipher Vector',
+                version: '1.0.0',
+                versionCode: 1,
+                packLib: '>=1.0.0 <2.0.0',
+                capabilities: ['SELF_TEST', 'CRYPTO'],
+                components: [{ id: 'main', type: 'js', entry: 'main.js' }],
+                commands: [{ name: 'hello', component: 'main' }],
+                selfTests: [{ name: 'vector', command: 'hello' }]
+            }),
+            'main.js': 'globalThis.__packExports = { hello: function () {' +
+                "const out = __packApi.cryptoCipher('AES/CBC/NoPadding', " + key + ', ' + iv + ', ' + plain + ');' +
+                'if (out !== ' + expected + ") throw new Error('cipher vector mismatch: ' + out);" +
+                'return { ok: true }; } };'
+        }));
+        const result = spawnSync(process.execPath, [TOOL, '--json', zipPath], {
+            encoding: 'utf8',
+            maxBuffer: 64 * 1024 * 1024
+        });
+        assert.equal(result.status, 0, 'the legacy cipher vector must still pass, stderr=' + result.stderr);
+        const report = JSON.parse(result.stdout).packages[0];
+        assert.equal(report.ok, true);
+        assert.equal(report.selfTests.length, 1);
+        assert.equal(report.selfTests[0].status, 'pass');
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+});
+
 /* Extracts the worker exactly like the CLI does (loadReference findScript), so
  * the test proves the shipped HTML source itself, not a copy. */
 function extractWorkerSource() {

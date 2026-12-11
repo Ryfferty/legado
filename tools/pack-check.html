@@ -699,8 +699,8 @@ input:focus, select:focus, textarea:focus {
             <div class="notice" style="margin:0 0 16px">
                 <svg width="18" height="18" aria-hidden="true"><use href="#i-alert"/></svg>
                 <p><strong>这里跑的是真实 JS，但不是 App 的 Rhino。</strong>
-                <code>kv</code>/<code>log</code> 为真实内存实现，<code>crypto*</code> 在本页同步计算；
-                <code>http</code>、DEX、native 不会真实运行，相关结果会明确标成「未验证」，绝不伪造成功。</p>
+                <code>kv</code>/<code>log</code> 为真实内存实现，<code>cryptoDigest</code>/<code>cryptoHmac</code>/<code>cryptoCipher</code>（仅加密）在本页同步计算；
+                <code>cryptoDecipher</code> 不执行解密，<code>http</code>、DEX、native 不会真实运行，相关结果会明确标成「未验证」，绝不伪造成功。</p>
             </div>
 
             <div id="runEmpty" class="empty-state">
@@ -791,7 +791,7 @@ input:focus, select:focus, textarea:focus {
                         <li><strong>JS 组件</strong>：在独立 Worker 中执行源码，导出必须是普通对象，命令必须是可调用属性。</li>
                         <li><strong>kv</strong>：真实内存 Map，执行 <code>kvGet/kvPut/kvRemove</code> 并展示快照；能力未声明时按运行时抛 <code>PERMISSION_DENIED</code>。原语失败与 Rhino 的 <code>SandboxAbort</code> 一致：不可被包内 <code>try/catch</code> 吞掉，吞掉也判失败。</li>
                         <li><strong>log</strong>：真实记录，只接受 <code>DEBUG/INFO/WARN/ERROR</code>（大小写不敏感）；展示级别与消息。</li>
-                        <li><strong>crypto</strong>：MD5、SHA-1、SHA-224、SHA-256、SHA-384、SHA-512 的摘要与 HMAC；AES 的 ECB/CBC/CTR 加密。全部标准 Base64 入、Base64 出，和 <code>ContextPrimitives</code> 一致。</li>
+                        <li><strong>crypto</strong>：MD5、SHA-1、SHA-224、SHA-256、SHA-384、SHA-512 的摘要与 HMAC；AES 的 ECB/CBC/CTR 加密。全部标准 Base64 入、Base64 出，和 <code>ContextPrimitives</code> 一致。<code>cryptoDecipher</code> 只校验参数类型与标准 Base64，不执行解密，一律经「未验证」通道并明确提示须在 App 验证。</li>
                         <li><strong>invokeComponent</strong>：同一 ZIP 内其它 JS 组件的命令可被真实调用（按声明校验组件与命令归属）。</li>
                         <li><strong>ZIP 数据完整性</strong>：manifest 解析通过后，全部普通条目（含未被 manifest 引用的资源）都真实解压，按声明大小做流式限额并校验实际输出长度与 CRC32；损坏的未引用资源同样判为错误（与 App 的全量解包一致）。</li>
                     </ul>
@@ -818,7 +818,7 @@ input:focus, select:focus, textarea:focus {
                 <div class="bound-card bad">
                     <h3><svg width="17" height="17" aria-hidden="true"><use href="#i-x"/></svg>未实现/无法给出结论</h3>
                     <ul>
-                        <li>crypto 的 DES/3DES/RC4/SM4/RSA、SHA-3/SM3、GCM 模式：本页未实现，调用会抛 <code>CRYPTO_UNSUPPORTED</code> 并标「未验证」。</li>
+                        <li>crypto 的 DES/3DES/RC4/SM4/RSA、SHA-3/SM3、GCM 模式：本页未实现，调用会抛 <code>CRYPTO_UNSUPPORTED</code> 并标「未验证」；<code>cryptoDecipher</code> 的解密整体不在本页实现（不写逆算法、不调用 AES 加密冒充），在 App 验证。</li>
                         <li>App 的 revision 哈希：<code>pack-content/v1</code> 按路径/长度分帧（ZIP 用解压后的文件字节；单文件包用 canonical manifest + <code>main.js</code>）；本页只给原始字节 SHA-256，二者数值不同。</li>
                         <li>ZIP 的加密条目、非 0/8 压缩法、符号链接、多磁盘：按宿主规则判为不支持或错误。</li>
                         <li>真实网络策略、重定向逐跳校验、响应大小上限：需要 App。</li>
@@ -5269,7 +5269,11 @@ function concatBytes(a, b) {
     return out;
 }
 
-/* ---------- AES (encryption only, mirroring the one-way PackCrypto.cipher contract) ---------- */
+/* ---------- AES (encryption only, mirroring PackCrypto.cipher) ----------
+ * The host also has PackCrypto.decipher (JCA Cipher.DECRYPT_MODE), but this
+ * page intentionally has no decryption implementation: __packApi.cryptoDecipher
+ * is a validation-only stub that reports "unverified" and never reuses the
+ * encryption path or a hand-written inverse cipher. */
 const AES_SBOX = new Uint8Array([
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
     0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
@@ -5619,6 +5623,29 @@ function installApi() {
         const iv = encodedIv == null ? null : base64Decode(encodedIv);
         const data = base64Decode(encodedData);
         return base64Encode(aesCipher(transformation, key, iv, data));
+    });
+    /* cryptoDecipher is intentionally a validation-only stub. The App host
+     * decrypts with JCA (PackCryptoImpl.decipher, Cipher.DECRYPT_MODE); this
+     * page has no decryption implementation and must never answer a
+     * decryption request with the AES encryption path or a hand-written
+     * inverse cipher. After checking the same argument family as the host
+     * bridge (bounded strings, optional IV, canonical padded Base64, CRYPTO
+     * capability) it goes through the existing "unverified" channel. That
+     * status is not PASS, and it is not a claim that the App lacks support. */
+    define('cryptoDecipher', function (spec, keyBase64, ivBase64, dataBase64) {
+        checkActive();
+        const transformation = stringArg(arguments, 0);
+        const encodedKey = stringArg(arguments, 1);
+        const encodedIv = optionalStringArg(arguments, 2);
+        const encodedData = stringArg(arguments, 3);
+        requireCapability('CRYPTO');
+        base64Decode(encodedKey);
+        if (encodedIv != null) base64Decode(encodedIv);
+        base64Decode(encodedData);
+        const message = '本工具未实现解密，须在 App 验证：cryptoDecipher(' + transformation +
+            ', …) 仅校验了参数类型与标准 Base64，未执行任何解密运算。';
+        noteUnverified(message);
+        unverified(message, 'CRYPTO_UNSUPPORTED');
     });
     Object.setPrototypeOf(api, null);
     return Object.freeze(api);

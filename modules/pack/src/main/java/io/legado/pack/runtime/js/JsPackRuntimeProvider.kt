@@ -285,6 +285,12 @@ class JsPackRuntimeProvider : PackRuntimeProvider {
             bridge("cryptoCipher") { a, _ ->
                 boundedResult(primitives.cryptoCipher(string(a, 0), string(a, 1), optionalString(a, 2), string(a, 3)))
             }
+            // Decryption counterpart with the same fixed four argument
+            // positions: a null/undefined third argument means "no IV" via
+            // optionalString; the data position never shifts.
+            bridge("cryptoDecipher") { a, _ ->
+                boundedResult(primitives.cryptoDecipher(string(a, 0), string(a, 1), optionalString(a, 2), string(a, 3)))
+            }
             // deviceProfile mount gate: a pack whose manifest declares no
             // deviceProfile section gets no `device` member at all, so the
             // fixed __packApi surface stays byte-identical to the previous

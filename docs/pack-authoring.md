@@ -708,6 +708,295 @@ manifest：
 | 让包提供朗读引擎 | `ttsEngines` |
 | 对阅读正文做统一净化 | `hooks` |
 
+### 7.8 书源＋包联动端到端
+
+本节把「一个纯离线包 + 两个示例书源」从导入到阅读完整串起来：先导入包并运行自检，再分别用
+JS 书源的 `java.engineCall` 路径与规则书源的 `pack://` 路径搜索、看详情、读目录与正文、打开段评，
+最后演示停用/缺包时的显式失败与恢复。全程不依赖任何外站。固定使用仓库自带样例：
+
+- 包：`sample-packs/demo-source-tools/demo-source-tools.zip`（包 id `demo-source-tools`，未声明网络）
+- JS 书源：`sample-packs/demo-sources/demo.engine-source.js`（搜索/详情/目录/正文/段评全部经
+  `java.engineCall`，**不需要** pack:// 开关）
+- 规则书源：`sample-packs/demo-sources/demo.rule-source.json`（搜索/详情/目录/段评走 `pack://`，
+  正文加工走 `java.engineCall`，**需要** pack:// 开关）
+
+> 本节给出的界面文本来自一次真实设备演练（环境与边界见 §7.8.11）。实际界面跟随宿主语言：
+> 中文界面显示中文，英文界面显示英文；下文以「中文（English）」并列给出本次实测文案。
+> 自检耗时、runId、来源数等每次运行都会变化，示例值仅用于对照字段。
+
+#### 7.8.1 准备包文件
+
+按 §4 构建或直接使用仓库里的成品 ZIP：
+
+```bash
+sha256sum sample-packs/demo-source-tools/demo-source-tools.zip
+# ef230a75508458b1d0d9de743362da298ab6f12aba978b5c42b629dfde77139c
+```
+
+`sha256sum` 是 ZIP 原始字节摘要，用于发布/深链核对；导入确认框里的 `Content SHA-256`
+是 `pack-content/v1` 内容树摘要，本次为
+`a5b3903116429ffa2ec1427586aa1ce8a6e7adcaafac22efc7dde1ae4169fc57`，两者口径不同，不能互相替代（§4.3、§5）。
+
+#### 7.8.2 在 App 内导入包并核对确认框
+
+1. **我的（Me）→ 其它设置（Other settings）→ 扩展包管理（Extension packs）**；
+2. 右上角菜单（More options）→ **本地导入（Import local）**；
+3. 选择器里选 **应用内文件选择器（App file picker）→ Download → `demo-source-tools.zip` → OK**
+   （也可以走系统文件选择器；本次演练用应用内选择器）；
+4. 确认框实测标题为 **导入扩展包（Import pack）**，首行为 **全新安装（Fresh install）**，并列出：
+
+   ```text
+   名称（Name）: 演示书源工具箱
+   包标识（Pack id）: demo-source-tools
+   版本（Version）: 1.0.0 (versionCode 1)
+   作者（Author）: Legado Pack Samples
+   说明（Description）: 纯离线示范包：……
+   框架版本门（packLib gate）: >=1.0.0 <2.0.0
+   组件（Components）: JS main: main.js
+   能力（Capabilities）: source_commands, self_test
+   网络（Network）: 无网络(未声明即全部拒绝) / No network (undeclared means deny all)
+   命令（Commands）: search / book / chapters / chapter / polish / feed / article / reviews -> main
+                    （每行带“书源可调用 / callable from book sources”）
+   自检用例（Self-tests）: search-default, reviews-summary
+   内容 SHA-256（Content SHA-256）: a5b3903116429ffa2ec1427586aa1ce8a6e7adcaafac22efc7dde1ae4169fc57
+   ```
+
+   本包没有网络勾选框，也没有 DEX/native 可信代码警告；如果你看到一个包出现
+   `网络=开放网络` 勾选框或可信代码红字，说明它确实声明了对应能力，按 §5 的授权规则处理；
+5. 点 **安装（Install）**。回到列表后该包默认已启用，条目显示
+   **演示书源工具箱 / demo-source-tools · 已启用（Enabled）**。
+
+**边界**：这一步只校验并登记 manifest 元数据，不执行 `main.js`。包代码要到自检或第一次被书源/路由
+调用时才加载。因此“导入成功”不等于“JS 已经能跑”；要验证运行期，继续做 §7.8.3。
+
+#### 7.8.3 运行自检（第一次真正执行包代码）
+
+1. 扩展包管理列表 → `demo-source-tools` 条目右侧菜单（More menu）→ **运行自检（Run self-test）**；
+2. 报告（Self-test report）实测字段：
+
+   ```text
+   Run id: 000001a25b5e4f63-d855e282e0c2c015
+   Pack id: demo-source-tools
+   Started: … Finished: …
+   2 cases, 2 passed
+
+   search-default: PASS (976 ms)
+   reviews-summary: PASS (17 ms)
+   Elapsed: 993 ms
+   ```
+
+- 两个用例都 PASS，说明 `main.js` 已能在设备上编译执行，且空参数下的 `search`、`reviews` 正常返回；
+- 自检固定用空参数调用 manifest 声明的命令，不覆盖书源联动；联动仍要按后面步骤实测；
+- 自检失败/超时/红牌会留在报告与诊断里，不会静默变成成功（§6）。
+
+#### 7.8.4 导入两个示例书源
+
+1. **我的（Me）→ 书源管理（Sources management）**；
+2. 右上角菜单 → **本地导入（Import local）** → 应用内文件选择器 → Download；
+3. 选 `demo.engine-source.js` → 导入对话框标题 **导入书源（Import book sources）**，列表行为
+   **离线示范·JS 书源**（状态 `New`，已勾选）→ **OK（确认）**；
+4. 再选 `demo.rule-source.json` → 列表行为 **离线示范·规则书源**（状态 `New`）→ **OK**。
+
+包已安装并启用时，这两个导入对话框不会出现缺少扩展包提示。若包未安装/未启用，导入行会显示
+§7.2 的 `缺少扩展包 …` / `扩展包 … 未启用` 提示，并允许点进扩展包管理处理；它不阻断导入，
+但运行时会失败（见 §7.8.9）。
+
+#### 7.8.5 规则书源先打开 pack:// 路由
+
+**我的（Me）→ 其它设置（Other settings）→ pack:// 路由（pack:// URL routing）**。
+
+- 默认关闭（开关未选中）；这是全开关，关闭时 `pack://` 不被识别；
+- 规则书源需要把它打开（切换开关为选中状态；摘要文案不随开关变化）；JS 书源不需要；
+- 打开后回书源管理/搜索页即可，不需要重启进程（本次演练实测即改即生效）。
+
+#### 7.8.6 搜索「离线山海志」
+
+1. 书架页点搜索图标，输入 **`离线山海志`**，提交；
+2. 默认会搜索所有启用书源；两个示例源会各返回同一本演示书，宿主会合并成一个结果、
+   来源数为 2。要分别核对两路，打开搜索页右上角菜单 →
+   **多分组/书源（Multi-group / book source）→ 书源（Book sources）→ 只勾选一个示例源 → OK**。
+
+JS 源（engineCall 路径）预期结果文本：
+
+```text
+离线山海志
+Author: 演示作者
+12000    示例    离线
+Description: 一本完全由扩展包提供数据的离线演示书，用于验证 engineCall 与 pack:// 联动。
+```
+
+规则源（pack:// 路径）预期结果文本：
+
+```text
+离线山海志
+Author: 演示作者
+1.2万字    示例    离线
+Latest: 第 3 章 归途
+Description: 一本完全由扩展包提供数据的离线演示书，用于验证 engineCall 与 pack:// 联动。
+```
+
+单源搜索时右上角来源数为 `1`；两源同时搜索时同一本书合并显示、来源数为 `2`。两个示例源在
+`bookUrl`/`tocUrl` 里带不同的 `source` 标记（`engine` / `rule`，见 `main.js` 的 `withSource`），
+因此可以并存而不共用同一 `bookUrl` 主键；搜索页按书名/作者合并展示，详情与目录仍按各自来源的 URL 打开。
+
+若规则源搜索在此步骤直接为空、并弹出
+**搜索结果为空 / 离线示范·规则书源分组搜索结果为空，是否切换到全部分组？**，
+先检查 §7.8.5 的 pack:// 开关是否已打开。
+
+#### 7.8.7 详情 → 目录 → 正文
+
+点搜索结果进入详情页，预期可见：
+
+```text
+书籍信息 / Book information
+离线山海志
+Author: 演示作者
+Origin: 离线示范·JS 书源        （规则源为：Origin: 离线示范·规则书源）
+Latest: 第 3 章 归途
+Chapters: 第 1 章 离线开场
+一本完全由扩展包提供数据的离线演示书，用于验证 engineCall 与 pack:// 联动。
+[加入书架 / Add to Bookshelf]  [阅读 / Read]
+```
+
+点 **查看目录（View Chapters）**，预期三章：`第 1 章 离线开场`、`第 2 章 包内路由`、`第 3 章 归途`。
+打开第 1 章，正文应包含三段固定文字与一行加工标记：
+
+```text
+这是《离线山海志》的第一段。正文不来自任何网站，而是由扩展包 demo-source-tools 直接返回。
+第二段用于演示正文加工：扩展包把每一段包进 p 标签，并追加一行加工标记。
+第三段用于挂载段评：阅读器会在有评论的段落旁显示评论入口。
+（示例正文由扩展包 demo-source-tools 离线加工）
+```
+
+两路的差异（实测）：
+
+- **JS 书源**：`getContent` 直接返回包 `polish` 生成的 HTML 字符串，阅读器按文本显示，
+  `<p>`、`<hr>` 标签会原样出现在正文里；
+- **规则书源**：`ruleContent.content` 的 `<js>` 解析 HTML 后再交给阅读器，标签不显示，正文为干净分段文本。
+
+**首次打开章节的已知限制**：本次演练在 JS 源和规则源上各遇到一次
+
+```text
+获取正文失败
+[INVALID_REQUEST] pack worker queue is full or closed
+```
+
+退出阅读页再进入同一章（或长按顶部刷新 → 刷新全部章节）后恢复正常。这与每个包只有一个
+串行 worker、队列容量为 1，而阅读页可能同时发起正文与段评统计请求有关；遇到该错误时重试即可，
+框架不会把失败静默显示成空正文。
+
+#### 7.8.8 可选段评
+
+阅读页第 1、2 段旁应出现段评计数气泡（本次实测为 `2` 和 `1`）。点第 1 段的 `2` 气泡，预期弹出：
+
+```text
+Total 2 comments
+读者甲  置顶
+第一段写得很稳，离线也能有段评。
+2026-11-28 10:00        点赞 3
+读者乙  回复
+回复 读者甲：同意，第二段也不错。
+读者丙
+演示数据结束，期待下一章。
+```
+
+JS 源的 `getReviewSummary`/`getReviewDetail` 走 `java.engineCall`；规则源的 `ruleReview` 走
+`reviewSummaryUrl`/`reviewDetailUrl` 的 `pack://` 路由。两路本次都走通；段评是固定演示数据
+（`main.js` 的 `reviews` 不按章节区分），所有章节共用同一批内容。气泡较小，点击时需要对准计数框。
+
+#### 7.8.9 停用 / 缺包：显式失败与恢复
+
+**停用包**：扩展包管理 → 把 `demo-source-tools` 开关关掉，条目显示
+**demo-source-tools · 已停用（Disabled）**。回到阅读页，长按顶部 **刷新（Refresh）→
+刷新全部章节（Refresh all chapters）**，正文区应显示：
+
+```text
+获取正文失败
+[PACK_DISABLED] 扩展包 demo-source-tools 未启用
+```
+
+**卸载包**：条目菜单 → **卸载（Uninstall）** → 确认。卸载报告应显示
+`Pack id: demo-source-tools / Clean uninstall: no residual paths, no resident code, no restart required`
+（**卸载干净：无残留路径、无驻留代码、无需重启**）。再次刷新全部章节，正文区应显示：
+
+```text
+获取正文失败
+[PACK_NOT_FOUND] 扩展包 demo-source-tools 未安装；当前书源已在 requiredPacks 中声明该包，请到「设置 → 扩展包管理」安装后重试
+```
+
+这条 `requiredPacks` 安装指引来自书源的 `requiredPacks: ["demo-source-tools"]`（§7.2）；
+按 §7.2 的说明，没有声明依赖的普通书源只会得到 `[PACK_NOT_FOUND]`（不带这段安装指引）。
+
+**恢复**：重新导入同一个 ZIP（确认框仍显示 `全新安装 / Fresh install` 和同一内容 SHA-256），
+安装后条目恢复 **已启用（Enabled）**；再刷新全部章节，正文应恢复为 §7.8.7 的三段文字与加工标记。
+
+**清理**：演练结束后只撤本次新增的数据：
+
+- 我的 → 其它设置 → pack:// 路由：恢复默认关闭；
+- 书源管理：多选两个演示书源 → 删除（不要动设备上原有的书源）；
+- 扩展包管理：卸载本次导入的 `demo-source-tools`（若该包是设备上原本就有的，不要卸载它，
+  只去掉本次新增的依赖）；卸载报告应显示无残留；
+- 删除推入设备的 ZIP/JS 演示文件与本次产生的临时截图/导出；
+- 不要卸载 App、不要清用户数据；阅读记录/搜索历史等由宿主自身管理，需要时按 App 内入口清理。
+
+**pack:// 开关关闭时（规则源）**：搜索会以“搜索结果为空”收尾；刷新正文则显示
+`获取正文失败 / Expected URL scheme 'http' or 'https' but was 'pack'`（开关关闭时 `pack://`
+按普通 URL 处理）。这进一步说明规则源依赖 §7.8.5 的开关，而 JS 源不依赖。
+
+#### 7.8.10 新原语的能力探测（作者侧降级范式）
+
+框架对未声明/不支持的能力保持 fail-loud：旧宿主没有某个新原语时，直接调用会以缺函数/`PACK_*`
+错误失败，不会静默换成别的算法。作者如果想给用户更友好的提示，应在**调用前**用 `typeof` 探测，
+探测失败就明确提示“宿主过旧，请升级”，而不是把真正的原语失败吞掉：
+
+```js
+// 以本批新增的 __packApi.cryptoDecipher 为例：先探测，再决定是否调用。
+function requireCryptoDecipher() {
+    var decipher = typeof __packApi.cryptoDecipher === "function"
+        ? __packApi.cryptoDecipher
+        : null;
+    if (decipher === null) {
+        // 旧宿主：给出可执行的升级提示；不要回落到 cryptoCipher 或其它算法冒充解密。
+        throw new Error("当前宿主版本过旧，缺少 __packApi.cryptoDecipher；请升级 Legado 后再使用该功能");
+    }
+    return decipher;
+}
+
+var decipher = requireCryptoDecipher();
+var plainBase64 = decipher(spec, keyBase64, ivBase64OrNull, cipherBase64);
+```
+
+要点：
+
+- `typeof` 探测只用于“宿主有没有这个函数”，不改变框架的 fail-loud 语义；探测到缺函数时由作者
+  给出明确提示或抛错，不能静默返回空/假数据；
+- 不要用 `try/catch` 把原语执行失败（权限、参数、取消等）吞成成功；宿主对沙箱原语失败使用不可
+  捕获的终止路径（§3.5、`docs/pack-api.md`）；
+- 新原语的精确签名、编码、最低宿主版本与错误码以 `docs/pack-api.md` 为准；本示例只演示探测写法。
+  **本次设备演练所用 Release 38547 构建早于本批实现，演练中没有执行该示例（未在设备上验证
+  旧宿主行为）**，不能据此宣称旧宿主已验证。
+
+#### 7.8.11 本次演练的执行记录与边界
+
+实际执行（2026-12-09，`emulator-5554`，Release `3.26120900` / versionCode 38547）：
+
+- `demo-source-tools.zip` SHA-256 `ef230a75508458b1d0d9de743362da298ab6f12aba978b5c42b629dfde77139c`；
+  内容 SHA-256 `a5b3903116429ffa2ec1427586aa1ce8a6e7adcaafac22efc7dde1ae4169fc57`；
+  `demo.engine-source.js` SHA-256 `90bab1655ac59948a4eae439d99d965f38095816e0df956123b347165a0dd605`；
+  `demo.rule-source.json` SHA-256 `5d1d0b35d3d6431b78f8848b03d748e4951687380ad0bdecce3a4cb889bf1d1c`；
+- 导入/启用、自检 2/2 PASS、两个书源导入、pack:// 开关、两路搜索→详情→目录→正文、两路段评、
+  停用 `[PACK_DISABLED]`、卸载 `[PACK_NOT_FOUND]` 与重新安装恢复均按上文走通；
+- 首次打开章节的 `pack worker queue is full or closed` 为实测限制，已在 §7.8.7 写明重试方式；
+- JS 源正文的 HTML 标签原样显示为本次 Release 的实测现象；规则源正文为解析后的干净文本。
+
+未执行/未验证：
+
+- `cryptoDecipher` 设备调用（演练所用 Release 38547 早于本批实现，见 §7.8.10）；
+- `network=open` 同意框、DEX/native、UI/TTS/hooks/定时任务等其他联动；
+- Gradle 构建、单测、lint、门禁；本节只覆盖 P1-4 教程的两条书源联动路径。
+
+开发侧原始 dump/截图与逐步骤记录保存在仓库 `.zcode/batch7-source-tutorial/`（不属于发布物）。
+
 ---
 
 ## 8. 发布链接
@@ -813,9 +1102,17 @@ sha256sum                                                      -> ef230a75508458
 **未执行**：
 
 - `./gradlew :app:assembleAppDebug`、`:app:testAppDebugUnitTest`、`:app:lintAppDebug`；
-- App 内导入、启用、自检、书源搜索/阅读、订阅阅读、段评、TTS、UI、hooks 实测；
+- App 内导入、启用、自检、书源搜索/阅读、订阅阅读、段评、TTS、UI、hooks 实测
+  （2026-12-09 补充：其中导入/启用/自检/两个示例书源的搜索/详情/目录/正文/段评已在 §7.8 演练；
+  订阅阅读、TTS、UI、hooks 仍未执行）；
 - DEX/native 编译与设备装载；
 - `node tools/pack-check.mjs` 与 `node --test tools/pack-check.test.mjs`（§3.5 只记录用法与边界，
   本教程未保存它们的运行输出；请按该节自行运行）。
 
 因此本文的 App 步骤是操作指引，不是已验收结果；manifest 语义与运行时行为以宿主构建后的实际表现为准。
+
+**2026-12-09 补充**：§7.8 的端到端步骤已在 `emulator-5554` 的 Release `3.26120900`
+（versionCode 38547）上实际执行——包导入/启用、自检 2/2 PASS、两个示例书源的
+搜索/详情/目录/正文/段评、停用 `[PACK_DISABLED]`、卸载 `[PACK_NOT_FOUND]` 与重装恢复；
+上面 2026-11-28 的“未执行”清单保留为当次记录。Gradle 构建/单测/lint、DEX/native、订阅阅读、
+TTS、UI、hooks 与 `pack-check` 仍未在本节演练中执行。

@@ -25,9 +25,11 @@ import javax.crypto.spec.SecretKeySpec
  * algorithm. SM4 is available only when a real JCA provider implements it; on
  * a host without such a provider the call fails with CRYPTO_UNSUPPORTED.
  *
- * [PackCrypto.cipher] has no mode parameter in the public contract, so this
- * implementation performs encryption. Decryption is a contract gap, not a
- * silently inferred reversible operation.
+ * [PackCrypto.cipher] performs encryption (there is no direction parameter in
+ * the public contract) and [PackCrypto.decipher] performs decryption with
+ * `Cipher.DECRYPT_MODE`. The two operations share the algorithm/spec mapping
+ * but never stand in for each other: a decryption request is never answered
+ * with an encryption result.
  */
 public class PackCryptoImpl(
     private val guard: PackEpochGuard,
@@ -159,6 +161,106 @@ public class PackCryptoImpl(
             throw invalid("cipher", "invalid cipher parameters", e)
         } catch (e: Exception) {
             throw invalid("cipher", "cipher operation failed for '$transformation'", e)
+        }
+    }
+
+    /**
+     * Decryption counterpart of [cipher]: identical spec parsing, algorithm
+     * alias mapping and error classification, but the JCA cipher is
+     * initialised with `Cipher.DECRYPT_MODE`. The RSA key order is kept the
+     * same as [cipher] (X.509 public key first, PKCS#8 private key fallback):
+     * with a public key this performs the verify-style/reverse RSA
+     * operation, standard RSA decryption uses the PKCS#8 private key. No
+     * random IV is ever generated to mask a missing one and no provider is
+     * installed or replaced.
+     */
+    override fun decipher(
+        spec: String,
+        key: ByteArray,
+        iv: ByteArray?,
+        data: ByteArray,
+    ): ByteArray {
+        guard.ensureActive()
+        val parts = spec.trim().split('/')
+        if (parts.isEmpty() || parts.size > 3 || parts.any { it.isBlank() }) {
+            throw invalid("decipher", "decipher spec must be ALG[/MODE[/PADDING]]")
+        }
+        val token = parts[0].uppercase(Locale.ROOT)
+        val algorithm = when (token) {
+            "AES" -> "AES"
+            "DES" -> "DES"
+            "DESEDE", "3DES", "TRIPLEDES", "TRIPLE-DES" -> "DESede"
+            "RC4", "ARCFOUR" -> "ARCFOUR"
+            "SM4" -> "SM4"
+            "RSA" -> "RSA"
+            else -> throw unsupported("decipher", spec)
+        }
+        if (algorithm == "ARCFOUR" && parts.size > 1) {
+            throw invalid("decipher", "RC4 does not accept a mode or padding")
+        }
+        if (algorithm == "RSA" && iv != null) {
+            throw invalid("decipher", "RSA does not accept an IV")
+        }
+        if (algorithm == "ARCFOUR" && iv != null) {
+            throw invalid("decipher", "RC4 does not accept an IV")
+        }
+        val transformation = buildString {
+            append(algorithm)
+            parts.drop(1).forEach { part ->
+                append('/')
+                append(part.uppercase(Locale.ROOT))
+            }
+        }
+        val cipher = try {
+            Cipher.getInstance(transformation)
+        } catch (e: NoSuchAlgorithmException) {
+            throw unsupported(
+                "decipher",
+                if (algorithm == "SM4") {
+                    "SM4 requires a JCA provider that actually implements SM4; " +
+                        "the framework will not substitute another algorithm"
+                } else {
+                    transformation
+                },
+            )
+        } catch (e: NoSuchPaddingException) {
+            throw unsupported("decipher", transformation)
+        } catch (e: Exception) {
+            throw invalid("decipher", "cannot initialise '$transformation'", e)
+        }
+        return try {
+            if (algorithm == "RSA") {
+                val keyFactory = KeyFactory.getInstance("RSA")
+                val publicKey = runCatching {
+                    keyFactory.generatePublic(X509EncodedKeySpec(key))
+                }.getOrNull()
+                if (publicKey != null) {
+                    cipher.init(Cipher.DECRYPT_MODE, publicKey)
+                } else {
+                    val privateKey = keyFactory.generatePrivate(PKCS8EncodedKeySpec(key))
+                    cipher.init(Cipher.DECRYPT_MODE, privateKey)
+                }
+            } else {
+                val keySpec = SecretKeySpec(key, algorithm)
+                if (iv != null) {
+                    cipher.init(Cipher.DECRYPT_MODE, keySpec, IvParameterSpec(iv))
+                } else {
+                    cipher.init(Cipher.DECRYPT_MODE, keySpec)
+                }
+            }
+            cipher.doFinal(data)
+        } catch (e: java.security.InvalidKeyException) {
+            throw invalid("decipher", "invalid key or IV for '$transformation'", e)
+        } catch (e: java.security.InvalidAlgorithmParameterException) {
+            throw invalid("decipher", "invalid IV for '$transformation'", e)
+        } catch (e: IllegalBlockSizeException) {
+            throw invalid("decipher", "invalid input length for '$transformation'", e)
+        } catch (e: BadPaddingException) {
+            throw invalid("decipher", "padding failure for '$transformation'", e)
+        } catch (e: IllegalArgumentException) {
+            throw invalid("decipher", "invalid decipher parameters", e)
+        } catch (e: Exception) {
+            throw invalid("decipher", "decipher operation failed for '$transformation'", e)
         }
     }
 
