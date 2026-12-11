@@ -46,7 +46,7 @@ globalThis.__packExports = {
 | `cryptoDigest` | `(algorithm, dataBase64) → string` | 摘要，Base64 出 |
 | `cryptoHmac` | `(algorithm, keyBase64, dataBase64) → string` | HMAC |
 | `cryptoCipher` | `(spec, keyBase64, ivBase64?, dataBase64) → string` | **加密**（`Cipher.ENCRYPT_MODE`），不会执行解密 |
-| `cryptoDecipher` | `(spec, keyBase64, ivBase64?, dataBase64) → string` | **解密**（`Cipher.DECRYPT_MODE`）；自宿主 `3.2612xx00` 起提供（占位，发版时回填精确版号） |
+| `cryptoDecipher` | `(spec, keyBase64, ivBase64?, dataBase64) → string` | **解密**（`Cipher.DECRYPT_MODE`）；自宿主 `3.26121116` 起提供 |
 
 **`cryptoCipher` 与 `cryptoDecipher`（加密/解密分离）**：旧 `cryptoCipher` 只做加密，签名、结果与错误行为保持不变；解密必须调用新增的 `cryptoDecipher`。两者共享 spec/算法映射，但互不代替——框架不会用加密结果回答解密请求。
 
@@ -56,7 +56,7 @@ globalThis.__packExports = {
 - 返回编码：解密后**原始明文字节**的 RFC 4648 标准带 padding Base64 字符串（二进制安全：明文可含 NUL／非 UTF-8，不做文本解码猜测）；入参族同为标准 Base64，空字符串表示空 bytes；结果受 `MAX_JSON_CHARS = 1,048,576` 上限约束。
 - 能力与错误：需要 `CRYPTO`（未声明＝`PERMISSION_DENIED`）；不认识算法、provider 缺 transformation 或 padding＝`CRYPTO_UNSUPPORTED`；spec/key/IV/块长/坏 padding 等＝`INVALID_REQUEST`；取消保持 `PackCancelledException` 原类型；诊断 path 为 `crypto.decipher`。错误信息不包含 key、IV、密文或明文。
 - provider：框架不安装、不替换 JCA provider；SM4 等只有在宿主 provider 真实实现时可用，缺失即显式 `CRYPTO_UNSUPPORTED`，不会用别的算法兜底。
-- 版本边界：`cryptoDecipher` 自本批实际发行的宿主版本起提供，占位 `3.2612xx00`（**发版时回填精确版号**，发布说明同步）。更早的宿主没有该函数，调用会显式缺函数失败；旧宿主上的 `cryptoCipher` 语义不变。包可用 `typeof __packApi.cryptoDecipher === 'function'` 探测并在旧宿主提示“宿主过旧请升级”（作者侧优雅降级），框架侧仍 fail-loud，禁止回落 `cryptoCipher` 冒充解密。`packLib` 保持 `1.0.0`，manifest 版本门不变。
+- 版本边界：`cryptoDecipher` 自宿主 `3.26121116`（versionCode 38549）起提供。更早的宿主没有该函数，调用会显式缺函数失败；旧宿主上的 `cryptoCipher` 语义不变。包可用 `typeof __packApi.cryptoDecipher === 'function'` 探测并在旧宿主提示“宿主过旧请升级”（作者侧优雅降级），框架侧仍 fail-loud，禁止回落 `cryptoCipher` 冒充解密。`packLib` 保持 `1.0.0`，manifest 版本门不变。
 - 示例（AES/CBC/PKCS5Padding；`ivBase64` 无值时写 `null`）：
 
   ```js
