@@ -79,6 +79,21 @@ class JsPackRuntimeProvider : PackRuntimeProvider {
         }
     }
 
+    /**
+     * 只读缓存占用快照；synchronized(cache) 内读 size/cachedChars，绝不 get()
+     * （不触碰 access order），不新增编译、不新增命中计数、不改 LRU 淘汰算法。
+     */
+    fun compileCacheStats(): PackMetricsSnapshot.JsCacheSnapshot = synchronized(cache) {
+        PackMetricsSnapshot.JsCacheSnapshot(
+            scope = "host-provider",
+            entries = cache.size,
+            sourceChars = cachedChars.toLong(),
+            maxEntries = MAX_CACHE_ENTRIES,
+            maxSourceChars = MAX_CACHE_CHARS.toLong(),
+            reason = null,
+        )
+    }
+
     private inner class JsInstance(
         override val ref: PackRef,
         override val componentId: String,
@@ -449,8 +464,12 @@ class JsPackRuntimeProvider : PackRuntimeProvider {
 
     companion object {
         private const val MAX_SOURCE_BYTES = 2_097_152L
-        private const val MAX_CACHE_ENTRIES = 32
-        private const val MAX_CACHE_CHARS = 8_388_608
+
+        /** Public: host-side known-empty snapshots must state the same limits. */
+        const val MAX_CACHE_ENTRIES = 32
+
+        /** Public: host-side known-empty snapshots must state the same limits. */
+        const val MAX_CACHE_CHARS = 8_388_608
         private val FORBIDDEN_GLOBALS = arrayOf(
             "Packages", "java", "javax", "android", "com", "org", "edu", "net", "JavaAdapter", "JavaImporter",
             "getClass", "load", "loadClass", "readFile", "readUrl", "quit", "print", "Context",

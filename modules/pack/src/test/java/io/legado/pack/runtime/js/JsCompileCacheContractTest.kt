@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -25,6 +26,50 @@ import org.junit.Test
  * LRU tail position after the access-ordered `cache[key]` read — never timing.
  */
 class JsCompileCacheContractTest {
+
+    @Test(timeout = 60_000)
+    fun compileCacheStatsReportsExactUsageWithoutTouchingLruOrder() {
+        val provider = JsPackRuntimeProvider()
+        val empty = provider.compileCacheStats()
+        assertEquals("host-provider", empty.scope)
+        assertEquals(0, empty.entries)
+        assertEquals(0L, empty.sourceChars)
+        assertEquals(32, empty.maxEntries)
+        assertEquals(8_388_608L, empty.maxSourceChars)
+        assertNull("a plain provider snapshot is initialized, not a known-empty placeholder", empty.reason)
+
+        val sources = (1..3).map { index -> sourceOfLength(300 + index, index) }
+        val contexts = sources.map { RuntimeTestContext(it) }
+        val instances = ArrayList<PackInstance>()
+        try {
+            instances += load(provider, contexts[0])
+            instances += load(provider, contexts[1])
+            val keysBefore = cacheOf(provider).keys.toList()
+            val stats = provider.compileCacheStats()
+            assertEquals(2, stats.entries)
+            assertEquals(sources[0].length.toLong() + sources[1].length, stats.sourceChars)
+            assertEquals(32, stats.maxEntries)
+            assertEquals(8_388_608L, stats.maxSourceChars)
+            assertEquals(
+                "reading the stats must not touch LinkedHashMap access order",
+                keysBefore,
+                cacheOf(provider).keys.toList(),
+            )
+
+            // A cache hit reorders the LRU; a later stats read must preserve it.
+            instances += load(provider, contexts[0])
+            val afterHit = cacheOf(provider).keys.toList()
+            assertEquals(2, provider.compileCacheStats().entries)
+            assertEquals(
+                "stats must not count as a cache access",
+                afterHit,
+                cacheOf(provider).keys.toList(),
+            )
+            assertEquals("a hit must not change the character accounting", sources[0].length.toLong() + sources[1].length, provider.compileCacheStats().sourceChars)
+        } finally {
+            instances.forEach { it.close() }
+        }
+    }
 
     @Test(timeout = 60_000)
     fun sameSourceReloadReusesTheCompiledScriptWithoutSharingScope() {
@@ -97,6 +142,15 @@ class JsCompileCacheContractTest {
             )
             assertTrue("the 33rd source must be cached", sourceSizesOf(provider).containsKey(keyForLength(provider, sources[32].length)))
             assertEquals("cachedChars must stay consistent after eviction", sourceSizesOf(provider).values.sum(), cachedCharsOf(provider))
+            val stats = provider.compileCacheStats()
+            assertEquals("X3 snapshot must report the same entry count as the cache", 32, stats.entries)
+            assertEquals(
+                "X3 snapshot must report the same character budget usage as the cache",
+                cachedCharsOf(provider).toLong(),
+                stats.sourceChars,
+            )
+            assertEquals(32, stats.maxEntries)
+            assertEquals(8_388_608L, stats.maxSourceChars)
         } finally {
             instances.forEach { it.close() }
         }

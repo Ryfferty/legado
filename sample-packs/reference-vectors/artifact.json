@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "artifact": "reference-vectors.zip",
+  "sha256": "6d71e14b5d4418f98efb5e2d2518103b575d893445fa49a261416c9bbdfbc9b0",
+  "size": 12473,
+  "corpusSha256": "442934e6275b1f14504c5dd525b12505949274f43097fbd77517866fca654364",
+  "entries": [
+    {
+      "name": "pack.json",
+      "method": "store",
+      "mtime": "2026-01-01T00:00:00Z",
+      "size": 5147,
+      "sha256": "7923dafef1650652bde8811b65f84327a1e2da905c714c7224acce6a1e6f1b37"
+    },
+    {
+      "name": "main.js",
+      "method": "store",
+      "mtime": "2026-01-01T00:00:00Z",
+      "size": 7120,
+      "sha256": "4c0b5a5e2b58b9f44454ad87a823ce88d884d5159522d6695455630845e997cc"
+    }
+  ],
+  "generatedBy": "tools/build-reference-vectors.mjs",
+  "note": "ZIP 条目顺序固定为 pack.json→main.js，mtime 固定为 2026-01-01T00:00:00Z，store 无压缩；本文件记录 artifact SHA-256，避免把 ZIP 元数据随机性当向量变化。"
+}

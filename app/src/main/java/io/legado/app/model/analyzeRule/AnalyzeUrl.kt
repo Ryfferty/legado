@@ -39,6 +39,8 @@ import io.legado.app.help.http.postForm
 import io.legado.app.help.http.postJson
 import io.legado.app.help.http.postMultipart
 import io.legado.app.help.pack.PackRoute
+import io.legado.app.help.pack.PackSourceBridge
+import io.legado.app.help.pack.PackSourceNetworkContext
 import io.legado.app.help.pack.PackUrlRouter
 import io.legado.app.help.source.getShareScope
 import io.legado.app.help.source.getSharedGlobalStateKey
@@ -57,6 +59,9 @@ import io.legado.app.utils.isJsonObject
 import io.legado.app.utils.isPackUrl
 import io.legado.app.utils.isXml
 import io.legado.app.utils.stackTraceStr
+import io.legado.pack.api.PackDiagnostic
+import io.legado.pack.api.PackErrorCode
+import io.legado.pack.api.PackRuntimeNetwork
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -164,16 +169,39 @@ class AnalyzeUrl(
      * 书源 HTTP 头初始化：headerMapF 直接覆盖时只做拷贝，否则执行
      * getHeaderMap（含 header JS 与登录头副作用）。与原版一致在构造期、
      * URL JS 之前执行一次。
+     *
+     * 批八 D2：仅 JS 求值分支外包「动态头正在求值」护栏（纯拷贝无 JS，
+     * 不设置）；时序与原版逐点一致，只多一个 ThreadLocal 标记。头内再
+     * engineCall 时由护栏截断递归，不回落 Direct。
      */
     private fun applySourceHeaders() {
-        (headerMapF ?: runScriptWithContext(coroutineContext) {
-            source?.getHeaderMap(hasLoginHeader && isLoginHeaderSite(mUrl))
-        })?.let {
-            headerMap.putAll(it)
-            if (it.containsKey("proxy")) {
-                proxy = it["proxy"]
-                headerMap.remove("proxy")
+        val fixedHeaders = headerMapF
+        if (fixedHeaders != null) {
+            applyHeaderOverrides(fixedHeaders)
+            return
+        }
+        val sourceKey = source?.let { io.legado.app.help.pack.PackSourceIdentity.of(it) }
+        if (sourceKey != null) {
+            PackSourceNetworkContext.beginHeaderEvaluation(sourceKey)
+        }
+        try {
+            val evaluated = runScriptWithContext(coroutineContext) {
+                source?.getHeaderMap(hasLoginHeader && isLoginHeaderSite(mUrl))
             }
+            applyHeaderOverrides(evaluated)
+        } finally {
+            if (sourceKey != null) {
+                PackSourceNetworkContext.endHeaderEvaluation(sourceKey)
+            }
+        }
+    }
+
+    private fun applyHeaderOverrides(headers: Map<String, String>?) {
+        headers ?: return
+        headerMap.putAll(headers)
+        if (headers.containsKey("proxy")) {
+            proxy = headers["proxy"]
+            headerMap.remove("proxy")
         }
     }
 
@@ -464,6 +492,39 @@ class AnalyzeUrl(
         return RhinoScriptEngine.eval(jsStr, scope, coroutineContext)
     }
 
+    /**
+     * 批八 D2 路径 2：AnalyzeUrl 脚本上下文内的 `java.engineCall` 复用本类
+     * 已求值的 private proxy/dnsIp 快照，不重跑 getHeaderMap、不新增脚本可
+     * 调用的 proxy 参数或公共 getter。头 JS 求值期间（护栏命中）返回
+     * PROXY_CONTEXT_UNAVAILABLE——纯 crypto/KV 命令仍成功，HTTP 命令在
+     * 原语处显式失败，绝不借递归切回 Direct。
+     *
+     * 二参入口在 [JsExtensions] 继续委托三参，因此自动命中本 override；
+     * 旧三参签名与返回值不变。
+     */
+    override fun engineCall(pack: String, cmd: String, arg: String?): String? =
+        PackSourceBridge.engineCallBlocking(
+            pack,
+            cmd,
+            arg,
+            source,
+            network = runtimeNetworkSnapshot(),
+        )
+
+    private fun runtimeNetworkSnapshot(): PackRuntimeNetwork {
+        val sourceKey = source?.let { io.legado.app.help.pack.PackSourceIdentity.of(it) }
+        if (PackSourceNetworkContext.isEvaluating(sourceKey)) {
+            return PackRuntimeNetwork.Unavailable(
+                PackDiagnostic(
+                    code = PackErrorCode.PROXY_CONTEXT_UNAVAILABLE,
+                    message = "动态头求值中，网络上下文不可用",
+                    path = "http.proxy",
+                ),
+            )
+        }
+        return PackSourceNetworkContext.fromResolvedProxy(proxy, dnsIp)
+    }
+
     fun put(key: String, value: String): String {
         if (key == "bookName" || key == "title") {
             Debug.log("≡变量 $key 在特定情况下会被覆盖，建议使用其他键名")
@@ -503,7 +564,16 @@ class AnalyzeUrl(
             // pack:// 一期只做文本路由：调用结果直接作为响应体进入规则链，
             // 不经过 Cookie/登录头/WebView/OkHttp，也不向包传递请求头；
             // 失败显式抛红牌，不静默降级。
-            return StrResponse(url, PackUrlRouter.dispatch(route, source))
+            // 批八：把构造期已经求值的 proxy/dnsIp 快照作为调用级网络旁载，
+            // 不重跑 getHeaderMap、不改 header→URL JS 时序。
+            return StrResponse(
+                url,
+                PackUrlRouter.dispatch(
+                    route,
+                    source,
+                    network = PackSourceNetworkContext.fromResolvedProxy(proxy, dnsIp),
+                ),
+            )
         }
         if (type != null) {
             return StrResponse(url, HexUtil.encodeHexStr(getByteArrayAwait()))

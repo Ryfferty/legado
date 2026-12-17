@@ -1,0 +1,165 @@
+{
+    "schemaVersion": 1,
+    "id": "reference-vectors",
+    "name": "Reference Vectors",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "packLib": ">=1.0.0 <2.0.0",
+    "description": "确定性跨环境参考语料包：vectors.json 是唯一输入真源，固定输入经 pack 原语计算后返回原始字节的 hex/Base64，供 App 自检与 tools/pack-check 两端字段级比对。",
+    "author": "Legado Pack Samples",
+    "capabilities": [
+        "CRYPTO",
+        "SELF_TEST"
+    ],
+    "components": [
+        {
+            "id": "main",
+            "type": "js",
+            "entry": "main.js"
+        }
+    ],
+    "commands": [
+        {
+            "name": "nist-sha256-abc",
+            "component": "main",
+            "description": "固定向量 nist-sha256-abc: cryptoDigest"
+        },
+        {
+            "name": "nist-sha256-empty",
+            "component": "main",
+            "description": "固定向量 nist-sha256-empty: cryptoDigest"
+        },
+        {
+            "name": "nist-aes128-ecb-block",
+            "component": "main",
+            "description": "固定向量 nist-aes128-ecb-block: cryptoCipher"
+        },
+        {
+            "name": "nist-aes128-cbc-block",
+            "component": "main",
+            "description": "固定向量 nist-aes128-cbc-block: cryptoCipher"
+        },
+        {
+            "name": "nist-aes128-ctr-block",
+            "component": "main",
+            "description": "固定向量 nist-aes128-ctr-block: cryptoCipher"
+        },
+        {
+            "name": "legacy-md5-fixed",
+            "component": "main",
+            "description": "固定向量 legacy-md5-fixed: cryptoDigest"
+        },
+        {
+            "name": "legacy-md5-empty",
+            "component": "main",
+            "description": "固定向量 legacy-md5-empty: cryptoDigest"
+        },
+        {
+            "name": "legacy-digest-sha256",
+            "component": "main",
+            "description": "固定向量 legacy-digest-sha256: cryptoDigest"
+        },
+        {
+            "name": "legacy-digest-md5",
+            "component": "main",
+            "description": "固定向量 legacy-digest-md5: cryptoDigest"
+        },
+        {
+            "name": "legacy-hmac-sha256",
+            "component": "main",
+            "description": "固定向量 legacy-hmac-sha256: cryptoHmac"
+        },
+        {
+            "name": "legacy-hmac-md5",
+            "component": "main",
+            "description": "固定向量 legacy-hmac-md5: cryptoHmac"
+        },
+        {
+            "name": "legacy-aes-cbc-pkcs5-encrypt",
+            "component": "main",
+            "description": "固定向量 legacy-aes-cbc-pkcs5-encrypt: cryptoCipher"
+        },
+        {
+            "name": "nist-aes128-cbc-decipher-block",
+            "component": "main",
+            "description": "固定向量 nist-aes128-cbc-decipher-block: cryptoDecipher"
+        },
+        {
+            "name": "legacy-aes-cbc-pkcs5-decipher",
+            "component": "main",
+            "description": "固定向量 legacy-aes-cbc-pkcs5-decipher: cryptoDecipher"
+        }
+    ],
+    "selfTests": [
+        {
+            "name": "nist-sha256-abc",
+            "command": "nist-sha256-abc",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "nist-sha256-empty",
+            "command": "nist-sha256-empty",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "nist-aes128-ecb-block",
+            "command": "nist-aes128-ecb-block",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "nist-aes128-cbc-block",
+            "command": "nist-aes128-cbc-block",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "nist-aes128-ctr-block",
+            "command": "nist-aes128-ctr-block",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "legacy-md5-fixed",
+            "command": "legacy-md5-fixed",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "legacy-md5-empty",
+            "command": "legacy-md5-empty",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "legacy-digest-sha256",
+            "command": "legacy-digest-sha256",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "legacy-digest-md5",
+            "command": "legacy-digest-md5",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "legacy-hmac-sha256",
+            "command": "legacy-hmac-sha256",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "legacy-hmac-md5",
+            "command": "legacy-hmac-md5",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "legacy-aes-cbc-pkcs5-encrypt",
+            "command": "legacy-aes-cbc-pkcs5-encrypt",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "nist-aes128-cbc-decipher-block",
+            "command": "nist-aes128-cbc-decipher-block",
+            "timeoutMs": 10000
+        },
+        {
+            "name": "legacy-aes-cbc-pkcs5-decipher",
+            "command": "legacy-aes-cbc-pkcs5-decipher",
+            "timeoutMs": 10000
+        }
+    ]
+}

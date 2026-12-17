@@ -1,0 +1,267 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://legado.local/pack-cross-env-diff.schema.json",
+  "title": "pack-cross-env-diff schemaVersion 1",
+  "description": "X1 统一交换对象。成功文档与 exit 2 的结构化错误文档二选一。规范比较视图在 normalized；原始计时与证据字段在 observational，不参与值比较。additionalProperties=false 表示该层不允许未知字段；适配器遇到未知关键字段会以 SCHEMA_UNMAPPED_FIELD 退出 2。",
+  "oneOf": [
+    { "$ref": "#/$defs/exchange" },
+    { "$ref": "#/$defs/errorDocument" }
+  ],
+  "$defs": {
+    "exchange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "corpus",
+        "subject",
+        "left",
+        "right",
+        "normalization",
+        "normalized",
+        "diffs",
+        "summary",
+        "verdict",
+        "observational"
+      ],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "kind": { "const": "pack-cross-env-diff" },
+        "corpus": { "$ref": "#/$defs/corpus" },
+        "subject": { "$ref": "#/$defs/subject" },
+        "left": { "$ref": "#/$defs/side" },
+        "right": { "$ref": "#/$defs/side" },
+        "normalization": { "$ref": "#/$defs/normalization" },
+        "normalized": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["left", "right"],
+          "properties": {
+            "left": { "$ref": "#/$defs/normalizedSide" },
+            "right": { "$ref": "#/$defs/normalizedSide" }
+          }
+        },
+        "diffs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/diff" }
+        },
+        "summary": { "$ref": "#/$defs/summary" },
+        "verdict": { "$ref": "#/$defs/verdict" },
+        "observational": { "$ref": "#/$defs/observational" }
+      }
+    },
+    "errorDocument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "error"],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "kind": { "const": "pack-cross-env-diff" },
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "path", "message"],
+          "properties": {
+            "code": { "type": "string", "minLength": 1 },
+            "path": { "type": "string" },
+            "message": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "corpus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "sha256"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["packId", "artifactSha256"],
+      "properties": {
+        "packId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "artifactSha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "side": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sourceSchema", "environment", "identity", "rawEvidenceSha256"],
+      "properties": {
+        "sourceSchema": { "$ref": "#/$defs/sourceSchema" },
+        "environment": { "$ref": "#/$defs/environment" },
+        "identity": {
+          "type": "object",
+          "description": "来源身份证据：App runId/revision/epoch 或工具路径/包 sha/node；缺值为 null，不伪造 ref。字段随 sourceSchema 不同，因此本层不禁止额外字段。",
+          "required": ["source"],
+          "properties": {
+            "source": { "type": "string" }
+          }
+        },
+        "rawEvidenceSha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "normalizedSide": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sourceSchema", "environment", "identity", "cases"],
+      "properties": {
+        "sourceSchema": { "$ref": "#/$defs/sourceSchema" },
+        "environment": { "$ref": "#/$defs/environment" },
+        "identity": { "type": "object" },
+        "cases": {
+          "type": "object",
+          "description": "以语料 caseId 为键的 object（不是数组），保证 JSON Pointer /cases/<caseId>/... 稳定。",
+          "propertyNames": { "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+          "additionalProperties": { "$ref": "#/$defs/case" }
+        }
+      }
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "id",
+        "operation",
+        "inputSha256",
+        "identitySource",
+        "status",
+        "code",
+        "data",
+        "dataEncoding",
+        "message",
+        "elapsedMs",
+        "present"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+        "operation": { "enum": ["cryptoDigest", "cryptoHmac", "cryptoCipher", "cryptoDecipher"] },
+        "inputSha256": { "$ref": "#/$defs/sha256" },
+        "identitySource": { "const": "corpus-binding" },
+        "status": { "$ref": "#/$defs/status" },
+        "code": { "type": ["string", "null"] },
+        "data": {
+          "description": "原始自检 JSON 解析结果；坏 JSON 保留 raw 字符串。语义比较只用该值。"
+        },
+        "dataEncoding": { "enum": ["json", "raw", "none"] },
+        "message": { "type": ["string", "null"] },
+        "elapsedMs": {
+          "description": "指定时间路径归一为 null；原始值在 observational.caseElapsedMs。",
+          "type": "null"
+        },
+        "present": { "type": "boolean" }
+      }
+    },
+    "diff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "category", "left", "right", "reasonCode"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "RFC6901 JSON Pointer；case 路径固定为 /cases/<caseId>/...。"
+        },
+        "category": { "enum": ["value_mismatch", "missing", "type_mismatch", "environment_difference"] },
+        "left": {
+          "description": "左端观测值；该侧缺失或被环境策略排除时为 null。"
+        },
+        "right": {
+          "description": "右端观测值；该侧缺失或被环境策略排除时为 null。"
+        },
+        "reasonCode": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "comparableCases",
+        "matchedCases",
+        "mismatches",
+        "environmentDifferences",
+        "missingCases",
+        "equal",
+        "compatible",
+        "allVerified",
+        "rawAppPassed",
+        "rawToolOk"
+      ],
+      "properties": {
+        "comparableCases": { "type": "integer", "minimum": 0 },
+        "matchedCases": { "type": "integer", "minimum": 0 },
+        "mismatches": { "type": "integer", "minimum": 0 },
+        "environmentDifferences": { "type": "integer", "minimum": 0 },
+        "missingCases": { "type": "integer", "minimum": 0 },
+        "equal": { "type": "boolean" },
+        "compatible": { "type": "boolean" },
+        "allVerified": { "type": "boolean" },
+        "rawAppPassed": { "type": ["boolean", "null"] },
+        "rawToolOk": { "type": ["boolean", "null"] }
+      }
+    },
+    "verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["exitCode", "reasons"],
+      "properties": {
+        "exitCode": { "enum": [0, 1] },
+        "reasons": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" }
+        }
+      }
+    },
+    "normalization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "applied"],
+      "properties": {
+        "profile": { "const": "pack-reference-v1" },
+        "applied": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["side", "path", "rule"],
+            "properties": {
+              "side": { "enum": ["left", "right"] },
+              "path": { "type": "string", "description": "原始报告中的确切源路径（JSON Pointer 风格）。" },
+              "rule": { "enum": ["time.epoch-ms-to-observational", "time.elapsed-ms-to-null", "time.iso-to-observational"] }
+            }
+          }
+        }
+      }
+    },
+    "observational": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "证据/观察区：generatedAt、原始计时、metrics、诊断与证据字段名。该区不参与语义比较，重复运行可不同。",
+      "required": ["generatedAt", "left", "right"],
+      "properties": {
+        "generatedAt": { "type": "string" },
+        "left": { "type": "object" },
+        "right": { "type": "object" }
+      }
+    },
+    "sourceSchema": {
+      "enum": ["app-selftest-codec", "mcp-pack-json-report", "pack-check-json"]
+    },
+    "environment": {
+      "enum": ["app-rhino", "node-vm", "browser-worker"]
+    },
+    "status": {
+      "enum": ["PASS", "FAIL", "ERROR", "TIMEOUT", "SKIP", "UNVERIFIED", "UNKNOWN"]
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

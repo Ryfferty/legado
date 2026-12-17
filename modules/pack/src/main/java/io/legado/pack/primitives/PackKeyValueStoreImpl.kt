@@ -100,8 +100,10 @@ public class PackKeyValueStoreImpl(
             File(file.parentFile, file.name + ".tmp").delete()
             File(file.parentFile, file.name + ".bak").delete()
             if (previousSize > 0L) {
-                val total = cachedTotalBytes ?: scanTotalBytes()
-                cachedTotalBytes = (total - previousSize).coerceAtLeast(0L)
+                // D7 最小修正：冷缓存时删除已落盘，删除后的扫描即权威值（不得再减
+                // 旧长度）；热缓存沿原语义减被删文件旧长度。不改 KV 格式与配额。
+                val total = cachedTotalBytes?.let { it - previousSize } ?: scanTotalBytes()
+                cachedTotalBytes = total.coerceAtLeast(0L)
             }
         }
     }
@@ -253,9 +255,34 @@ public class PackKeyValueStoreImpl(
         return total
     }
 
+    /** Internal consistency accessor for the cold/warm cache accounting tests. */
+    internal fun cachedTotalBytesForTest(): Long? = synchronized(lock) { cachedTotalBytes }
+
     companion object {
         private const val SUFFIX = ".kv"
         private val MAGIC = byteArrayOf('P'.code.toByte(), 'K'.code.toByte(), 'V'.code.toByte(), '1'.code.toByte())
         const val MAX_TOTAL_KV_BYTES: Long = 64L * 1024 * 1024
+
+        /**
+         * 只读已提交 KV 用量：仅 stat 目录内 .kv 文件总长；不 mkdir、不恢复、
+         * 不读内容、不触碰实例缓存。目录不存在＝0（known empty）；目录存在但
+         * 无法列出＝IO_FAILED（禁止把 listFiles()==null 当 0）。
+         */
+        internal fun readCommittedBytes(kvDir: File): Long {
+            if (!kvDir.isDirectory) return 0L
+            val files = try {
+                kvDir.listFiles()
+            } catch (e: SecurityException) {
+                throw AtomicFiles.ioFailure("cannot list KV directory", kvDir, e)
+            } ?: throw AtomicFiles.ioFailure("cannot list KV directory", kvDir)
+            var total = 0L
+            for (file in files) {
+                if (!file.isFile || !file.name.endsWith(SUFFIX)) continue
+                val length = file.length()
+                if (length < 0L) throw AtomicFiles.ioFailure("cannot stat KV entry", file)
+                total += length
+            }
+            return total
+        }
     }
 }

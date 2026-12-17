@@ -1,5 +1,6 @@
 package io.legado.app.help.http
 
+import io.legado.pack.api.PackProxyIOException
 import okhttp3.Dns
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -181,14 +182,15 @@ internal object Socks5Protocol {
         val username = credentials.username.toByteArray(Charsets.UTF_8)
         val password = credentials.password.toByteArray(Charsets.UTF_8)
         if (username.size !in 1..255 || password.size !in 1..255) {
-            throw IOException("Invalid SOCKS5 credentials")
+            throw PackProxyIOException.Authentication("Invalid SOCKS5 credentials")
         }
         if (targetPort !in 1..65535) throw IOException("Invalid SOCKS5 target port")
         output.write(byteArrayOf(VERSION.toByte(), 1, USER_PASSWORD.toByte()))
         output.flush()
         val method = readFully(input, 2)
         if (method[0].unsigned() != VERSION || method[1].unsigned() != USER_PASSWORD) {
-            throw IOException("SOCKS5 proxy rejected username/password authentication")
+            // 方法协商被拒属于协商类失败（PROXY_CONNECT_FAILED），不是口令被拒。
+            throw PackProxyIOException.Connect("SOCKS5 proxy rejected username/password authentication")
         }
 
         output.write(byteArrayOf(AUTH_VERSION.toByte(), username.size.toByte()))
@@ -198,7 +200,7 @@ internal object Socks5Protocol {
         output.flush()
         val auth = readFully(input, 2)
         if (auth[0].unsigned() != AUTH_VERSION || auth[1].unsigned() != 0) {
-            throw IOException("SOCKS5 proxy authentication failed")
+            throw PackProxyIOException.Authentication("SOCKS5 proxy authentication failed")
         }
 
         val request = ByteArrayOutputStream().apply {
@@ -214,15 +216,15 @@ internal object Socks5Protocol {
 
         val response = readFully(input, 4)
         if (response[0].unsigned() != VERSION || response[2].unsigned() != 0) {
-            throw IOException("Invalid SOCKS5 connect response")
+            throw PackProxyIOException.Connect("Invalid SOCKS5 connect response")
         }
         val status = response[1].unsigned()
-        if (status != 0) throw IOException("SOCKS5 connect failed: ${replyMessage(status)}")
+        if (status != 0) throw PackProxyIOException.Connect("SOCKS5 connect failed: ${replyMessage(status)}")
         when (response[3].unsigned()) {
             IPV4 -> readFully(input, 4)
             IPV6 -> readFully(input, 16)
             DOMAIN -> readFully(input, readFully(input, 1)[0].unsigned())
-            else -> throw IOException("Invalid SOCKS5 address type")
+            else -> throw PackProxyIOException.Connect("Invalid SOCKS5 address type")
         }
         readFully(input, 2)
     }

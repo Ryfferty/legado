@@ -800,6 +800,7 @@ input:focus, select:focus, textarea:focus {
                     <h3><svg width="17" height="17" aria-hidden="true"><use href="#i-globe"/></svg>不会真实执行</h3>
                     <ul>
                         <li><strong>http</strong>：本页永不发起网络请求。声明了 <code>HTTP</code> 且 <code>network</code> 非 <code>none</code> 时，调用会返回「未验证」；未声明时按运行时确定性失败 <code>PERMISSION_DENIED</code>。</li>
+                        <li><strong>代理（proxy）</strong>：manifest <strong>没有代理字段</strong>，包也不能在 JS/命令参数里指定或探测代理；代理由宿主书源在运行时按源请求头规则选择，日志只给规范出口 <code>scheme://host:port</code>。本页不模拟代理、不执行代理网络，也不校验包作者无法控制的宿主配置；运行时 <code>PROXY_INVALID_CONFIG</code>、<code>PROXY_CONTEXT_UNAVAILABLE</code>、<code>PROXY_UNAVAILABLE</code>、<code>PROXY_AUTH_FAILED</code>、<code>PROXY_CONNECT_FAILED</code>、<code>PROXY_CLIENT_LIMIT</code> 需在 App 验证。</li>
                         <li><strong>DEX</strong>：不加载 <code>.dex</code>，不校验入口类是否真的存在；需要 Android 设备与 App。</li>
                         <li><strong>native</strong>：不 <code>dlopen</code>，不校验 <code>.so</code> 的机器架构、ABI-1 导出符号或 memfd 行为；需要设备与 App。</li>
                         <li><strong>UI 渲染、TTS 播放、Web 页面、内容 hook</strong>：只检查 manifest 声明与文件存在性，不触发宿主链路。</li>
@@ -914,7 +915,8 @@ const HOST_RESERVED_TOOLS = Object.freeze([
     'set_cookie', 'clear_cookies', 'eval_js', 'check_source', 'get_bookshelf',
     'get_reading_progress', 'search_books', 'get_book_content',
     'pack_list', 'pack_info', 'pack_selftest', 'pack_selftest_report',
-    'pack_tool_permissions', 'pack_set_write_tool', 'pack_set_enabled', 'pack_uninstall'
+    'pack_tool_permissions', 'pack_set_write_tool', 'pack_set_enabled', 'pack_uninstall',
+    'pack_metrics'
 ]);
 
 const CAPABILITIES = Object.freeze([

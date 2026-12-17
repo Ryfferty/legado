@@ -116,12 +116,21 @@ class PackHostIntegrationContractTest {
         val analyzeUrl = projectFile("app/src/main/java/io/legado/app/model/analyzeRule/AnalyzeUrl.kt")
         val recognition = analyzeUrl.indexOf("urlNoOption.isPackUrl() && PackUrlRouter.isRouteEnabled()")
         val absolute = analyzeUrl.indexOf("url = NetworkUtils.getAbsoluteURL(baseUrl, urlNoOption)")
-        val dispatch = analyzeUrl.indexOf("PackUrlRouter.dispatch(route, source)")
+        // 批八 G-代理：dispatch 增加已求值网络快照参数（冻结契约 §2.2），
+        // 仍要求经 PackUrlRouter 携带 source 分派。
+        val dispatch = analyzeUrl.indexOf("PackUrlRouter.dispatch(")
+        val dispatchSource = analyzeUrl.indexOf("source,", dispatch)
+        val dispatchNetwork = analyzeUrl.indexOf(
+            "network = PackSourceNetworkContext.fromResolvedProxy(proxy, dnsIp)",
+            dispatch,
+        )
         val textOnly = analyzeUrl.indexOf("[PACK_ROUTE_TEXT_ONLY]")
 
         assertTrue(recognition >= 0)
         assertTrue(absolute > recognition)
         assertTrue(dispatch >= 0)
+        assertTrue(dispatchSource > dispatch)
+        assertTrue(dispatchNetwork > dispatchSource)
         assertTrue(textOnly >= 0)
 
         val network = projectFile("app/src/main/java/io/legado/app/utils/NetworkUtils.kt")

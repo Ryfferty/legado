@@ -33,6 +33,8 @@ class FakeEnvironment(
     providers: Map<ComponentKind, PackRuntimeProvider> = emptyMap(),
     /** Fixture "real device" facts; deviceProfile passthrough reads these. */
     override val deviceFacts: io.legado.pack.api.PackHostDeviceFacts = io.legado.pack.api.PackHostDeviceFacts.NOT_PROVIDED,
+    /** X3：注入确定性 CPU 时钟；null＝宿主未提供（workerCpuMs null 路径）。 */
+    override val workerCpuClock: io.legado.pack.api.PackWorkerCpuClock? = null,
 ) : PackHostEnvironment {
 
     private val runtimeProviders = providers
@@ -46,6 +48,21 @@ class FakeEnvironment(
     override val defaultNativeLoadMode: NativeLoadMode = NativeLoadMode.FILE
 
     override fun runtimeProvider(kind: ComponentKind): PackRuntimeProvider? = runtimeProviders[kind]
+}
+
+/** 确定性 CPU 时钟：按脚本顺序出数，并记录每次读数的线程名与次数。 */
+class FakeWorkerCpuClock(
+    private val readings: java.util.Queue<Long>,
+) : io.legado.pack.api.PackWorkerCpuClock {
+    val readThreads = java.util.concurrent.CopyOnWriteArrayList<String>()
+    val readCount = AtomicInteger()
+
+    @Synchronized
+    override fun currentThreadCpuTimeNanos(): Long {
+        readThreads += Thread.currentThread().name
+        readCount.incrementAndGet()
+        return readings.poll() ?: -1L
+    }
 }
 
 class FakeRuntimeProvider(

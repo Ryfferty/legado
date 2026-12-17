@@ -4,6 +4,7 @@ import io.legado.app.data.entities.BaseSource
 import io.legado.app.help.config.AppConfig
 import io.legado.pack.api.CommandSpec
 import io.legado.pack.api.PackId
+import io.legado.pack.api.PackRuntimeNetwork
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
@@ -69,8 +70,16 @@ object PackUrlRouter {
     /**
      * 路由分派：检查总开关后经 [PackSourceBridge] 准入并调用包命令，返回包
      * 命令的 JSON 结果文本。任何失败都以显式红牌异常抛出，不静默降级。
+     *
+     * [network] 是 AnalyzeUrl 已求值快照（proxy/dnsIp）的宿主网络旁载；
+     * null 时桥在准入后按无快照入口求值。代理只改变传输，目标 host 仍走包
+     * network 白名单逐跳检查。
      */
-    suspend fun dispatch(route: PackRoute, source: BaseSource?): String? {
+    suspend fun dispatch(
+        route: PackRoute,
+        source: BaseSource?,
+        network: PackRuntimeNetwork? = null,
+    ): String? {
         if (!isRouteEnabled()) {
             throw IllegalStateException("[PACK_ROUTE_DISABLED] pack:// 路由未在设置中开启")
         }
@@ -83,6 +92,7 @@ object PackUrlRouter {
                 command = route.command,
                 argJson = route.argJson,
                 source = source,
+                network = network,
             )
         }
     }

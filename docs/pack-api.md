@@ -89,7 +89,7 @@ globalThis.__packExports = {
 ```
 
 - `method`：必填，大写 HTTP token；`url`：必填，绝对 http/https、有 host、禁 userinfo/fragment。
-- 请求头禁 `Host`、`Content-Length`、`Transfer-Encoding`（宿主控制）；头名/头值有格式与长度上限。
+- 请求头禁 `Host`、`Content-Length`、`Transfer-Encoding`（宿主控制），以及 `Proxy-Authorization`（只允许宿主代理认证器产生，详见 §3.1）；头名/头值有格式与长度上限。
 - `bodyBase64` 为 RFC 4648 标准 Base64；省略/null 表示无 body。
 - `cookieJar`：可选字符串，选择**独立命名 Cookie 罐**（落盘 `cookies/<name>.json`）；省略/null＝默认罐（`cookies.json`），行为与旧版逐字节兼容。名称规则与 `RelativePath` 单段同款边界再收紧：非空、1..64 字符、字符集 `[A-Za-z0-9._-]`、禁首尾点/空白、禁路径分隔符与盘符形态、保留名 `cookies`（大小写不敏感，避免与默认罐文件 `cookies.json` 冲突）拒绝；命名罐每包上限 8 个（超出＝`IMPORT_LIMIT_EXCEEDED` 红牌；每罐沿用 256 条/512 KB 限额，先例＝`PackCookieJar` 限额）。不同罐串行/并发请求互不可读，手动重定向逐跳全程留在所属罐；`cookieClear` 只清指名罐。客户端关闭/修订失活后 execute 与 cookieClear 均 fail-closed。
 - 响应对象：`statusCode`(100–599)、`headers`、`finalUrl`、`contentLength`（可 null）、`bodyBase64`（可为空串）。
@@ -97,6 +97,59 @@ globalThis.__packExports = {
 - 上限：HTTP JSON ≤24,000,000 字符；请求体 ≤1 MiB；响应体 ≤16 MiB；`maxResponseBytes` 不得超宿主上限。重定向逐跳按网络策略校验。
 - DEX 组件经 `PackContext.http` 直调：`PackHttpRequest.cookieJar` 字段同名同规则（实现在 `PackHttpClientImpl` 内自校验，不依赖 JSON 编解码），`PackHttpClient.cookieClear(jar)` 与 JS 侧语义一致。
 - 配套样例：`sample-packs/demo-account-pool/`（`demo-account-pool.zip`）用 `acct-a`/`acct-b` 两个命名罐做 A→B→A 轮换；设备测试 `Batch4SamplePackTriadDeviceTest` 通过 mock 服务逐请求证明罐间互不污染、默认罐独立、clear/卸载无残留。
+
+### 3.1 调用级网络传输与代理（宿主书源运行时选择）
+
+每次包调用都携带一份**调用级网络旁载**：默认 `Direct`（批八之前的自建客户端直连行为），或由宿主选择的单条代理传输。它是宿主内部类型 `PackRuntimeNetwork`（`modules/pack/src/main/java/io/legado/pack/api/PackRuntimeNetwork.kt`），**不是** JS/DEX 可构造、可读取或可持久化的对象。
+
+- **包 JS 不能指定代理**：manifest 没有代理字段，`__packApi.http`、`PackContext.http`、命令参数与 `PackCallContext` 都没有 proxy/transport 参数或公共 getter；包也不能探测当前传输。代理只由宿主书源在运行时选择。
+- **只有书源入口挂载代理**：`java.engineCall` 与 `pack://` 路由（见 §9、§10）在调用时由宿主求值书源请求头规则中的 `proxy` 键；MCP 工具、Web 路由、自检、TTS/UI/hooks/定时任务与宿主直接命令一律 `Direct`，不继承最近一次书源调用的代理。
+- **求值次数**：`AnalyzeUrl` 构造期已求值过请求头时（`pack://` 分派、`AnalyzeUrl` 内 `engineCall`）复用同一 `proxy`/`dnsIp` 快照，不重跑头规则；没有快照的源入口在六层准入完成后、调用线程上求值一次 `getHeaderMap(false)`，只消费精确小写 `proxy` 键，不附加登录头。取消异常原样传播；其余求值失败＝`PROXY_CONTEXT_UNAVAILABLE`。
+- **配置形态**：`proxy` 取值为 `http://`、`socks4://`、`socks5://`（可带 userinfo，含既有 `协议://host:port@user@pass` 兼容形态）；非法 scheme/host/port/userinfo＝`PROXY_INVALID_CONFIG`。`proxy` 与 URL 选项 `dnsIp` 互斥（同时出现＝`PROXY_INVALID_CONFIG`）。`proxy` 头不会发往目标站。
+- **动态头边界**：头规则（含 `@js` 动态头）执行期间再次 `engineCall` 会命中「线程 × sourceKey」护栏，返回 `PROXY_CONTEXT_UNAVAILABLE`，不递归求值、不回落直连；同一调用里的纯 `crypto`/KV/log 命令不受影响，只有真正发起 HTTP 时显式失败。头规则成功时每次 `engineCall` 恰好求值一次。
+- **同一调用内继承**：嵌套组件调用沿父调用的同一 `PackCallContext`，继承同一网络传输；不同书源、不同调用、不同包 epoch 之间不串代理。
+- **传输行为**：
+  - HTTP 代理：普通请求走 absolute-form，HTTPS 目标走 `CONNECT`。
+  - SOCKS4/SOCKS5：使用宿主构造的 `java.net.Proxy`；带认证的 SOCKS5 由宿主 `SocketFactory` 执行 RFC 1929 用户名/口令认证（`Proxy.NO_PROXY` + 合成 DNS），认证拒绝＝`PROXY_AUTH_FAILED`。
+  - 目标站白名单仍按每一跳校验；代理地址不是白名单绕过，302 的第二跳仍按目标 host 重新准入。
+- **客户端复用与上限**：每个包 epoch 的 HTTP 客户端按「宿主代理键（含凭证身份）＋ Cookie 罐身份」复用；同代理的不同命名罐共享基础连接池、Cookie 隔离；最多 **32** 个代理客户端键，第 33 个键＝`PROXY_CLIENT_LIMIT`（不构造、不逐出、不发请求），Direct 使用独立惰性槽。
+- **`Proxy-Authorization` 只能由宿主产生**：包在 JS 请求头或 DEX `PackContext.http` 里自填该头（大小写不敏感）一律 `INVALID_REQUEST`（“controlled by the host”）；代理模式下响应头中的 `Proxy-Authorization` 会被过滤，不会回给包。HTTP 407 且宿主配置了凭证时只补一次 Basic 重试；持续 407＝`PROXY_AUTH_FAILED`。OkHttp 在 CONNECT 前会用合成的 `407 Preemptive Authenticate`（`Proxy-Authenticate: OkHttp-Preemptive`）调用认证器；宿主无凭证可补时该回调不是认证拒绝，CONNECT 之后的 TLS/传输失败按 `IO_FAILED` 归类，只有真实 407（或已提交凭证仍被拒）才是 `PROXY_AUTH_FAILED`。凭证只由宿主闭包持有，不进入 JS、事件、诊断、异常文本或缓存键的 `toString`。
+- **出口字段**：事件与诊断只暴露规范代理端点 `scheme://host:port`（IPv6 带方括号，无 userinfo/query），不记录 raw proxy、完整 URL/query/body、`Authorization`/`Cookie`/认证哈希。
+
+六枚代理错误码（`PackErrors.kt`，均为 `RED_CARD`；wire 值稳定）：
+
+| 错误码 | 触发 | 诊断 path |
+| --- | --- | --- |
+| `PROXY_INVALID_CONFIG` | 宿主无法解析书源 `proxy` 配置，或 `proxy` 与 `dnsIp` 互斥冲突 | `http.proxy` |
+| `PROXY_CONTEXT_UNAVAILABLE` | 动态头求值失败或在头求值中重入；仅在该次调用真正发 HTTP 时兑现，纯 crypto/KV 仍可成功 | `http.proxy` |
+| `PROXY_UNAVAILABLE` | 新宿主已接到非 `Direct` 旁载，但适配器/manager 没有所需工件（如旧 manager 不支持调用级旁载、SOCKS5 工件不完整）；**绝不回落直连** | `http.proxy` |
+| `PROXY_AUTH_FAILED` | HTTP 代理认证被拒绝（407 且不再重试）、SOCKS5 用户名/口令被拒，或类型化认证失败 | `http.proxy.auth` |
+| `PROXY_CONNECT_FAILED` | 代理连接、SOCKS 方法协商或 CONNECT 隧道建立失败（非认证原因） | `http.proxy.connect` |
+| `PROXY_CLIENT_LIMIT` | 同一包 epoch 的代理客户端键超过 32 | `http.proxy.cache` |
+
+失败分类优先级：取消 → 超时 → 类型化认证失败 → 类型化连接失败 → 本次请求认证被拒 → 其余传输失败 `IO_FAILED`；目标站自身的 401/5xx 仍是正常响应对象（除非是代理 407）。
+
+**HTTP 诊断事件**（`diagnostics/PackHttpEvent.kt`，纯值）：
+
+| 字段 | 类型 | 语义 |
+| --- | --- | --- |
+| `event` | string | `http.transport.selected` / `http.completed` / `http.failed` / `http.denied` |
+| `requestId` | string（事件第一列，HTTP 事件恒非 null） | 本次调用的 requestId |
+| `httpSequence` | long | 该包 epoch 的 HTTP 客户端内单调递增序号，从 1 开始；同一次调用的多跳共享同一序号 |
+| `hop` | int | 跳数，初始请求为 0，每次重定向 +1 |
+| `transport` | `"direct"` \| `"proxy"` | 实际选择的传输；`Unavailable`（有代理意图但工件不可用）记 `"proxy"` 且不产生连接 |
+| `proxyEndpoint` | string，仅 proxy | 规范 `scheme://host:port`；Direct 时无该键 |
+| `targetHost` | string | 目标主机名（不是完整 URL） |
+| `method` | string | HTTP 方法 |
+| `outcome` | string | `selected` / `ok` / `error code wire`（拒绝时为网络策略的错误码） |
+| `status` | int，可选 | 仅 `http.completed` |
+| `elapsedMs` | long，可选 | `completed`/`failed` 的耗时 |
+
+- `http.transport.selected` 在每跳实际连接前发出（策略拒绝不会发）；`http.completed` 在响应体 read/close 完成时发出（`outcome="ok"` + status + elapsedMs）；`http.failed` 是失败终态（outcome＝错误码 wire）；`http.denied` 用于网络策略拒绝或 `Unavailable`（后者 endpoint 键缺省）。
+- 每个响应最多**恰好一个**终态事件（`completed` 或 `failed`）；流式超限等路径先发 `failed`，随后 close 不会重复。
+- 事件写入现有**本地结构化诊断环形**，以 `code=null`（INFO）记录，details 含上表字段；失败调用另在结果投递时以同一 `requestId` 记录 `RED_CARD` 诊断。不新增逐请求磁盘 trace、不承诺公网出口探测，也不新增遥测。Redaction 只是末道防线：事件在构造时就不含凭证明文。
+
+**版本边界**：宿主书源代理的调用级旁载（`java.engineCall`/`pack://`）自宿主 `3.26121801`（versionCode `38551`）起提供。更早的宿主没有这条注入通道，可能按旧行为直连，**无法由未修改的旧宿主自动报 `PROXY_UNAVAILABLE`**；该码只承诺新宿主已接到非 `Direct` 旁载、但适配器/manager 缺少所需工件时显式失败。依赖代理的包/规则必须提示用户升级到上述精确最低宿主版本，并以 `http.transport.selected`/`http.completed` 的 `transport=proxy` 验收；不能把旧宿主的直连成功当代理成功。本批不提供包 JS 可用的 transport 能力探测字段，`packLib` 保持 `1.0.0`，manifest 版本门不变。
 
 ## 4. DEX 组件入口
 
@@ -176,7 +229,7 @@ manifest 的 `ttsEngines[]`（见 `docs/pack-spec.md` §11）声明引擎后，�
 
 ## 7. 错误码（`PackErrors.kt`）
 
-稳定 wire 值（新增允许，既有值不变）。红牌（RED_CARD，必须展示）：`MANIFEST_INVALID`、`MANIFEST_SCHEMA_UNSUPPORTED`、`PACKLIB_INCOMPATIBLE`、`COMPONENT_MISSING`、`PERMISSION_DENIED`、`TOOL_CONFLICT`、`ROUTE_CONFLICT`、`REGISTRATION_CONFLICT`、`NATIVE_PLATFORM`、`LOAD_FAILED`、`TIMEOUT`、`NEEDS_RESTART`、`RESIDUAL_FILES`、`CRYPTO_UNSUPPORTED`、`PACK_NOT_FOUND`、`PACK_DISABLED`、`COMMAND_NOT_FOUND`、`IMPORT_LIMIT_EXCEEDED`、`IO_FAILED`、`SELFTEST_FAILED`、`UNSUPPORTED`、`INTERNAL`。WARNING：`INVALID_REQUEST`、`NETWORK_OPEN_REQUIRES_CONSENT`。INFO：`CANCELLED`。
+稳定 wire 值（新增允许，既有值不变）。红牌（RED_CARD，必须展示）：`MANIFEST_INVALID`、`MANIFEST_SCHEMA_UNSUPPORTED`、`PACKLIB_INCOMPATIBLE`、`COMPONENT_MISSING`、`PERMISSION_DENIED`、`TOOL_CONFLICT`、`ROUTE_CONFLICT`、`REGISTRATION_CONFLICT`、`NATIVE_PLATFORM`、`LOAD_FAILED`、`TIMEOUT`、`NEEDS_RESTART`、`RESIDUAL_FILES`、`CRYPTO_UNSUPPORTED`、`PACK_NOT_FOUND`、`PACK_DISABLED`、`COMMAND_NOT_FOUND`、`IMPORT_LIMIT_EXCEEDED`、`IO_FAILED`、`SELFTEST_FAILED`、`UNSUPPORTED`、`INTERNAL`，以及批八新增的六个代理红牌 `PROXY_INVALID_CONFIG`、`PROXY_CONTEXT_UNAVAILABLE`、`PROXY_UNAVAILABLE`、`PROXY_AUTH_FAILED`、`PROXY_CONNECT_FAILED`、`PROXY_CLIENT_LIMIT`（语义见 §3.1）。WARNING：`INVALID_REQUEST`、`NETWORK_OPEN_REQUIRES_CONSENT`。INFO：`CANCELLED`。
 
 `TIMEOUT` 语义：框架停止调度新工作并返回失败；被阻塞的线程可能仍在运行（配合 `NEEDS_RESTART`）。取消是协作式（`PackCancelledException`），不是硬杀。
 
@@ -332,6 +385,7 @@ manifest 声明的字段＝覆盖值，未声明的白名单字段＝宿主真�
 ## 13. 未实现 / 未验证
 
 - 验证状态（2026-11-29 第 3 轮同步）：工作流统一门禁已执行并通过（debug 变体）——`app` JVM 单测 2251 用例 0 失败（2 skipped）、`modules:pack` debug JVM 单测 271 用例 0 失败（1 skipped）、连接设备测试 40 用例 0 失败、`lintAppDebug` 0 errors（1045 warnings）、debug APK 构建产物存在；结果文件见 `app/build/test-results/`、`app/build/outputs/androidTest-results/connected/debug/` 与 `app/build/reports/lint-results-appDebug.txt`。本文本次同步（第 3 轮）未另行运行 Gradle；release 变体单测/构建不在本次 P1 验证声明内。
+- 批八 §3.1 代理与 §14 X1：W1-A/W2-A 的 JVM 契约（Direct/HTTP 代理/SOCKS5 RFC1929/逐跳白名单/按代理键复用/并发 close/错误与 requestId/旧 ABI）与 W1-B 的 Node 工具（`tools/pack-diff.test.mjs` 28 条、`tools/build-reference-vectors.mjs --check`）已执行并通过；**未跑真实设备宿主代理链路、真实 App MCP 双端与真实 `pack_metrics` 设备调用**（归第二段）。已知 D2（无凭证 HTTP 代理 CONNECT 后 TLS 失败被误归 `PROXY_AUTH_FAILED`）在 W2-A/W2-B 报告中仍为红灯，修复后需按实际行为复核 §3.1 的分类文字；本文件不宣称该边界已通过。
 - §11 WebView 页分档网络隔离（`none`：`blockNetworkLoads` + `connect-src 'none'`；`patterns`/`open`：CSP `connect-src` 白名单，2026-11-29 P1 修复、2026-11-30 第 4 轮补白名单契约）的机制对照公开源码论证：Chromium `android_webview/browser/aw_content_browser_client.cc`（WS 拒绝仅由 BlockNetworkLoads 触发）、`android_webview/common/aw_features.cc`（`kWebViewBlockNetworkLoadsForWebSockets` 默认开启）、`android_webview/browser/aw_settings.cc` + `AwSettings.java`（设置存取）、Blink `modules/websockets/websocket_common.cc`（WS 建连前校验 connect-src）与 `dom_websocket.cc`（拒绝时异步派发 error）；官方 `WebSettings`/`WebViewClient`/`WebResourceResponse` 文档核实默认值与 file 拦截范围。注入算法经脱离 Gradle 的 Java 镜像 16 向量机械自检（插入位置/编码对齐/字节保真）；JVM 单测（`PackPageNetworkIsolationTest`）、契约断言（`PackUiMountsContractTest`）与设备级 PoC（`PackWebPageNetworkIsolationDeviceTest`：真实 activity + 真实导入的未声明 network 的 mock 包，断言 wss 被拒并触发 connect-src 违规）已落码，由工作流统一门禁执行。2026-11-29 第 1 轮门禁定向实跑：机制断言全部达预期（`blockNetworkLoads=true`、CSP meta 注入 `META_OK`、WS 未进入 OPEN 即被拒、wss 与 https 探测均触发 `securitypolicyviolation`），唯探测脚本误读事件上**不存在的** `directive` 属性（真机恒 `undefined`）导致断言失败——Blink `core/events/security_policy_violation_event.idl` 只定义 `violatedDirective`/`effectiveDirective`，`core/frame/csp/content_security_policy.cc` 对 connect 类违规把二者填为 `"connect-src"`；第 2 轮改读 `e.violatedDirective` 后，门禁复跑通过：`PackWebPageNetworkIsolationDeviceTest.webPageRefusesWebSocketUnderTheBothIsolationLayers`（第 4 轮拆分为 `webPageWithoutNetworkDeclarationRefusesWebSocket`）在连接设备套件（40 用例，0 失败）中通过，断言覆盖 `blockNetworkLoads=true`、宿主 CSP meta 注入 `META_OK`、wss 触发 `connect-src@wss://` 违规、WS 未进入 OPEN、fetch 被拒与包内 `rel.js` 正常加载；JVM 侧 `PackPageNetworkIsolationTest`（16 用例）与 `PackUiMountsContractTest`（6 用例）同批 0 失败。2026-11-30 第 4 轮（白名单 WS）：`PackPageNetworkIsolation.cspFor`（`none`/`patterns`/`open` → CSP）、`PackUiMounts.networkPolicy`（只认与渲染 ref 同一修订的 manifest，缺失/不一致 fail-closed 到 `none`）与主文档「CSP 响应头 + HTML meta」双通道已落码；设备断言升级为两个方向——未声明 network 仍 `blockNetworkLoads=true` 且 wss 被拒，声明白名单时 `blockNetworkLoads=false`，探测脚本刻意放在 `<head>` 之前，白名单外 wss 仍必须触发 connect-src 违规（证明响应头覆盖文档首字节），白名单内 wss 不得触发违规，两者均不进入 OPEN。**本轮按调度要求未运行 Gradle/JVM/设备测试**，新断言待统一门禁执行；第 1–3 轮门禁结果对应旧版「页面一律禁网」，不覆盖 `patterns`/`open` 路径。
 - §11 UI 挂载命令契约的界面侧实现（`PackUiMounts`、`PackPagesActivity`/`PackFormPageActivity`/`PackWebPageActivity`、发现页栏位、阅读菜单动态区及 JVM/设备测试文件）已落码，由工作流统一门禁执行；`ui.icons` 首图标渲染、导入期 512 KB 与显示前 512 px 校验已随本批实现（见 §11），表单页字段类型扩展仍属后续批次。2026-11-29 第 1 轮门禁定向实跑：`PackUiMountsUiTest` 六用例中五个通过，`exploreBarMountsOnAccessAndWithdrawsOnUninstall` 失败于 MainActivity 首启「设置本地密码」对话框抢走窗口焦点——Espresso 的 `RootViewPicker` 在多根时优先返回 dialog 根，`onView` 只在对话框窗口内查找，主窗口已挂载的栏位报 `NoMatchingViewException`（栏位挂载本身已通过直接视图轮询断言）。第 2 轮在测试夹具里归一首启状态（`privacyPolicyOk`/`versionCode`/`password` 置为已处理，tearDown 恢复原值），不改产品行为；门禁复跑通过：`PackUiMountsUiTest` 六用例全部通过（连接设备套件 40 用例 0 失败）。
 - §12 内容 hook 命令契约（`PackContentHook` 运行器、`ContentProcessor.getContent` 挂点、`ReadBook.processChapterContent` 接线及 JVM 测试文件）已落码，随工作流统一门禁执行：`PackContentHookTest`（10 用例）与 `ContentHookMountContractTest`（4 用例）均 0 失败；搜索/替换预览/导出/Web 正文不传 hook 的口径边界见 §12 末尾。
@@ -402,3 +456,63 @@ manifest 声明的字段＝覆盖值，未声明的白名单字段＝宿主真�
 - provider 无对应 transformation/padding 时 `Cipher.getInstance` 失败＝`CRYPTO_UNSUPPORTED`；spec/key/IV/块长/坏 padding 等＝`INVALID_REQUEST`。
 - `SM3`／`SM4`／`SHA3-*` 与额外 `HMAC*` 后缀受平台 provider 影响：JVM 可用不代表所有 Android 版本可用，以目标设备实际 provider 为准。
 - `DES`／`3DES`／`RC4` 只作为兼容既有数据的识别能力列出，不建议用于新安全设计。
+
+## 14. 跨环境参考语料与 diff 工具（X1）
+
+X1 是**作者/维护者侧**的离线比对工具链，不属于包运行时 API，也不改变 manifest 或 `packLib` 契约。它把同一份固定语料分别交给 App（Rhino）与 `tools/pack-check.mjs`（node:vm）执行，归一成同一交换对象后做字段级 diff；引擎差异只能按预先声明的白名单记为环境差异，普通结果不一致仍判失败。
+
+**文件与职责**
+
+| 路径 | 作用 |
+| --- | --- |
+| `sample-packs/reference-vectors/vectors.json` | 唯一输入真源：14 个固定向量（id/selfTestName/operation/input/expected/resultEncoding/environmentPolicy/provenance） |
+| `sample-packs/reference-vectors/main.js`、`pack.json`、`reference-vectors.zip`、`artifact.json` | 由 `tools/build-reference-vectors.mjs` 确定性生成；`artifact.json` 记录 ZIP 条目顺序、固定 mtime、逐条目与整体 SHA-256 |
+| `tools/build-reference-vectors.mjs` | 语料校验、用 `node:crypto` 独立重算 expected、生成上述产物；`--check` 只校验不写文件 |
+| `tools/pack-check.mjs` | 离线执行同一 ZIP 的声明自检（node:vm，不是 Rhino 安全边界） |
+| `tools/pack-cross-env.mjs` | 通过本机/可信局域网 MCP（默认 `127.0.0.1:1236`、`/mcp`、`X-Legado-Token`）采集 App 侧 `pack_selftest` 与只读 `pack_selftest_report`，写原始响应、无头 transcript 与 binding |
+| `tools/pack-diff.mjs`、`tools/pack-diff-core.mjs`、`tools/pack-diff.schema.json` | 三输入适配、时间/身份归一、diff 与退出码；只读本地文件，不联网、不执行包代码 |
+| `tools/pack-diff.test.mjs` | 语料生成/三适配器/环境白名单/退出码/采集器 mock 用例 |
+
+**语料与自检返回**
+
+- 每个向量一条独立空参 `selfTest`（`argJson=""`）；命令返回纯 JSON `{corpusId, corpusSha256, caseId, inputSha256, operation, result}`，`result` 必须是运行时经 `__packApi` 实际计算的值，不能回显 expected。
+- 输入编码显式：字符串 `utf8`、二进制 `hex` 或标准 padded Base64，不能混用；digest/HMAC 输出小写 hex，cipher/decipher 输出原始字节标准 Base64。
+- `corpusSha256` 定义为规范化 JSON 的 UTF-8 SHA-256：递归排序对象键、数组保序、无空白、无尾换行。当前 `corpusId=pack-reference-v1`、`corpusSha256=442934e6275b1f14504c5dd525b12505949274f43097fbd77517866fca654364`。
+- **顺序约束**：两个 `cryptoDecipher` 用例必须放在 manifest/语料最后。`tools/pack-check.html` 的 `sessionUnverified` 会在首条解密桩调用后向同一 sandbox 的后续 job 传播；把解密用例放前面会把本应 PASS 的确定性用例标成 `UNVERIFIED_WITH_RESULT`。
+- 生成器不使用时钟、不联网、不读取 App/pack-check 报告；`--check` 发现语料改动未再生成时退出 1，expected 与独立重算不符时退出 2。
+
+**标准流程**
+
+```bash
+# 1. 语料与生成物一致
+node tools/build-reference-vectors.mjs --check
+
+# 2. 工具端报告（同一 zip）
+node tools/pack-check.mjs --json sample-packs/reference-vectors/reference-vectors.zip > tool.json
+
+# 3. App 端采集（令牌只从环境变量或受保护文件读取，不接受 argv 明文）
+node tools/pack-cross-env.mjs \
+  --pack-id reference-vectors \
+  --artifact sample-packs/reference-vectors/reference-vectors.zip \
+  --corpus sample-packs/reference-vectors/vectors.json \
+  --out-dir .zcode/batch8-cross-env/<runId> \
+  --port 1236 --token-env LEGADO_TOKEN
+
+# 4. 归一化 diff
+node tools/pack-diff.mjs \
+  --left .zcode/batch8-cross-env/<runId>/app-selftest-call.json --left-format mcp \
+  --right tool.json --right-format pack-check \
+  --corpus sample-packs/reference-vectors/vectors.json \
+  --binding .zcode/batch8-cross-env/<runId>/binding.json --out diff.json
+```
+
+- `--left-format`/`--right-format` 支持 `mcp`（PackJson.report 封套，text 与 structuredContent 必须一致）、`codec`（磁盘自检报告）与 `pack-check`（工具 `--json`）。`--right-format` 也可用同一集合；两侧不要求同格式。
+- binding 必须含 `corpus{id,sha256}`、`artifact{file,sha256,size}`、`app{packId,revision,epoch,runId?}`；采集器还会写只读的 `mcp{endpoint,protocolVersion,...}`。diff 在比较前核对 corpus 摘要、artifact SHA-256、包 id、App ref/epoch；不一致或出现多包歧义均退出 2。
+- 退出码：`0`＝共同可比项全部符合向量且差异仅限已声明环境差异（`allVerified=false` 会如实保留）；`1`＝实际值不一致、非预期 App 错误/超时、缺 case 或空比较面；`2`＝用法、输入、schema、binding/corpus/artifact 错误（含 `SCHEMA_UNMAPPED_FIELD`、未知 case、重复 case）。
+- 输入上限：单文件 16 MiB、case ≤4096、JSON 深度 ≤64；只读本地文件，不修改原件，不输出空差异假成功。
+- 环境差异白名单必须同时命中 **caseId + operation + 实际 status/code**（decipher 还要求工具 message 明确“未实现”）：`TOOL_DECIPHER_NOT_IMPLEMENTED`、`TOOL_HTTP_NOT_EXECUTED`、`TOOL_RUNTIME_NOT_EXECUTED`、`ENGINE_ERROR_SHAPE_DIFFERENCE`。App 非预期 `ERROR`/`TIMEOUT`、普通 SHA/AES 结果不一致、工具未命中白名单的 `UNVERIFIED`/`SKIP` 都不吸收。
+- 时间只在已识别路径归一（App `startedAtEpochMs`/`finishedAtEpochMs`/`metrics.elapsedMs`/`metrics.workerCpuMs`/`cases[].elapsedMs`；工具 `generatedAt`/`selfTests[].elapsedMs`），规范视图置 null 并保留 observational 原值；`data` 中名为 `timestamp` 的业务字段与 message 文本照常比较。
+- 采集器不安装包、不启动 MCP 服务、不修改令牌、不设置代理；transcript 不含 HTTP 请求头/token/session id，落盘前对全部输出做令牌扫描，命中即拒绝写入（退出 3）。报告不一致（runId 或完整结果不同）退出 4。
+- 校验/比对工具**不新增代理执行能力或 proxy 参数**：它们不读取、不模拟、不设置宿主代理，代理行为本身只能在 App 内按 §3.1 验收。
+
+**版本边界**：X1 工具链（含 `pack-cross-env.mjs` 依赖的 App 侧统一自检报告/绑定口径）随宿主 `3.26121801`（versionCode `38551`）同一发行版提供。更早的宿主仍可运行 `tools/pack-check.mjs` 的离线检查，但不能据此声明与本表同一 X1 契约；统一 diff 的 binding/`allVerified` 口径以本版本为准。

@@ -7,6 +7,9 @@ import io.legado.pack.api.PackId
 import io.legado.pack.api.PackInvocation
 import io.legado.pack.api.PackManager
 import io.legado.pack.api.PackResult
+import io.legado.pack.api.PackRuntimeInvocation
+import io.legado.pack.api.PackRuntimeInvoker
+import io.legado.pack.api.PackRuntimeNetwork
 import io.legado.pack.api.PackState
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -38,8 +41,18 @@ object PackSourceBridge {
     /**
      * `java.engineCall` 的阻塞入口。脚本引擎线程调用并停靠等待包 worker，
      * 因此保留主线程拒绝。
+     *
+     * [network] 为调用级网络旁载：AnalyzeUrl 已求值快照传入；null 表示没有
+     * 快照，在六层准入完成后、调用线程入队前按宿主口径求值一次
+     * `getHeaderMap(false)`（只消费 proxy 键，不附加登录头）。
      */
-    fun engineCallBlocking(pack: String, cmd: String, arg: String?, source: BaseSource?): String? {
+    fun engineCallBlocking(
+        pack: String,
+        cmd: String,
+        arg: String?,
+        source: BaseSource?,
+        network: PackRuntimeNetwork? = null,
+    ): String? {
         PackThreading.requireNotMainThread(ENGINE_CALL_API)
         val (liveSource, sourceKey) = requireSourceIdentity(ENGINE_CALL_API, source)
         val packId = PackId.parse(pack)
@@ -54,7 +67,11 @@ object PackSourceBridge {
             sourceKey = sourceKey,
             manager = manager,
         )
-        val result = manager.invokeBlocking(invocation)
+        // 准入（含 PACK_NOT_FOUND 等）先于任何头求值；无包场景不触发
+        // getHeaderMap。pack:// 与 AnalyzeUrl 内 engineCall 传已求值快照，
+        // 此处不再重跑头规则。
+        val resolvedNetwork = network ?: PackSourceNetworkContext.forSource(liveSource)
+        val result = invokeThroughRuntime(manager, invocation, resolvedNetwork)
         return resultOrThrow(result)
     }
 
@@ -68,6 +85,7 @@ object PackSourceBridge {
         command: String,
         argJson: String,
         source: BaseSource?,
+        network: PackRuntimeNetwork? = null,
     ): String? {
         val (liveSource, sourceKey) = requireSourceIdentity(PACK_ROUTE_API, source)
         val manager = PackHost.manager
@@ -80,9 +98,48 @@ object PackSourceBridge {
             sourceKey = sourceKey,
             manager = manager,
         )
-        val result = manager.invoke(invocation)
+        val resolvedNetwork = network ?: PackSourceNetworkContext.forSource(liveSource)
+        val result = invokeThroughRuntimeSuspend(manager, invocation, resolvedNetwork)
         return resultOrThrow(result)
     }
+
+    /**
+     * 非 Direct 旁载遇到不支持 [PackRuntimeInvoker] 的 manager（未修改的旧宿主
+     * 或测试 double）必须显式 PROXY_UNAVAILABLE，绝不回落直连。
+     */
+    private fun invokeThroughRuntime(
+        manager: PackManager,
+        invocation: PackInvocation,
+        network: PackRuntimeNetwork,
+    ): PackResult {
+        val runtime = manager as? PackRuntimeInvoker
+        if (runtime != null) {
+            return runtime.invokeRuntimeBlocking(PackRuntimeInvocation(invocation, network))
+        }
+        if (network is PackRuntimeNetwork.Direct) {
+            return manager.invokeBlocking(invocation)
+        }
+        throw proxyUnavailable()
+    }
+
+    private suspend fun invokeThroughRuntimeSuspend(
+        manager: PackManager,
+        invocation: PackInvocation,
+        network: PackRuntimeNetwork,
+    ): PackResult {
+        val runtime = manager as? PackRuntimeInvoker
+        if (runtime != null) {
+            return runtime.invokeRuntime(PackRuntimeInvocation(invocation, network))
+        }
+        if (network is PackRuntimeNetwork.Direct) {
+            return manager.invoke(invocation)
+        }
+        throw proxyUnavailable()
+    }
+
+    private fun proxyUnavailable(): IllegalStateException = IllegalStateException(
+        "[PROXY_UNAVAILABLE] 扩展包宿主不支持调用级网络旁载，已拒绝该次调用（不回落直连）"
+    )
 
     private fun requireSourceIdentity(api: String, source: BaseSource?): Pair<BaseSource, String> {
         source ?: throw IllegalStateException("$api 只能在书源或订阅源脚本中调用")

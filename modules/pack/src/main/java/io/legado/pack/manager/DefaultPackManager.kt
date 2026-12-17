@@ -29,15 +29,22 @@ import io.legado.pack.api.PackLogger
 import io.legado.pack.api.PackManifest
 import io.legado.pack.api.PackMetrics
 import io.legado.pack.api.PackManager
+import io.legado.pack.api.PackMetricsReader
+import io.legado.pack.api.PackMetricsSnapshot
 import io.legado.pack.api.PackRef
 import io.legado.pack.api.PackResourceLimits
 import io.legado.pack.api.PackResult
+import io.legado.pack.api.PackRuntimeInvocation
+import io.legado.pack.api.PackRuntimeInvoker
+import io.legado.pack.api.PackRuntimeNetwork
 import io.legado.pack.api.PackRuntimeProvider
 import io.legado.pack.api.PackState
 import io.legado.pack.api.PackStorageLayout
 import io.legado.pack.api.PackTimeoutException
 import io.legado.pack.api.PackValidationReport
 import io.legado.pack.api.PackValidationStep
+import io.legado.pack.api.PackWorkerCpuClock
+import io.legado.pack.api.PackHostRuntimeMetricsSource
 import io.legado.pack.api.RelativePath
 import io.legado.pack.api.RevisionId
 import io.legado.pack.api.SelfTestCaseResult
@@ -89,6 +96,8 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -119,7 +128,7 @@ class DefaultPackManager internal constructor(
      */
     private val dynamicWriteToolGrant: ((PackRef, PackManifest, String) -> Boolean)?,
     cleanupFileOps: PackCleanupFileOps,
-) : PackManager, PackDiagnosticsReader, AutoCloseable {
+) : PackManager, PackRuntimeInvoker, PackDiagnosticsReader, PackMetricsReader, AutoCloseable {
 
     /**
      * Production constructor. The cleanup I/O seam stays on the internal
@@ -165,6 +174,13 @@ class DefaultPackManager internal constructor(
     private val persistLock = Any()
     private val mutationLock = ReentrantLock()
     private val random = SecureRandom()
+
+    /** 管理器作用域内的 record 换代数（X3 lifetime.generation）。 */
+    private val recordGenerationCounter = AtomicLong()
+
+    /** 宿主未注入 CPU 时钟时只记一次 unavailable，避免每次 plan 进 stateLock。 */
+    @Volatile
+    private var cpuClockMissingNoted = false
 
     private val records = LinkedHashMap<PackId, PackRecord>()
     private val previews = LinkedHashMap<String, PreparedPack>()
@@ -601,7 +617,10 @@ class DefaultPackManager internal constructor(
             published = true
             synchronized(stateLock) {
                 if (current == null) {
-                    records[id] = PackRecord(stored)
+                    records[id] = PackRecord(
+                        stored = stored,
+                        generation = recordGenerationCounter.incrementAndGet(),
+                    )
                 } else {
                     current!!.stored = stored
                     // The new epoch was already written to current.json above;
@@ -613,6 +632,8 @@ class DefaultPackManager internal constructor(
                     current!!.runtimeNeedsRestart = false
                     current!!.scope = null
                     current!!.metrics = PackMetricsTracker()
+                    // Reimport/epoch replacement starts a new counter lifetime.
+                    current!!.generation = recordGenerationCounter.incrementAndGet()
                 }
             }
             // Revision/epoch replacement is an identity change: the previous
@@ -1122,6 +1143,7 @@ class DefaultPackManager internal constructor(
                 stored = disabled,
                 runtimeNeedsRestart = needsRestart,
                 runtimeBroken = record.runtimeBroken,
+                generation = recordGenerationCounter.incrementAndGet(),
             )
             synchronized(stateLock) { records[id] = retained }
             persistRecord(retained)
@@ -1214,6 +1236,7 @@ class DefaultPackManager internal constructor(
             timeoutMs = timeoutMs,
             cancellation = cancellation,
             allowSelfTestDirect = false,
+            network = PackRuntimeNetwork.Direct,
         )) {
             is Admission.Rejected -> PackResult.failure(admission.requestId, admission.diagnostic, 0L)
             is Admission.Ready -> executePlanBlocking(admission.plan)
@@ -1244,6 +1267,7 @@ class DefaultPackManager internal constructor(
                 timeoutMs = invocation.timeoutMs,
                 cancellation = invocation.cancellation,
                 allowSelfTestDirect = false,
+                network = PackRuntimeNetwork.Direct,
             )
             when (admission) {
                 is Admission.Rejected ->
@@ -1275,6 +1299,80 @@ class DefaultPackManager internal constructor(
             timeoutMs = invocation.timeoutMs,
             cancellation = invocation.cancellation,
             allowSelfTestDirect = false,
+            network = PackRuntimeNetwork.Direct,
+        )
+        return when (admission) {
+            is Admission.Rejected -> PackResult.failure(admission.requestId, admission.diagnostic, 0L)
+            is Admission.Ready -> executePlanBlocking(admission.plan)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // PackRuntimeInvoker: call-level network side-load
+    // ------------------------------------------------------------------
+
+    /**
+     * 宿主旁载入口。准入与旧 [invoke] 完全共用 [admit]；network 只作为调用
+     * 值在 admit 临界区内冻结进 InvocationPlan，不进入 scope／components，
+     * 也不作为 manager 状态保存。
+     */
+    override suspend fun invokeRuntime(call: PackRuntimeInvocation): PackResult {
+        val invocation = call.invocation
+        if (isOnOwnWorker(invocation.expectedRef.id)) {
+            return PackResult.failure(
+                newRequestId(),
+                PackDiagnostic(
+                    code = PackErrorCode.INTERNAL,
+                    message = "blocking pack invocation cannot run on its own pack worker",
+                ),
+                0L,
+            )
+        }
+        return withContext(Dispatchers.IO) {
+            val admission = admit(
+                id = invocation.expectedRef.id,
+                expectedRef = invocation.expectedRef,
+                entry = invocation.entry,
+                directCommand = null,
+                argJson = invocation.argJson,
+                caller = invocation.caller,
+                timeoutMs = invocation.timeoutMs,
+                cancellation = invocation.cancellation,
+                allowSelfTestDirect = false,
+                network = call.network,
+            )
+            when (admission) {
+                is Admission.Rejected ->
+                    PackResult.failure(admission.requestId, admission.diagnostic, 0L)
+
+                is Admission.Ready -> executePlanBlocking(admission.plan)
+            }
+        }
+    }
+
+    override fun invokeRuntimeBlocking(call: PackRuntimeInvocation): PackResult {
+        val invocation = call.invocation
+        if (isOnOwnWorker(invocation.expectedRef.id)) {
+            return PackResult.failure(
+                newRequestId(),
+                PackDiagnostic(
+                    code = PackErrorCode.INTERNAL,
+                    message = "blocking pack invocation cannot run on its own pack worker",
+                ),
+                0L,
+            )
+        }
+        val admission = admit(
+            id = invocation.expectedRef.id,
+            expectedRef = invocation.expectedRef,
+            entry = invocation.entry,
+            directCommand = null,
+            argJson = invocation.argJson,
+            caller = invocation.caller,
+            timeoutMs = invocation.timeoutMs,
+            cancellation = invocation.cancellation,
+            allowSelfTestDirect = false,
+            network = call.network,
         )
         return when (admission) {
             is Admission.Rejected -> PackResult.failure(admission.requestId, admission.diagnostic, 0L)
@@ -1292,6 +1390,7 @@ class DefaultPackManager internal constructor(
         timeoutMs: Long?,
         cancellation: CancellationSignal,
         allowSelfTestDirect: Boolean,
+        network: PackRuntimeNetwork,
     ): Admission {
         val requestId = newRequestId()
         if (argJson.length > PackJsProtocol.MAX_JSON_CHARS) {
@@ -1424,6 +1523,7 @@ class DefaultPackManager internal constructor(
                     timeoutMs = effectiveTimeout,
                     deadlineNanos = start + effectiveTimeout * 1_000_000L,
                     cancellation = cancellation,
+                    network = network,
                     worker = worker,
                     startNanos = start,
                 ),
@@ -1555,7 +1655,7 @@ class DefaultPackManager internal constructor(
         }
     }
 
-    private data class InvocationPlan(
+    internal data class InvocationPlan(
         val packId: PackId,
         val ref: PackRef,
         val manifest: PackManifest,
@@ -1567,9 +1667,20 @@ class DefaultPackManager internal constructor(
         val timeoutMs: Long,
         val deadlineNanos: Long,
         val cancellation: CancellationSignal,
+        val network: PackRuntimeNetwork,
         val worker: PackWorker,
         val startNanos: Long,
-    )
+    ) {
+        /** 每 requestId 恰一次的超时记账闩。 */
+        val timeoutLatch = AtomicBoolean(false)
+
+        /** CPU 计账闩（迟完成只给仍同 ref 的 record 计一次）。 */
+        val workerCpuCredited = AtomicBoolean(false)
+
+        /** handleTimeout 返回时线程未退出（不协作）→ CPU 观测未闭合。 */
+        @Volatile
+        var cpuPendingFromTimeout: Boolean = false
+    }
 
     private sealed interface Admission {
         data class Ready(val plan: InvocationPlan) : Admission
@@ -1585,6 +1696,20 @@ class DefaultPackManager internal constructor(
     private fun executePlanBlocking(plan: InvocationPlan): PackResult {
         val job: PackWorker.JobHandle<TaskOutcome> = try {
             plan.worker.submit { runPlan(plan) }
+        } catch (e: PackWorkerRejectedException) {
+            if (e.reason == PackWorkerRejectedException.Reason.QUEUE_FULL) {
+                trackerAddQueueRejection(plan)
+            }
+            synchronized(stateLock) { activeCalls.remove(plan.requestId) }
+            supportActivity.onCompletion(plan.packId, plan.ref, succeeded = false)
+            return PackResult.failure(
+                plan.requestId,
+                PackDiagnostic(
+                    code = PackErrorCode.INVALID_REQUEST,          // 原 wire 语义保持
+                    message = "pack worker queue is full or closed",
+                ),
+                elapsed(plan.startNanos),
+            )
         } catch (e: RejectedExecutionException) {
             synchronized(stateLock) { activeCalls.remove(plan.requestId) }
             supportActivity.onCompletion(plan.packId, plan.ref, succeeded = false)
@@ -1641,10 +1766,12 @@ class DefaultPackManager internal constructor(
         }
     }
 
-    private fun handleTimeout(plan: InvocationPlan, job: PackWorker.JobHandle<TaskOutcome>): PackResult {
+    internal fun handleTimeout(plan: InvocationPlan, job: PackWorker.JobHandle<TaskOutcome>): PackResult {
         plan.cancellation.cancel("timed out after ${plan.timeoutMs} ms")
         val elapsedMs = elapsed(plan.startNanos)
         trackerAddElapsed(plan, elapsedMs)
+        // 覆盖排队超时、运行超时与不协作 NEEDS_RESTART；每 plan 至多一次。
+        trackerAddTimeoutOnce(plan)
         if (job.cancelIfQueued()) {
             val diagnostic = PackDiagnostic(
                 code = PackErrorCode.TIMEOUT,
@@ -1670,16 +1797,22 @@ class DefaultPackManager internal constructor(
                     "${executionPolicy.closeTimeoutMs} ms; restart required",
                 details = mapOf("requestId" to plan.requestId),
             )
+            plan.cpuPendingFromTimeout = true
+            synchronized(stateLock) {
+                records[plan.packId]?.takeIf { it.ref == plan.ref }
+                    ?.metrics?.markCpuObservationIncomplete()
+            }
             markNeedsRestart(plan.packId, plan.ref, diagnostic)
             PackResult.failure(plan.requestId, diagnostic, elapsedMs)
         }
     }
 
-    private fun deliver(plan: InvocationPlan, outcome: TaskOutcome): PackResult {
+    internal fun deliver(plan: InvocationPlan, outcome: TaskOutcome): PackResult {
         val elapsedMs = elapsed(plan.startNanos)
         trackerAddElapsed(plan, elapsedMs)
         return when (outcome) {
             is TaskOutcome.Failure -> {
+                if (outcome.diagnostic.code == PackErrorCode.TIMEOUT) trackerAddTimeoutOnce(plan)
                 recordExecutionDiagnostic(plan, outcome.diagnostic)
                 applyFailureSideEffects(plan, outcome.diagnostic)
                 PackResult.failure(plan.requestId, outcome.diagnostic, elapsedMs)
@@ -1695,6 +1828,7 @@ class DefaultPackManager internal constructor(
                     return PackResult.failure(plan.requestId, diagnostic, elapsedMs)
                 }
                 if (System.nanoTime() - plan.deadlineNanos >= 0L) {
+                    trackerAddTimeoutOnce(plan)
                     val diagnostic = PackDiagnostic(
                         code = PackErrorCode.TIMEOUT,
                         message = "pack result arrived after its deadline",
@@ -1743,65 +1877,116 @@ class DefaultPackManager internal constructor(
     }
 
     private fun runPlan(plan: InvocationPlan): TaskOutcome {
-        return try {
-            val call = PackCallContext(
-                requestId = plan.requestId,
-                packRef = plan.ref,
-                caller = plan.caller,
-                deadlineNanos = plan.deadlineNanos,
-                cancellation = plan.cancellation,
-            )
-            call.checkActive()
-            val record = synchronized(stateLock) { records[plan.packId] }
-                ?: return TaskOutcome.Failure(cancelledDiagnostic("pack was uninstalled"))
-            if (record.ref != plan.ref || !record.stored.enabled || record.transition) {
-                return TaskOutcome.Failure(cancelledDiagnostic("pack revision is no longer active"))
-            }
-            val component = plan.manifest.componentById(plan.componentId)
-                ?: return TaskOutcome.Failure(
-                    PackDiagnostic(
-                        code = PackErrorCode.COMPONENT_MISSING,
-                        message = "component '${plan.componentId}' is not declared",
-                        path = "components/${plan.componentId}",
-                    ),
+        // CPU 只在本 worker 线程的 runPlan 内取样：排队墙钟与 HTTP park 不计。
+        val cpuClock = environment.workerCpuClock
+        val cpuStartNanos = cpuClock?.currentThreadCpuTimeNanos()
+        try {
+            return try {
+                val call = PackCallContext(
+                    requestId = plan.requestId,
+                    packRef = plan.ref,
+                    caller = plan.caller,
+                    deadlineNanos = plan.deadlineNanos,
+                    cancellation = plan.cancellation,
+                    runtimeNetwork = plan.network,
                 )
-            if (!plan.worker.isWorkerThread()) {
-                return TaskOutcome.Failure(
+                call.checkActive()
+                val record = synchronized(stateLock) { records[plan.packId] }
+                    ?: return TaskOutcome.Failure(cancelledDiagnostic("pack was uninstalled"))
+                if (record.ref != plan.ref || !record.stored.enabled || record.transition) {
+                    return TaskOutcome.Failure(cancelledDiagnostic("pack revision is no longer active"))
+                }
+                val component = plan.manifest.componentById(plan.componentId)
+                    ?: return TaskOutcome.Failure(
+                        PackDiagnostic(
+                            code = PackErrorCode.COMPONENT_MISSING,
+                            message = "component '${plan.componentId}' is not declared",
+                            path = "components/${plan.componentId}",
+                        ),
+                    )
+                if (!plan.worker.isWorkerThread()) {
+                    return TaskOutcome.Failure(
+                        PackDiagnostic(
+                            code = PackErrorCode.INTERNAL,
+                            message = "pack code attempted to run outside its worker",
+                        ),
+                    )
+                }
+                val instance = getOrLoad(record, plan.manifest, plan.ref, component, call)
+                call.checkActive()
+                val result = instance.invoke(plan.command, plan.argJson, call)
+                call.checkActive()
+                if (result.length > PackJsProtocol.MAX_JSON_CHARS) {
+                    return TaskOutcome.Failure(
+                        PackDiagnostic(
+                            code = PackErrorCode.IMPORT_LIMIT_EXCEEDED,
+                            message = "pack result exceeds ${PackJsProtocol.MAX_JSON_CHARS} characters",
+                        ),
+                    )
+                }
+                TaskOutcome.Success(result)
+            } catch (e: PackException) {
+                TaskOutcome.Failure(e.diagnostic)
+            } catch (e: PackCancelledException) {
+                TaskOutcome.Failure(e.diagnostic)
+            } catch (e: PackTimeoutException) {
+                TaskOutcome.Failure(e.diagnostic)
+            } catch (e: CancellationException) {
+                TaskOutcome.Failure(cancelledDiagnostic(e.message ?: "cancelled"))
+            } catch (t: Throwable) {
+                TaskOutcome.Failure(
                     PackDiagnostic(
                         code = PackErrorCode.INTERNAL,
-                        message = "pack code attempted to run outside its worker",
+                        message = "pack component failed: ${t.javaClass.simpleName}",
+                        details = mapOf("requestId" to plan.requestId),
                     ),
                 )
             }
-            val instance = getOrLoad(record, plan.manifest, plan.ref, component, call)
-            call.checkActive()
-            val result = instance.invoke(plan.command, plan.argJson, call)
-            call.checkActive()
-            if (result.length > PackJsProtocol.MAX_JSON_CHARS) {
-                return TaskOutcome.Failure(
-                    PackDiagnostic(
-                        code = PackErrorCode.IMPORT_LIMIT_EXCEEDED,
-                        message = "pack result exceeds ${PackJsProtocol.MAX_JSON_CHARS} characters",
-                    ),
-                )
+        } finally {
+            creditWorkerCpu(plan, cpuClock, cpuStartNanos)
+        }
+    }
+
+    private fun creditWorkerCpu(
+        plan: InvocationPlan,
+        clock: PackWorkerCpuClock?,
+        startNanos: Long?,
+    ) {
+        if (clock == null) {
+            if (!cpuClockMissingNoted) {
+                cpuClockMissingNoted = true
+                synchronized(stateLock) {
+                    records[plan.packId]?.takeIf { it.ref == plan.ref }
+                        ?.metrics?.markCpuClockUnavailable()
+                }
             }
-            TaskOutcome.Success(result)
-        } catch (e: PackException) {
-            TaskOutcome.Failure(e.diagnostic)
-        } catch (e: PackCancelledException) {
-            TaskOutcome.Failure(e.diagnostic)
-        } catch (e: PackTimeoutException) {
-            TaskOutcome.Failure(e.diagnostic)
-        } catch (e: CancellationException) {
-            TaskOutcome.Failure(cancelledDiagnostic(e.message ?: "cancelled"))
-        } catch (t: Throwable) {
-            TaskOutcome.Failure(
-                PackDiagnostic(
-                    code = PackErrorCode.INTERNAL,
-                    message = "pack component failed: ${t.javaClass.simpleName}",
-                    details = mapOf("requestId" to plan.requestId),
-                ),
-            )
+            return
+        }
+        if (startNanos == null || startNanos < 0L) {
+            trackerMarkCpuSampleFailed(plan)
+            return
+        }
+        val endNanos = clock.currentThreadCpuTimeNanos()
+        if (endNanos < startNanos) {
+            trackerMarkCpuSampleFailed(plan)
+            return
+        }
+        trackerAddWorkerCpuNanos(plan, endNanos - startNanos)
+    }
+
+    private fun trackerMarkCpuSampleFailed(plan: InvocationPlan) {
+        synchronized(stateLock) {
+            records[plan.packId]?.takeIf { it.ref == plan.ref }?.metrics?.markCpuSampleFailed()
+        }
+    }
+
+    private fun trackerAddWorkerCpuNanos(plan: InvocationPlan, nanos: Long) {
+        if (nanos < 0L || !plan.workerCpuCredited.compareAndSet(false, true)) return
+        synchronized(stateLock) {
+            records[plan.packId]?.takeIf { it.ref == plan.ref }?.let { record ->
+                record.metrics.addWorkerCpuNanos(nanos)
+                if (plan.cpuPendingFromTimeout) record.metrics.cpuObservationClosed()
+            }
         }
     }
 
@@ -1930,7 +2115,33 @@ class DefaultPackManager internal constructor(
             limits = limits,
             guard = guard,
             tracker = tracker,
-            onDiagnostic = { diagnostic -> diagnosticsStore.recordDiagnostic(ref, null, diagnostic) },
+            onDiagnostic = { requestId, diagnostic ->
+                // HTTP 请求相关诊断显式携 requestId；生命周期/存储类无调用上下文时为 null。
+                diagnosticsStore.recordDiagnostic(ref, requestId, diagnostic)
+            },
+            onHttpEvent = { requestId, event ->
+                // 成功传输事件用 code=null（levelFor(null)=INFO），不为成功造红牌；
+                // 失败分类仍走 PackResult 诊断（delivery 时按 requestId 记录红牌）。
+                // Direct 事件不放入 proxyEndpoint 键。
+                diagnosticsStore.record(
+                    packRef = ref,
+                    requestId = requestId,
+                    code = null,
+                    message = event.event,
+                    path = null,
+                    details = buildMap {
+                        put("httpSequence", event.httpSequence.toString())
+                        put("hop", event.hop.toString())
+                        put("transport", event.transport)
+                        event.proxyEndpoint?.let { put("proxyEndpoint", it) }
+                        put("targetHost", event.targetHost)
+                        put("method", event.method)
+                        put("outcome", event.outcome)
+                        event.status?.let { put("status", it.toString()) }
+                        event.elapsedMs?.let { put("elapsedMs", it.toString()) }
+                    },
+                )
+            },
         )
         val crypto = PackCryptoImpl(guard)
         val logger: PackLogger = PackLoggerImpl(logStore, record.id, ref, guard, tracker)
@@ -2083,7 +2294,8 @@ class DefaultPackManager internal constructor(
         val manifest = snapshot.second
         val state = snapshot.third
         val notes = trustNotes(manifest)
-        val before = synchronized(stateLock) { records[id]?.metrics }?.snapshot(notes) ?: PackMetrics(notes = notes)
+        val trackerBefore = synchronized(stateLock) { records[id]?.metrics }
+        val before = trackerBefore?.snapshot(notes) ?: PackMetrics(notes = notes)
         val cases = ArrayList<SelfTestCaseResult>()
         val diagnostics = ArrayList<PackDiagnostic>()
         if (state == PackState.DISABLED || state == PackState.NEEDS_RESTART) {
@@ -2120,6 +2332,7 @@ class DefaultPackManager internal constructor(
                     timeoutMs = spec.timeoutMs,
                     cancellation = CancellationSignal(),
                     allowSelfTestDirect = true,
+                    network = PackRuntimeNetwork.Direct,
                 )
                 when (admission) {
                     is Admission.Rejected -> {
@@ -2164,14 +2377,19 @@ class DefaultPackManager internal constructor(
             }
         }
         val finishedAt = System.currentTimeMillis()
-        val after = synchronized(stateLock) { records[id]?.metrics }?.snapshot(notes) ?: PackMetrics(notes = notes)
+        val trackerAfter = synchronized(stateLock) { records[id]?.metrics }
+        val after = trackerAfter?.snapshot(notes) ?: PackMetrics(notes = notes)
         var report = SelfTestReport(
             runId = runId,
             packRef = ref,
             startedAtEpochMs = startedAt,
             finishedAtEpochMs = maxOf(startedAt, finishedAt),
             cases = cases,
-            metrics = PackMetricsTracker.delta(before, after),
+            metrics = PackMetricsTracker.delta(
+                before,
+                after,
+                workerCpuDeltaValid = trackerAfter != null && trackerAfter === trackerBefore,
+            ),
             diagnostics = diagnostics,
         )
         val persistence = mutationLock.withLock {
@@ -2248,6 +2466,91 @@ class DefaultPackManager internal constructor(
             record.metrics.snapshot(trustNotes(record.manifest))
         } ?: PackMetrics()
     }
+
+    // ------------------------------------------------------------------
+    // X3: read-only live metrics snapshot
+    // ------------------------------------------------------------------
+
+    override fun readMetrics(id: PackId): PackMetricsSnapshot? {
+        ensureOpen()
+        // 阶段 1：stateLock 只抓引用，不做任何 IO/等待。
+        val captured = synchronized(stateLock) {
+            records[id]?.let { record ->
+                CapturedMetrics(
+                    ref = record.ref,
+                    tracker = record.metrics,
+                    worker = record.worker,
+                    scope = record.scope,
+                    quarantined = record.runtimeNeedsRestart,
+                    generation = record.generation,
+                )
+            }
+        } ?: return null                                     // 不存在＝null（禁止假空 0）
+
+        // 阶段 2：全部释放 stateLock 后各自锁/stat。
+        val live = captured.tracker.liveCounters()
+        val notes = captured.tracker.statusNotes().toMutableList()
+        val kvUsedBytes = PackKeyValueStoreImpl.readCommittedBytes(layout.kvDir(id))
+        val http = captured.scope?.primitives?.httpCacheStats()
+            ?: PackMetricsSnapshot.HttpCacheSnapshot(
+                scope = "pack-epoch",
+                proxyClientCount = 0,
+                proxyClientLimit = PackHttpClientImpl.MaxProxyClients,
+                directClientCreated = false,
+                namedJarCount = 0,
+                reason = "scope-not-initialized",
+            )
+        val workerStats = captured.worker?.queueStats()      // worker 自身 lock
+        val worker = PackMetricsSnapshot.WorkerState(
+            queueDepth = workerStats?.queueDepth ?: 0,
+            queueCapacity = if (workerStats == null) 0 else executionPolicy.queueCapacity,
+            running = workerStats?.running ?: false,
+            quarantined = captured.quarantined,
+        )
+        val runtimeSource = environment as? PackHostRuntimeMetricsSource
+        val js = runtimeSource?.jsCacheMetrics()             // app 层，JS cache 锁
+        val dex = runtimeSource?.dexCacheMetrics()           // app 层，loaders 锁
+        val limitations = ArrayList(DefaultMetricsLimitations)
+        if (js == null) limitations += "caches.js=null: host-runtime-metrics-unavailable"
+        if (dex == null) limitations += "caches.dex=null: host-runtime-metrics-unavailable"
+
+        // 阶段 3：尾核 ref；换代/卸载期间不把两代数据拼在一起。
+        val stillCurrent = synchronized(stateLock) { records[id]?.ref == captured.ref }
+        if (!stillCurrent) {
+            throw PackException(
+                PackDiagnostic(
+                    code = PackErrorCode.CANCELLED,
+                    message = "pack revision changed while metrics were being read",
+                ),
+            )
+        }
+        return PackMetricsSnapshot(
+            schemaVersion = 1,
+            ref = captured.ref,
+            recordGeneration = captured.generation,
+            counters = live,
+            kv = PackMetricsSnapshot.KvUsage(
+                usedBytes = kvUsedBytes,
+                limitBytes = PackKeyValueStoreImpl.MAX_TOTAL_KV_BYTES,
+                basis = "committed-kv-file-bytes",
+            ),
+            worker = worker,
+            httpCache = http,
+            jsCache = js,
+            dexCache = dex,
+            notes = notes,
+            limitations = limitations,
+        )
+    }
+
+    private class CapturedMetrics(
+        val ref: PackRef,
+        val tracker: PackMetricsTracker,
+        val worker: PackWorker?,
+        val scope: PackRuntimeScope?,
+        val quarantined: Boolean,
+        val generation: Long,
+    )
 
     // ------------------------------------------------------------------
     // Close
@@ -2338,6 +2641,7 @@ class DefaultPackManager internal constructor(
                 stored = fixed,
                 runtimeNeedsRestart = false,
                 runtimeBroken = runtimeBroken,
+                generation = recordGenerationCounter.incrementAndGet(),
             )
             records[fixed.id] = record
             if (fixed != stored) {
@@ -2570,6 +2874,19 @@ class DefaultPackManager internal constructor(
         }
     }
 
+    private fun trackerAddTimeoutOnce(plan: InvocationPlan) {
+        if (!plan.timeoutLatch.compareAndSet(false, true)) return
+        synchronized(stateLock) {
+            records[plan.packId]?.takeIf { it.ref == plan.ref }?.metrics?.addTimeout()
+        }
+    }
+
+    private fun trackerAddQueueRejection(plan: InvocationPlan) {
+        synchronized(stateLock) {
+            records[plan.packId]?.takeIf { it.ref == plan.ref }?.metrics?.addQueueRejected()
+        }
+    }
+
     private fun applyFailureSideEffects(plan: InvocationPlan, diagnostic: PackDiagnostic) {
         if (!diagnostic.isRedCard) return
         val fatal = diagnostic.code == PackErrorCode.COMPONENT_MISSING ||
@@ -2760,10 +3077,16 @@ class DefaultPackManager internal constructor(
         val COMPONENT_MISSING = PackErrorCode.COMPONENT_MISSING
         val PERMISSION_DENIED = PackErrorCode.PERMISSION_DENIED
         val NETWORK_OPEN_REQUIRES_CONSENT = PackErrorCode.NETWORK_OPEN_REQUIRES_CONSENT
+        val DefaultMetricsLimitations = listOf(
+            "trusted DEX/native code can bypass framework primitives; counters are lower bounds",
+            "workerCpuMs covers only the pack worker's current thread",
+            "JS/DEX caches are host-shared provider state and are not owned by this pack",
+            "snapshot sub-items are read under their own locks; not globally atomic",
+        )
     }
 }
 
-private sealed interface TaskOutcome {
+internal sealed interface TaskOutcome {
     data class Success(val dataJson: String) : TaskOutcome
     data class Failure(val diagnostic: PackDiagnostic) : TaskOutcome
 }

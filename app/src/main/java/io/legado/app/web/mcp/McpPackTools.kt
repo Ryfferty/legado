@@ -8,6 +8,7 @@ import io.legado.pack.api.PackErrorCode
 import io.legado.pack.api.PackException
 import io.legado.pack.api.PackId
 import io.legado.pack.api.PackManager
+import io.legado.pack.api.PackMetricsReader
 import io.legado.pack.api.PackTimeoutException
 import io.legado.pack.api.PackRoutes
 import io.modelcontextprotocol.kotlin.sdk.server.Server
@@ -35,6 +36,7 @@ internal class McpPackTools(
     private val managerProvider: () -> PackManager,
     private val permissions: PackToolPermissionStore,
     private val bridge: PackMcpBridge? = null,
+    private val metricsReaderProvider: () -> PackMetricsReader? = { null },
 ) {
 
     private val readAnnotations = ToolAnnotations(
@@ -187,6 +189,20 @@ internal class McpPackTools(
         ) { request ->
             uninstallResult(request.arguments.string("id"))
         }
+
+        server.addTool(
+            name = "pack_metrics",
+            description = "只读查询扩展包的进程内计量快照（计数、KV 已提交字节、worker/缓存状态）；不执行包代码、不触发加载或自检。",
+            inputSchema = ToolSchema(
+                properties = buildJsonObject {
+                    put("id", stringProp("扩展包 id"))
+                },
+                required = listOf("id"),
+            ),
+            toolAnnotations = readAnnotations,
+        ) { request ->
+            metricsResult(request.arguments)
+        }
     }
 
     internal fun listResult(): CallToolResult = syncToolCall {
@@ -335,6 +351,29 @@ internal class McpPackTools(
                 else -> PackMcpJson.success(data)
             }
         }
+
+    internal fun metricsResult(arguments: JsonObject?): CallToolResult = syncToolCall {
+        // 未知参数拒绝：只接受 "id"（reset/interval/watch 一律不存在）。
+        val unknown = (arguments?.keys ?: emptySet()) - "id"
+        if (unknown.isNotEmpty()) {
+            return@syncToolCall PackMcpJson.error(
+                code = PackErrorCode.INVALID_REQUEST.wire,
+                message = "未知参数: ${unknown.sorted().joinToString(",")}",
+            )
+        }
+        val id = requirePackId(arguments.string("id"))
+        val reader = metricsReaderProvider()
+            ?: return@syncToolCall PackMcpJson.error(
+                code = "METRICS_UNAVAILABLE",
+                message = "扩展包指标读取器不可用（manager 未在本进程解析或未实现）",
+            )
+        val snapshot = reader.readMetrics(id)
+            ?: return@syncToolCall PackMcpJson.error(
+                code = PackErrorCode.PACK_NOT_FOUND.wire,
+                message = "扩展包 ${id.value} 未安装",
+            )
+        PackMcpJson.success(PackJson.metricsSnapshot(snapshot))
+    }
 
     private fun requireInfo(rawId: String?): io.legado.pack.api.PackInfo {
         val id = requirePackId(rawId)

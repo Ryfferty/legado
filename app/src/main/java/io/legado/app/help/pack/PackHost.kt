@@ -18,11 +18,18 @@ import io.legado.pack.api.PackId
 import io.legado.pack.api.PackInfo
 import io.legado.pack.api.PackLibVersion
 import io.legado.pack.api.PackManager
+import io.legado.pack.api.PackMetricsReader
+import io.legado.pack.api.PackMetricsSnapshot
 import io.legado.pack.api.PackPlatform
 import io.legado.pack.api.PackResourceLimits
 import io.legado.pack.api.PackResult
+import io.legado.pack.api.PackRuntimeInvocation
+import io.legado.pack.api.PackRuntimeInvoker
+import io.legado.pack.api.PackRuntimeNetwork
 import io.legado.pack.api.PackRuntimeProvider
 import io.legado.pack.api.PackStorageLayout
+import io.legado.pack.api.PackWorkerCpuClock
+import io.legado.pack.api.PackHostRuntimeMetricsSource
 import io.legado.pack.api.SelfTestReport
 import io.legado.pack.api.ToolSpec
 import io.legado.pack.api.UninstallReport
@@ -232,6 +239,14 @@ object PackHost {
         synchronized(lock) { testManager ?: managerInstance } as? PackDiagnosticsReader
 
     /**
+     * Read-only metrics facade over an already-resolved manager. It never
+     * constructs the manager; null means no manager exists in this process
+     * (the MCP tool then reports METRICS_UNAVAILABLE), 不触发恢复、不下转型。
+     */
+    fun metricsReader(): PackMetricsReader? =
+        synchronized(lock) { testManager ?: managerInstance } as? PackMetricsReader
+
+    /**
      * Host-owned write grants for pack MCP tools. Default state is empty, so
      * every manifest write tool is denied until explicitly enabled through
      * [setPackWriteToolEnabled] by the management surface.
@@ -393,7 +408,7 @@ object PackHost {
 internal class HostPackManager(
     private val delegate: PackManager,
     private val permissions: PackToolPermissionStore,
-) : PackManager by delegate, PackDiagnosticsReader {
+) : PackManager by delegate, PackRuntimeInvoker, PackDiagnosticsReader, PackMetricsReader {
 
     /**
      * The production delegate is the only diagnostics provider; an injected
@@ -420,6 +435,16 @@ internal class HostPackManager(
                 message = "pack diagnostics reader is not available for this manager",
             ),
         )
+
+    override fun readMetrics(id: PackId): PackMetricsSnapshot? {
+        val reader = delegate as? PackMetricsReader ?: throw PackException(
+            PackDiagnostic(
+                code = PackErrorCode.INTERNAL,
+                message = "pack metrics reader is not available for this manager",
+            ),
+        )
+        return reader.readMetrics(id)
+    }
 
     /**
      * Serializes the auto-reload's install-identity publication with the
@@ -599,6 +624,41 @@ internal class HostPackManager(
             PackHost.notifyLifecycleChanged()
         }
     }
+
+    // ------------------------------------------------------------------
+    // PackRuntimeInvoker: call-level network side-load
+    // ------------------------------------------------------------------
+
+    /**
+     * 转发调用级网络旁载入口，权限／诊断包装层不动，也不下转型绕过宿主层。
+     * 生产 delegate 一定实现 [PackRuntimeInvoker]；注入的普通测试 manager
+     * 只在 Direct 时保持旧行为，非 Direct 显式 PROXY_UNAVAILABLE。
+     */
+    override suspend fun invokeRuntime(call: PackRuntimeInvocation): PackResult {
+        val runtime = delegate as? PackRuntimeInvoker
+        if (runtime != null) return runtime.invokeRuntime(call)
+        if (call.network is PackRuntimeNetwork.Direct) {
+            return delegate.invoke(call.invocation)
+        }
+        throw proxyUnavailable()
+    }
+
+    override fun invokeRuntimeBlocking(call: PackRuntimeInvocation): PackResult {
+        val runtime = delegate as? PackRuntimeInvoker
+        if (runtime != null) return runtime.invokeRuntimeBlocking(call)
+        if (call.network is PackRuntimeNetwork.Direct) {
+            return delegate.invokeBlocking(call.invocation)
+        }
+        throw proxyUnavailable()
+    }
+
+    private fun proxyUnavailable(): PackException = PackException(
+        PackDiagnostic(
+            code = PackErrorCode.PROXY_UNAVAILABLE,
+            message = "host pack manager does not support call-level network side-load",
+            path = "http.proxy",
+        ),
+    )
 }
 
 /**
@@ -612,11 +672,21 @@ internal class AndroidPackHostEnvironment private constructor(
     override val platform: PackPlatform,
     override val defaultNativeLoadMode: NativeLoadMode,
     override val deviceFacts: PackHostDeviceFacts,
-) : PackHostEnvironment {
+) : PackHostEnvironment, PackHostRuntimeMetricsSource {
 
     override val frameworkPackLibVersion: PackLibVersion = PackLibVersion.CURRENT
 
-    private val providers: Map<ComponentKind, PackRuntimeProvider> by lazy(
+    /**
+     * workerCpuMs 的宿主时钟：只取当前 worker 线程的 CPU ns；平台不支持时
+     * Debug.threadCpuTimeNanos() 返回 -1，manager 视为采样失败（null＋原因）。
+     */
+    override val workerCpuClock: PackWorkerCpuClock = object : PackWorkerCpuClock {
+        override fun currentThreadCpuTimeNanos(): Long = android.os.Debug.threadCpuTimeNanos()
+    }
+
+    // 显式持有 Lazy 委托：指标查询只在 isInitialized() 后读 value，不能因
+    // 查询创建 provider（不乱触发 JS/DEX/native 初始化，不起线程）。
+    private val providersLazy: Lazy<Map<ComponentKind, PackRuntimeProvider>> = lazy(
         LazyThreadSafetyMode.SYNCHRONIZED
     ) {
         mapOf(
@@ -625,9 +695,45 @@ internal class AndroidPackHostEnvironment private constructor(
             ComponentKind.NATIVE to NativePackRuntimeProvider(defaultNativeLoadMode),
         )
     }
+    private val providers by providersLazy
 
     override fun runtimeProvider(kind: ComponentKind): PackRuntimeProvider? =
         providers[kind]
+
+    override fun jsCacheMetrics(): PackMetricsSnapshot.JsCacheSnapshot =
+        if (!providersLazy.isInitialized()) {
+            knownEmptyJsCache()
+        } else {
+            (providersLazy.value[ComponentKind.JS] as? JsPackRuntimeProvider)?.compileCacheStats()
+                ?: knownEmptyJsCache()
+        }
+
+    override fun dexCacheMetrics(): PackMetricsSnapshot.DexCacheSnapshot =
+        if (!providersLazy.isInitialized()) {
+            knownEmptyDexCache()
+        } else {
+            (providersLazy.value[ComponentKind.DEX] as? DexPackRuntimeProvider)?.loaderCacheStats()
+                ?: knownEmptyDexCache()
+        }
+
+    private fun knownEmptyJsCache(): PackMetricsSnapshot.JsCacheSnapshot =
+        PackMetricsSnapshot.JsCacheSnapshot(
+            scope = "host-provider",
+            entries = 0,
+            sourceChars = 0L,
+            maxEntries = JsPackRuntimeProvider.MAX_CACHE_ENTRIES,
+            maxSourceChars = JsPackRuntimeProvider.MAX_CACHE_CHARS.toLong(),
+            reason = "provider-not-initialized",
+        )
+
+    private fun knownEmptyDexCache(): PackMetricsSnapshot.DexCacheSnapshot =
+        PackMetricsSnapshot.DexCacheSnapshot(
+            scope = "host-provider",
+            loaders = 0,
+            maxLoaders = DexPackRuntimeProvider.MAX_LOADERS,
+            evictable = false,
+            reason = "provider-not-initialized",
+        )
 
     companion object {
         fun create(): AndroidPackHostEnvironment {

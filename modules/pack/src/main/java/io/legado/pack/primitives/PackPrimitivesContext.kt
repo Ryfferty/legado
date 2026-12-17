@@ -10,6 +10,7 @@ import io.legado.pack.api.PackJsProtocol
 import io.legado.pack.api.PackKeyValueStore
 import io.legado.pack.api.PackLogger
 import io.legado.pack.api.PackManifest
+import io.legado.pack.api.PackMetricsSnapshot
 import io.legado.pack.api.PackPlatform
 import io.legado.pack.api.PackRef
 import io.legado.pack.api.PackResourceLimits
@@ -33,6 +34,9 @@ internal class PackPrimitivesContext(
     private val httpClient: PackHttpClientImpl?,
 ) : PackContext, AutoCloseable {
 
+    /** X3 只读 HTTP 缓存快照；scope 尚未创建 client 时由 manager 自组 known-empty。 */
+    internal fun httpCacheStats(): PackMetricsSnapshot.HttpCacheSnapshot? = httpClient?.cacheStats()
+
     override fun close() {
         httpClient?.close()
     }
@@ -41,7 +45,7 @@ internal class PackPrimitivesContext(
 internal class PackComponentInvokerImpl(
     private val ref: PackRef,
     private val guard: PackEpochGuard,
-    private val invoke: (componentId: String, command: String, argJson: String, call: PackCallContext) -> String,
+    private val invokeComponent: (componentId: String, command: String, argJson: String, call: PackCallContext) -> String,
 ) : PackComponentInvoker {
 
     override fun invoke(
@@ -70,7 +74,9 @@ internal class PackComponentInvokerImpl(
             )
         }
         call.checkActive()
-        val result = invoke(componentId, command, argJson, call)
+        // 成员函数与本构造器函数型属性同名时 `invoke(...)` 会解析成成员函数
+        // （自递归）；这里的属性必须用不同名字，嵌套组件调用才真正下发给 manager。
+        val result = invokeComponent(componentId, command, argJson, call)
         call.checkActive()
         return result
     }

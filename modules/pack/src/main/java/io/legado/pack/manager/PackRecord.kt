@@ -32,6 +32,12 @@ internal class PackRecord(
     var worker: PackWorker? = null,
     var metrics: PackMetricsTracker = PackMetricsTracker(),
     /**
+     * 管理器作用域内的 record 替换代数（commitImport/epoch 推进时自增；
+     * 进程重启归零）。计数随 record（或 reimport 时替换的 tracker）归零，
+     * [PackMetricsSnapshot.recordGeneration] 用它区分两代计数。
+     */
+    var generation: Long = 0L,
+    /**
      * Monotonic generation of the state snapshots handed to the persistence
      * path. Every [persisted] call under the manager's state lock yields a
      * strictly newer generation, so the manager's metadata writer can refuse

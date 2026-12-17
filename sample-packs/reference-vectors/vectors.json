@@ -1,0 +1,380 @@
+{
+  "schemaVersion": 1,
+  "corpusId": "pack-reference-v1",
+  "pack": {
+    "id": "reference-vectors",
+    "name": "Reference Vectors",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "packLib": ">=1.0.0 <2.0.0",
+    "description": "确定性跨环境参考语料包：vectors.json 是唯一输入真源，固定输入经 pack 原语计算后返回原始字节的 hex/Base64，供 App 自检与 tools/pack-check 两端字段级比对。",
+    "author": "Legado Pack Samples"
+  },
+  "cases": [
+    {
+      "id": "nist-sha256-abc",
+      "selfTestName": "nist-sha256-abc",
+      "operation": "cryptoDigest",
+      "input": {
+        "algorithm": "SHA-256",
+        "data": {
+          "encoding": "utf8",
+          "value": "abc"
+        }
+      },
+      "expected": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "resultEncoding": "hex",
+      "environmentPolicy": "deterministic",
+      "provenance": {
+        "source": "FIPS 180-4 / NIST SHA-256 example",
+        "citation": "SHA-256(\"abc\")",
+        "note": "期望值由 tools/build-reference-vectors.mjs 用 node:crypto 独立重算校验，不采信手写常量。"
+      }
+    },
+    {
+      "id": "nist-sha256-empty",
+      "selfTestName": "nist-sha256-empty",
+      "operation": "cryptoDigest",
+      "input": {
+        "algorithm": "SHA-256",
+        "data": {
+          "encoding": "base64",
+          "value": ""
+        }
+      },
+      "expected": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "resultEncoding": "hex",
+      "environmentPolicy": "deterministic",
+      "provenance": {
+        "source": "FIPS 180-4 / NIST SHA-256 empty-message example",
+        "citation": "SHA-256(\"\")",
+        "note": "空字符串按 base64 空串显式编码，避免与“未提供”混淆。"
+      }
+    },
+    {
+      "id": "nist-aes128-ecb-block",
+      "selfTestName": "nist-aes128-ecb-block",
+      "operation": "cryptoCipher",
+      "input": {
+        "spec": "AES/ECB/NoPadding",
+        "key": {
+          "encoding": "hex",
+          "value": "2b7e151628aed2a6abf7158809cf4f3c"
+        },
+        "iv": null,
+        "data": {
+          "encoding": "hex",
+          "value": "6bc1bee22e409f96e93d7e117393172a"
+        }
+      },
+      "expected": "Otd7tA16NmConsrzJGbvlw==",
+      "resultEncoding": "base64",
+      "environmentPolicy": "deterministic",
+      "provenance": {
+        "source": "NIST SP 800-38A",
+        "section": "F.1 ECB-AES128.Encrypt (single block)",
+        "citation": "plain 6bc1bee22e409f96e93d7e117393172a -> cipher 3ad77bb40d7a3660a89ecaf32466ef97",
+        "note": "expected 是原始密文字节的标准 Base64；不比较随机算法，不引入 padding。"
+      }
+    },
+    {
+      "id": "nist-aes128-cbc-block",
+      "selfTestName": "nist-aes128-cbc-block",
+      "operation": "cryptoCipher",
+      "input": {
+        "spec": "AES/CBC/NoPadding",
+        "key": {
+          "encoding": "hex",
+          "value": "2b7e151628aed2a6abf7158809cf4f3c"
+        },
+        "iv": {
+          "encoding": "hex",
+          "value": "000102030405060708090a0b0c0d0e0f"
+        },
+        "data": {
+          "encoding": "hex",
+          "value": "6bc1bee22e409f96e93d7e117393172a"
+        }
+      },
+      "expected": "dkmrrIEZskbO6Y6bEukZfQ==",
+      "resultEncoding": "base64",
+      "environmentPolicy": "deterministic",
+      "provenance": {
+        "source": "NIST SP 800-38A",
+        "section": "F.2 CBC-AES128.Encrypt (single block)",
+        "citation": "IV 000102030405060708090a0b0c0d0e0f; cipher 7649abac8119b246cee98e9b12e9197d"
+      }
+    },
+    {
+      "id": "nist-aes128-ctr-block",
+      "selfTestName": "nist-aes128-ctr-block",
+      "operation": "cryptoCipher",
+      "input": {
+        "spec": "AES/CTR/NoPadding",
+        "key": {
+          "encoding": "hex",
+          "value": "2b7e151628aed2a6abf7158809cf4f3c"
+        },
+        "iv": {
+          "encoding": "hex",
+          "value": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+        },
+        "data": {
+          "encoding": "hex",
+          "value": "6bc1bee22e409f96e93d7e117393172a"
+        }
+      },
+      "expected": "h01hkbYg4yYb72hkmQ22zg==",
+      "resultEncoding": "base64",
+      "environmentPolicy": "deterministic",
+      "provenance": {
+        "source": "NIST SP 800-38A",
+        "section": "F.5 CTR-AES128.Encrypt (single block)",
+        "citation": "initial counter f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff; cipher 874d6191b620e3261bef6864990db6ce"
+      }
+    },
+    {
+      "id": "legacy-md5-fixed",
+      "selfTestName": "legacy-md5-fixed",
+      "operation": "cryptoDigest",
+      "input": {
+        "algorithm": "MD5",
+        "data": {
+          "encoding": "utf8",
+          "value": "batch7-legacy-ab fixed md5 vector"
+        }
+      },
+      "expected": "d9c62417474eb5e744f61c0108497cc1",
+      "resultEncoding": "hex",
+      "environmentPolicy": "deterministic",
+      "provenance": {
+        "source": ".zcode/batch7-legacy-ab/vector-five-functions.js",
+        "lines": "17-45",
+        "baselineHead": "b0adec296",
+        "observed": ".zcode/batch7-legacy-ab/A-baseline-result-json.txt",
+        "note": "批七 java.md5 固定输入/成功语义转译为 __packApi.cryptoDigest；MD5 仅为兼容既有书源，不是安全推荐。"
+      }
+    },
+    {
+      "id": "legacy-md5-empty",
+      "selfTestName": "legacy-md5-empty",
+      "operation": "cryptoDigest",
+      "input": {
+        "algorithm": "MD5",
+        "data": {
+          "encoding": "utf8",
+          "value": ""
+        }
+      },
+      "expected": "d41d8cd98f00b204e9800998ecf8427e",
+      "resultEncoding": "hex",
+      "environmentPolicy": "deterministic",
+      "provenance": {
+        "source": ".zcode/batch7-legacy-ab/vector-five-functions.js",
+        "lines": "17-45",
+        "baselineHead": "b0adec296",
+        "observed": ".zcode/batch7-legacy-ab/A-baseline-result-json.txt",
+        "note": "批七 java.md5(\"\") 固定输入/成功语义；MD5 不是安全推荐。"
+      }
+    },
+    {
+      "id": "legacy-digest-sha256",
+      "selfTestName": "legacy-digest-sha256",
+      "operation": "cryptoDigest",
+      "input": {
+        "algorithm": "SHA-256",
+        "data": {
+          "encoding": "utf8",
+          "value": "batch7-legacy-ab digest payload"
+        }
+      },
+      "expected": "fabaaea447d561ecae82793c56520a6e12c24428410bdaea1c9c2007b6499f14",
+      "resultEncoding": "hex",
+      "environmentPolicy": "deterministic",
+      "provenance": {
+        "source": ".zcode/batch7-legacy-ab/vector-five-functions.js",
+        "lines": "17-45",
+        "baselineHead": "b0adec296",
+        "observed": ".zcode/batch7-legacy-ab/A-baseline-result-json.txt",
+        "note": "批七 java.digestHex(payload, \"SHA-256\") 转译为 __packApi.cryptoDigest。"
+      }
+    },
+    {
+      "id": "legacy-digest-md5",
+      "selfTestName": "legacy-digest-md5",
+      "operation": "cryptoDigest",
+      "input": {
+        "algorithm": "MD5",
+        "data": {
+          "encoding": "utf8",
+          "value": "batch7-legacy-ab digest payload"
+        }
+      },
+      "expected": "69ef93e0fce458c94b3c788371a66550",
+      "resultEncoding": "hex",
+      "environmentPolicy": "deterministic",
+      "provenance": {
+        "source": ".zcode/batch7-legacy-ab/vector-five-functions.js",
+        "lines": "17-45",
+        "baselineHead": "b0adec296",
+        "observed": ".zcode/batch7-legacy-ab/A-baseline-result-json.txt",
+        "note": "批七 java.digestHex(payload, \"MD5\") 转译；MD5 不是安全推荐。"
+      }
+    },
+    {
+      "id": "legacy-hmac-sha256",
+      "selfTestName": "legacy-hmac-sha256",
+      "operation": "cryptoHmac",
+      "input": {
+        "algorithm": "HmacSHA256",
+        "key": {
+          "encoding": "utf8",
+          "value": "fixed-hmac-key"
+        },
+        "data": {
+          "encoding": "utf8",
+          "value": "batch7-legacy-ab hmac payload"
+        }
+      },
+      "expected": "f30b82190e306c768f3b3e349c664fec18b98c6590e0e28788e83c76678f644c",
+      "resultEncoding": "hex",
+      "environmentPolicy": "deterministic",
+      "provenance": {
+        "source": ".zcode/batch7-legacy-ab/vector-five-functions.js",
+        "lines": "17-45",
+        "baselineHead": "b0adec296",
+        "observed": ".zcode/batch7-legacy-ab/A-baseline-result-json.txt",
+        "note": "批七 java.HMacHex(data, \"HmacSHA256\", key) 转译为 __packApi.cryptoHmac。"
+      }
+    },
+    {
+      "id": "legacy-hmac-md5",
+      "selfTestName": "legacy-hmac-md5",
+      "operation": "cryptoHmac",
+      "input": {
+        "algorithm": "HmacMD5",
+        "key": {
+          "encoding": "utf8",
+          "value": "fixed-hmac-key"
+        },
+        "data": {
+          "encoding": "utf8",
+          "value": "batch7-legacy-ab hmac payload"
+        }
+      },
+      "expected": "2916be3f11367573a67953ad6f38599e",
+      "resultEncoding": "hex",
+      "environmentPolicy": "deterministic",
+      "provenance": {
+        "source": ".zcode/batch7-legacy-ab/vector-five-functions.js",
+        "lines": "17-45",
+        "baselineHead": "b0adec296",
+        "observed": ".zcode/batch7-legacy-ab/A-baseline-result-json.txt",
+        "note": "批七 java.HMacHex(data, \"HmacMD5\", key) 转译；MD5 不是安全推荐。"
+      }
+    },
+    {
+      "id": "legacy-aes-cbc-pkcs5-encrypt",
+      "selfTestName": "legacy-aes-cbc-pkcs5-encrypt",
+      "operation": "cryptoCipher",
+      "input": {
+        "spec": "AES/CBC/PKCS5Padding",
+        "key": {
+          "encoding": "utf8",
+          "value": "0123456789abcdef"
+        },
+        "iv": {
+          "encoding": "utf8",
+          "value": "abcdef0123456789"
+        },
+        "data": {
+          "encoding": "utf8",
+          "value": "batch7-legacy-ab 固定明文"
+        }
+      },
+      "expected": "3H23jurKufdLr268GviywFpuJP6cf6Kc6SJFMhAqm2A=",
+      "resultEncoding": "base64",
+      "environmentPolicy": "deterministic",
+      "provenance": {
+        "source": ".zcode/batch7-legacy-ab/vector-five-functions.js",
+        "lines": "17-45",
+        "baselineHead": "b0adec296",
+        "observed": ".zcode/batch7-legacy-ab/A-baseline-result-json.txt#aux_helper_encrypt_base64",
+        "note": "批七固定 key/IV/明文与固定密文；旧 java.aesEncodeToString 实际走 decryptStr 属遗留缺陷，这里按文档化加密语义用 __packApi.cryptoCipher 复现固定密文。"
+      }
+    },
+    {
+      "id": "nist-aes128-cbc-decipher-block",
+      "selfTestName": "nist-aes128-cbc-decipher-block",
+      "operation": "cryptoDecipher",
+      "input": {
+        "spec": "AES/CBC/NoPadding",
+        "key": {
+          "encoding": "hex",
+          "value": "2b7e151628aed2a6abf7158809cf4f3c"
+        },
+        "iv": {
+          "encoding": "hex",
+          "value": "000102030405060708090a0b0c0d0e0f"
+        },
+        "data": {
+          "encoding": "hex",
+          "value": "7649abac8119b246cee98e9b12e9197d"
+        }
+      },
+      "expected": "a8G+4i5An5bpPX4Rc5MXKg==",
+      "resultEncoding": "base64",
+      "environmentPolicy": {
+        "kind": "tool-decipher-not-implemented",
+        "appliesTo": "node-vm",
+        "status": "UNVERIFIED",
+        "code": "CRYPTO_UNSUPPORTED",
+        "messageIncludes": "未实现",
+        "reasonCode": "TOOL_DECIPHER_NOT_IMPLEMENTED"
+      },
+      "provenance": {
+        "source": "NIST SP 800-38A",
+        "section": "F.2 CBC-AES128.Decrypt (single block)",
+        "citation": "cipher 7649abac8119b246cee98e9b12e9197d -> plain 6bc1bee22e409f96e93d7e117393172a",
+        "note": "App 必须真解密得到固定明文；tools/pack-check 的 cryptoDecipher 是显式未实现桩，只允许记为环境差异。"
+      }
+    },
+    {
+      "id": "legacy-aes-cbc-pkcs5-decipher",
+      "selfTestName": "legacy-aes-cbc-pkcs5-decipher",
+      "operation": "cryptoDecipher",
+      "input": {
+        "spec": "AES/CBC/PKCS5Padding",
+        "key": {
+          "encoding": "utf8",
+          "value": "0123456789abcdef"
+        },
+        "iv": {
+          "encoding": "utf8",
+          "value": "abcdef0123456789"
+        },
+        "data": {
+          "encoding": "base64",
+          "value": "3H23jurKufdLr268GviywFpuJP6cf6Kc6SJFMhAqm2A="
+        }
+      },
+      "expected": "YmF0Y2g3LWxlZ2FjeS1hYiDlm7rlrprmmI7mloc=",
+      "resultEncoding": "base64",
+      "environmentPolicy": {
+        "kind": "tool-decipher-not-implemented",
+        "appliesTo": "node-vm",
+        "status": "UNVERIFIED",
+        "code": "CRYPTO_UNSUPPORTED",
+        "messageIncludes": "未实现",
+        "reasonCode": "TOOL_DECIPHER_NOT_IMPLEMENTED"
+      },
+      "provenance": {
+        "source": ".zcode/batch7-legacy-ab/vector-five-functions.js",
+        "lines": "17-45",
+        "baselineHead": "b0adec296",
+        "observed": ".zcode/batch7-legacy-ab/A-baseline-result-json.txt#aes_decode_fixed_cipher",
+        "note": "批七 java.aesDecodeToString(固定密文) 成功语义转译为 __packApi.cryptoDecipher；expected 是明文原始 UTF-8 字节的 Base64。"
+      }
+    }
+  ]
+}

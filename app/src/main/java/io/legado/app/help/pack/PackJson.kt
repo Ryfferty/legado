@@ -3,6 +3,7 @@ package io.legado.app.help.pack
 import io.legado.pack.api.PackDiagnostic
 import io.legado.pack.api.PackInfo
 import io.legado.pack.api.PackMetrics
+import io.legado.pack.api.PackMetricsSnapshot
 import io.legado.pack.api.PackRef
 import io.legado.pack.api.PackResult
 import io.legado.pack.api.SelfTestReport
@@ -17,6 +18,7 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 
 /**
  * Stable `{code,data,message,isError}` envelopes shared by the built-in MCP
@@ -228,5 +230,81 @@ object PackJson {
         put("networkBytesOut", metrics.networkBytesOut)
         put("logBytes", metrics.logBytes)
         putJsonArray("notes") { metrics.notes.forEach { add(JsonPrimitive(it)) } }
+    }
+
+    private const val JS_SAFE_INTEGER_MAX = 9_007_199_254_740_991L   // 2^53 - 1
+
+    /** 跨 JS 安全整数范围的非负 Long 按十进制字符串编码（schema 明确声明，不静默丢精度）。 */
+    private fun kotlinx.serialization.json.JsonObjectBuilder.putCount(name: String, value: Long) {
+        put(name, if (value <= JS_SAFE_INTEGER_MAX) JsonPrimitive(value) else JsonPrimitive(value.toString()))
+    }
+
+    /** X3 `pack_metrics` 的 `data`：字段与单位见 docs（大整数按 integer|decimal-string）。 */
+    fun metricsSnapshot(snapshot: PackMetricsSnapshot): JsonObject = buildJsonObject {
+        put("schemaVersion", snapshot.schemaVersion)
+        put("pack", ref(snapshot.ref))
+        putJsonObject("counters") {
+            putCount("elapsedMs", snapshot.counters.elapsedMs)
+            snapshot.counters.workerCpuMs?.let { putCount("workerCpuMs", it) }
+                ?: put("workerCpuMs", JsonNull)
+            putCount("networkBytesIn", snapshot.counters.networkBytesIn)
+            putCount("networkBytesOut", snapshot.counters.networkBytesOut)
+            putCount("logBytes", snapshot.counters.logBytes)
+            putCount("queueRejectedCount", snapshot.counters.queueRejectedCount)
+            putCount("timeoutCount", snapshot.counters.timeoutCount)
+        }
+        putJsonObject("kv") {
+            putCount("usedBytes", snapshot.kv.usedBytes)
+            putCount("limitBytes", snapshot.kv.limitBytes)
+            put("basis", snapshot.kv.basis)
+        }
+        putJsonObject("worker") {
+            put("queueDepth", snapshot.worker.queueDepth)
+            put("queueCapacity", snapshot.worker.queueCapacity)
+            put("running", snapshot.worker.running)
+            put("quarantined", snapshot.worker.quarantined)
+        }
+        putJsonObject("caches") {
+            putJsonObject("http") {
+                put("scope", snapshot.httpCache.scope)
+                put("proxyClientCount", snapshot.httpCache.proxyClientCount)
+                put("proxyClientLimit", snapshot.httpCache.proxyClientLimit)
+                put("directClientCreated", snapshot.httpCache.directClientCreated)
+                put("namedJarCount", snapshot.httpCache.namedJarCount)
+                snapshot.httpCache.reason?.let { put("reason", it) }
+            }
+            val js = snapshot.jsCache
+            if (js != null) {
+                putJsonObject("js") {
+                    put("scope", js.scope)
+                    put("entries", js.entries)
+                    putCount("sourceChars", js.sourceChars)
+                    put("maxEntries", js.maxEntries)
+                    putCount("maxSourceChars", js.maxSourceChars)
+                    js.reason?.let { put("reason", it) }
+                }
+            } else {
+                put("js", JsonNull)
+            }
+            val dex = snapshot.dexCache
+            if (dex != null) {
+                putJsonObject("dex") {
+                    put("scope", dex.scope)
+                    put("loaders", dex.loaders)
+                    put("maxLoaders", dex.maxLoaders)
+                    put("evictable", dex.evictable)
+                    dex.reason?.let { put("reason", it) }
+                }
+            } else {
+                put("dex", JsonNull)
+            }
+        }
+        putJsonObject("lifetime") {
+            put("counters", "current-record-in-process")
+            put("generation", snapshot.recordGeneration)
+            put("measurementEpoch", snapshot.ref.epoch)
+        }
+        putJsonArray("notes") { snapshot.notes.forEach { add(JsonPrimitive(it)) } }
+        putJsonArray("limitations") { snapshot.limitations.forEach { add(JsonPrimitive(it)) } }
     }
 }

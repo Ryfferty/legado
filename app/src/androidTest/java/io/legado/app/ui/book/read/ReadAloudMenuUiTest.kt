@@ -884,7 +884,40 @@ class ReadAloudMenuUiTest {
                 await("selection starts the configured HTTP service and sends the exact continuation") {
                     readAloudService(HttpReadAloudService::class.java) != null && requests.isNotEmpty()
                 }
-                assertEquals(selected.paragraphTail, requests.first())
+                val expectedRequest = selected.paragraphTail
+                val actualRequest = requests.first()
+                if (expectedRequest != actualRequest) {
+                    val firstThreeRequests = synchronized(requests) { requests.take(3).toList() }
+                        .mapIndexed { index, text -> "#${index + 1}(len=${text.length})=$text" }
+                    var serviceState = "service=null"
+                    var chapterState = "chapter=null"
+                    try {
+                        scenario!!.onActivity {
+                            val service = readAloudService(HttpReadAloudService::class.java)
+                            serviceState = if (service == null) "service=null" else
+                                "readAloudNumber=${service.readAloudNumber}, nowSpeak=${service.nowSpeak}, " +
+                                    "paragraphStartPos=${service.paragraphStartPos}, pageIndex=${service.pageIndex}"
+                            val chapter = ReadBook.curTextChapter
+                            chapterState = if (chapter == null) "chapter=null" else {
+                                val firstPageStart = chapter.getPage(0)?.chapterPosition
+                                val firstParagraphs = chapter.getParagraphs(
+                                    prefs.getBoolean(PreferKey.readAloudByPage, false)
+                                ).take(6).map { "num=${it.num},start=${it.chapterPosition}" }
+                                "chapterCompleted=${chapter.isCompleted}, firstPageStart=$firstPageStart, " +
+                                    "firstParagraphs=$firstParagraphs"
+                            }
+                        }
+                    } catch (e: Exception) {
+                        serviceState = "不可用: ${e.javaClass.simpleName}"
+                        chapterState = "不可用: ${e.javaClass.simpleName}"
+                    }
+                    assertEquals(
+                        "HTTP continuation mismatch: selectedPosition=${selected.position}, " +
+                            "expected=<$expectedRequest>, actual=<$actualRequest>, " +
+                            "firstRequests=$firstThreeRequests, $serviceState, $chapterState",
+                        expectedRequest, actualRequest,
+                    )
+                }
                 assertEquals(engine.id, ReadAloud.httpTTS?.id)
                 assertEquals(null, readAloudService())
                 scenario!!.onActivity {

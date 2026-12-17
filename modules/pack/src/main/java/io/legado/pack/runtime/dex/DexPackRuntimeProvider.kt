@@ -71,6 +71,19 @@ class DexPackRuntimeProvider : PackRuntimeProvider {
         }
     }
 
+    /**
+     * 只读 loader 计数；同锁（loaders 的 synchronized）读 size，不构造、不逐出。
+     */
+    fun loaderCacheStats(): PackMetricsSnapshot.DexCacheSnapshot = synchronized(loaders) {
+        PackMetricsSnapshot.DexCacheSnapshot(
+            scope = "host-provider",
+            loaders = loaders.size,
+            maxLoaders = MAX_LOADERS,
+            evictable = false,
+            reason = null,
+        )
+    }
+
     private class DexInstance(
         override val ref: PackRef,
         override val componentId: String,
@@ -127,6 +140,7 @@ class DexPackRuntimeProvider : PackRuntimeProvider {
     }
 
     companion object {
-        private const val MAX_LOADERS = 32
+        /** Public: host-side known-empty snapshots must state the same limit. */
+        const val MAX_LOADERS = 32
     }
 }

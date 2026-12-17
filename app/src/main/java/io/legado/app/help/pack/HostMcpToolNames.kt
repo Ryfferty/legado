@@ -42,6 +42,7 @@ object HostMcpToolNames {
         "pack_set_write_tool",
         "pack_set_enabled",
         "pack_uninstall",
+        "pack_metrics",
     )
 
     val RESERVED: Set<String> = LinkedHashSet<String>(

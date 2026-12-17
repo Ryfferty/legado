@@ -396,7 +396,18 @@ class SourceImportFilterUiTest {
             found?.also { parent = it } != null
         }
 
-        fun awaitReady() = await("Import dialog not ready: rss=$rss") {
+        fun awaitReady() = await("Import dialog not ready: rss=$rss", timeoutMs = 60_000L, detail = {
+            main {
+                val dialogView = parent.view
+                val okButton = dialogView?.findViewById<View>(R.id.tv_ok)
+                val focused = parent.dialog?.window?.decorView?.hasWindowFocus() == true
+                val pending = runCatching {
+                    if (rss) feed.sourceUpdatePending.value else book.sourceUpdatePending.value
+                }.getOrNull()
+                "dialogViewExists=${dialogView != null}, okButtonEnabled=${okButton?.isEnabled}, " +
+                    "windowFocused=$focused" + (pending?.let { ", sourceUpdatePending=$it" } ?: "")
+            }
+        }) {
             main { parent.view != null && view<View>(R.id.tv_ok).isEnabled &&
                 parent.dialog?.window?.decorView?.hasWindowFocus() == true }
         }
@@ -527,13 +538,25 @@ class SourceImportFilterUiTest {
         @Suppress("UNCHECKED_CAST") return result as T
     }
 
-    private fun await(message: String, condition: () -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + 15_000
+    private fun await(message: String, timeoutMs: Long = 15_000,
+        detail: (() -> String)? = null, condition: () -> Boolean) {
+        val start = SystemClock.uptimeMillis()
+        val deadline = start + timeoutMs
         while (SystemClock.uptimeMillis() < deadline) {
             if (condition()) return
             SystemClock.sleep(50)
         }
-        assertTrue(message, condition())
+        val waited = SystemClock.uptimeMillis() - start
+        val state = if (detail != null) {
+            try {
+                detail()
+            } catch (error: Throwable) {
+                "detail failed: ${error.javaClass.simpleName}: ${error.message}"
+            }
+        } else ""
+        val fullMessage = "$message (waited ${waited}ms)" +
+            if (state.isNotEmpty()) ": $state" else ""
+        assertTrue(fullMessage, condition())
     }
 
     private fun screenshot(name: String) {

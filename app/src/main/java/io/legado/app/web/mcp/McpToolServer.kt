@@ -123,6 +123,7 @@ object McpToolServer {
                 managerProvider = { PackHost.manager },
                 permissions = permissions,
                 bridge = bridge,
+                metricsReaderProvider = { PackHost.metricsReader() },
             ).register(server)
             bridge.attach(PackHost.registry)
             // Force only metadata admission so already-installed packs appear

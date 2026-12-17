@@ -260,6 +260,14 @@ interface PackHostEnvironment {
     val deviceFacts: PackHostDeviceFacts
         get() = PackHostDeviceFacts.NOT_PROVIDED
 
+    /**
+     * Optional host-injected per-thread CPU clock used for workerCpuMs.
+     * Default null（同 deviceFacts 先例）：workerCpuMs 保持 null＋原因，
+     * 现有实现（含 JVM FakeEnvironment）不改一行仍可编译。生产 Android 环境必须 override。
+     */
+    val workerCpuClock: PackWorkerCpuClock?
+        get() = null
+
     /** Must return null when a runtime kind is not installed/supported. */
     fun runtimeProvider(kind: ComponentKind): PackRuntimeProvider?
 }

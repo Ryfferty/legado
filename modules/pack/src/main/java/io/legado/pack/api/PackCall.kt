@@ -127,6 +127,32 @@ class PackCallContext(
     val deadlineNanos: Long,
     val cancellation: CancellationSignal = CancellationSignal(),
 ) {
+    /**
+     * 调用级网络旁载的 backing 存储。旧五参构造路径保持 null，getter 返回
+     * [PackRuntimeNetwork.Direct] 单例；只有 manager 的 internal 六参构造器
+     * 会写入实际旁载。不得给包新增纯值镜像或公共 getter。
+     */
+    private var network: PackRuntimeNetwork? = null
+
+    /** pack 模块内部只读调用网络旁载；旧构造路径恒 Direct。 */
+    internal val runtimeNetwork: PackRuntimeNetwork
+        get() = network ?: PackRuntimeNetwork.Direct
+
+    /**
+     * 新增 internal 六参构造器（secondary，委托主构造器）。旧五参主构造器与
+     * 其默认参合成 descriptor 逐字节不变，本构造器是纯 JVM 重载。
+     */
+    internal constructor(
+        requestId: String,
+        packRef: PackRef,
+        caller: PackCaller,
+        deadlineNanos: Long,
+        cancellation: CancellationSignal,
+        runtimeNetwork: PackRuntimeNetwork,
+    ) : this(requestId, packRef, caller, deadlineNanos, cancellation) {
+        network = runtimeNetwork
+    }
+
     init {
         require(requestId.isNotBlank()) { "requestId must not be blank" }
         require(requestId.length <= 128) { "requestId is too long" }

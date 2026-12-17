@@ -598,7 +598,32 @@ class CodeSelectionUiTest {
                 withEditor { it.setText(expected) }
                 awaitEditor { it.text.toString() == expected }
                 onView(withId(R.id.menu_save)).perform(click())
-                val result = scenario!!.result
+                val result = try {
+                    scenario!!.result
+                } catch (failure: Throwable) {
+                    val scenarioState = try {
+                        scenario?.state?.toString() ?: "不可用"
+                    } catch (_: Throwable) {
+                        "不可用"
+                    }
+                    var editorTextLength = "不可用"
+                    var activityFinishing = "不可用"
+                    try {
+                        scenario?.onActivity { activity ->
+                            val editor = activity.findViewById<CodeEditor>(R.id.editText)
+                            editorTextLength = editor?.text?.length?.toString() ?: "不可用"
+                            activityFinishing = activity.isFinishing.toString()
+                        }
+                    } catch (_: Throwable) {
+                        // Keep the unavailable markers when the activity cannot be queried.
+                    }
+                    throw AssertionError(
+                        "Draft save result unavailable: fileMode=$fileMode, " +
+                            "textLength=${expected.length}, activityScenarioState=$scenarioState, " +
+                            "editorTextLength=$editorTextLength, activityFinishing=$activityFinishing",
+                        failure,
+                    )
+                }
                 assertEquals(Activity.RESULT_OK, result.resultCode)
                 val data = checkNotNull(result.resultData)
                 returnedFile = data.getStringExtra("textFile")

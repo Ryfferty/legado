@@ -42,6 +42,51 @@
 | `pack_set_write_tool` | `id`、`tool`、`enabled`（均必填） | 显式启停写工具；仅 manifest 标记 `write` 的工具可授权 |
 | `pack_set_enabled` | `id`、`enabled`（必填） | 启停包；禁用立即撤销 MCP 工具注册，已登记回调带 epoch 校验 |
 | `pack_uninstall` | `id`（必填） | 卸载并撤销注册，返回残留文件与 `NEEDS_RESTART` 状态；有残留时返回 `RESIDUAL_FILES` 错误 |
+| `pack_metrics` | `id`（必填） | 只读查询该包的进程内计量快照；不执行包代码、不触发加载/恢复/自检，字段见 §3.1 |
+
+### 3.1 `pack_metrics`（只读计量快照）
+
+`pack_metrics` 是批八新增的**唯一**只读计量工具（注册于 `McpPackTools.kt`，`readOnlyHint=true`）：
+
+- 入参只有 `id`（必填）；任何未知参数（包括 `reset`/`interval`/`watch`）都返回 `INVALID_REQUEST`。不支持重置、轮询或订阅。
+- 不执行包代码、不触发 provider/worker/scope 懒加载、不触发恢复或自检，也不改变计数器；读不到 manager 时显式失败，不伪造空 0。
+- 错误与封套：reader 未解析（manager 不在本进程或未实现）→ `METRICS_UNAVAILABLE`（裸 string code，不是 `PackErrorCode` wire）；未知包 → `PACK_NOT_FOUND`；参数/id 格式非法 → `INVALID_REQUEST`；读取期间包换代/卸载 → `CANCELLED`；KV 目录不可列等读失败 → `IO_FAILED`。成功时 `text` 与 `structuredContent` 是同一个 `{code:"OK",data,...}` 对象。
+
+成功 `data` 的字段（`PackJson.metricsSnapshot` / `PackMetricsSnapshot.kt`）：
+
+| 字段 | 类型 | 语义 |
+| --- | --- | --- |
+| `schemaVersion` | integer | 固定 `1` |
+| `pack` | object | `{id, revision(64 位小写 hex), epoch(integer≥0)}`，读取结束时已核对仍为同一代 |
+| `counters.elapsedMs` | integer 或 decimal-string | 该 record 生命周期内框架中介的累计耗时（毫秒） |
+| `counters.workerCpuMs` | integer/decimal-string 或 `null` | 仅 pack worker **当前线程** CPU；无时钟/采样失败/尚未采样为 `null`，不伪填 0；原因见 `notes` |
+| `counters.networkBytesIn` | integer 或 decimal-string | 框架 HTTP 原语累计入站字节 |
+| `counters.networkBytesOut` | integer 或 decimal-string | 框架 HTTP 原语累计出站字节 |
+| `counters.logBytes` | integer 或 decimal-string | 框架日志累计字节 |
+| `counters.queueRejectedCount` | integer 或 decimal-string | worker 队列满导致的拒绝次数（关闭/停用不混计） |
+| `counters.timeoutCount` | integer 或 decimal-string | 每 requestId 至多一次的排队/运行/NEEDS_RESTART/迟到超时合计 |
+| `kv.usedBytes` | integer 或 decimal-string | 已提交 `.kv` 文件总长（含 key/格式头，不含 tmp/bak） |
+| `kv.limitBytes` | integer 或 decimal-string | 固定 `67108864`（64 MiB） |
+| `kv.basis` | string | 固定 `"committed-kv-file-bytes"` |
+| `worker.queueDepth` / `worker.queueCapacity` | integer | 无 worker 时为 `0/0`，读取不新建线程 |
+| `worker.running` / `worker.quarantined` | boolean | 当前是否运行 / 是否处于需重启隔离态 |
+| `caches.http.scope` | string | 固定 `"pack-epoch"` |
+| `caches.http.proxyClientCount` / `proxyClientLimit` | integer | 当前 (id,revision,epoch) 的代理客户端键数 / 上限 `32` |
+| `caches.http.directClientCreated` | boolean | Direct 惰性槽是否已创建 |
+| `caches.http.namedJarCount` | integer | 命名 Cookie 罐派生客户端数（不列出罐名/代理/凭证） |
+| `caches.http.reason` | string，可选 | scope 未创建时 `"scope-not-initialized"`（数值全 0 的 known-empty） |
+| `caches.js` | object 或 `null` | 宿主级共享 JS 编译缓存：`{scope:"host-provider", entries, sourceChars, maxEntries:32, maxSourceChars:8388608, reason?}`；字符数不是内存字节，不归属本包 |
+| `caches.dex` | object 或 `null` | 宿主级共享 DEX loader 缓存：`{scope:"host-provider", loaders, maxLoaders:32, evictable:false, reason?}`；不声称已卸载或实际堆占用 |
+| `lifetime.counters` | string | 固定 `"current-record-in-process"` |
+| `lifetime.generation` | integer | manager 作用域内 record 替换代数；进程重启归零 |
+| `lifetime.measurementEpoch` | integer | 当前 `pack.epoch`，与 generation 一起标识计量生命周期 |
+| `notes` | array<string> | 状态注记：`counter-overflow`、`cpu-clock-unavailable`、`cpu-sample-failed`、`cpu-not-sampled`、`cpuIncomplete` 等；空数组合法 |
+| `limitations` | array<string> | 固定限制说明（可信 DEX/native 可绕过原语、CPU 只含 worker 当前线程、JS/DEX 缓存宿主共享、快照子项非全局原子）；宿主运行时统计缺失时追加 `caches.js=null: host-runtime-metrics-unavailable` 等 |
+
+- **大整数编码**：所有计数/字节字段为非负整数；≤ `2^53-1` 输出 JSON number，超过时输出十进制字符串，绝不静默丢精度。客户端应按 `integer | decimal-string` 解析。
+- **生命周期**：计数属于当前进程内 record，不持久化、无时序采样；reimport 换代时 generation 自增并归零计数，disable/enable 保留当前 record 计数。快照各子项在各自锁/文件系统下读取，非全局原子；读取期间换代以 `CANCELLED` 失败，不把两代数据拼在一起。
+- **范围**：只覆盖框架中介路径。可信 DEX/native 自开 socket/线程可绕过计数；`caches.js`/`caches.dex` 是宿主共享 provider 状态，不是本包独占占用；HTTP 缓存用量是客户端条目数，不是连接池字节。
+- **版本边界**：`pack_metrics` 自宿主 `3.26121801`（versionCode `38551`）起提供。更早的宿主没有该工具（`tools/list` 不出现，按未知工具失败）；既有 `pack_selftest`/`pack_selftest_report` 报告 schema 不因本工具改变，X3 计量字段只出现在 `pack_metrics` 的 `data` 中。
 
 ## 4. 自检报告结构（MCP data / 磁盘 JSON / logs.zip 投影）
 
@@ -82,7 +127,7 @@
 | 字段 | 三层是否同名 | 类型 | 语义 |
 | --- | --- | --- | --- |
 | `elapsedMs` | 是 | integer≥0 | 自检前后 metrics 差量的耗时，不等同墙钟 `finished-start`（`PackMetricsTracker.kt:45`） |
-| `workerCpuMs` | 是 | integer≥0 或 `null` | 无法计量时必须是 `null`，不得伪填 0；当前 `PackMetricsTracker.delta` 恒为 `null`（`PackMetricsTracker.kt:47`） |
+| `workerCpuMs` | 是 | integer≥0 或 `null` | 无法计量、采样失败或换代时必须是 `null`，不得伪填 0；批八起自检差量在同一 measurementEpoch 且前后采样有效时给出整数毫秒（仅 worker 当前线程 CPU，不含排队/HTTP 等待），否则 `null` 并在 notes 说明原因 |
 | `networkBytesIn` | 是 | integer≥0 | 框架网络原语计量，不是进程全流量 |
 | `networkBytesOut` | 是 | integer≥0 | 同上 |
 | `logBytes` | 是 | integer≥0 | 框架日志计量 |
@@ -300,7 +345,7 @@ MCP `pack_selftest` 返回的完整封套（`structuredContent`）：
 - 包 manifest 的 `mcpTools` 由 bridge 投影到**全局共享**的一个 MCP Server，注册名就是 manifest 里的**裸工具名**（如 `demo_add`），不加前缀（`PackMcpBridge.kt:150` `desired[spec.name]`、`installLocked` `Tool(name = name…)`）。
 - **保留名**（大小写不敏感）不得使用，manifest 校验即报 `TOOL_CONFLICT`（`HostMcpToolNames.RESERVED`）：
   - BUILTIN：`save_source`、`debug_source`、`list_sources`、`get_source`、`delete_sources`、`get_http_logs`、`get_http_log`、`set_http_log_recording`、`get_cookies`、`set_cookie`、`clear_cookies`、`eval_js`、`check_source`、`get_bookshelf`、`get_reading_progress`、`search_books`、`get_book_content`
-  - PACK_MANAGEMENT：上表 8 个 `pack_*` 工具
+  - PACK_MANAGEMENT：上表 9 个 `pack_*` 工具（含只读 `pack_metrics`）
 - 同名冲突在注册表阶段报 `REGISTRATION_CONFLICT`/`TOOL_CONFLICT`；注册失败的包会得到告警（可通过 `pack_list`/`pack_info` 的 `mcpWarnings` 读取），不静默丢弃。
 - 注册的 `Tool` 带注解：读工具 `readOnlyHint=true`；写工具 `destructiveHint=true`；并带元数据：
   ```json
@@ -370,4 +415,5 @@ MCP `pack_selftest` 返回的完整封套（`structuredContent`）：
 - 本轮**未运行** MCP 服务器或任何 tools/list / tools/call 实测；第 6 节示例中 tools/list 条目为按 `PackMcpBridge.installLocked` 的构造逻辑推导的形态（描述文案会被 bridge 附加包名后缀），封套结构直接来自 `PackJson`/`PackMcpJson` 源码。
 - 第 4 节的自检报告字段与示例已用 JVM 定向测试 `./gradlew :app:testAppDebugUnitTest --tests 'io.legado.app.web.mcp.*'`（`PackSelfTestJsonContractTest`）对真实 `SelfTestReportStore` codec 与 `PackJson.report` 投影做 key 集合/派生字段/null/severity 断言；示例 JSON 由该测试输出生成（证据见 `.zcode/batch7-selftest-schema/`）。仍**未**通过真实 MCP 服务器调用或设备自检验证同一形状。
 - 依赖 app 与 `modules:pack` 的编译接线（`settings.gradle:70`、`app/build.gradle:307` 已 grep 核实存在），MCP 依赖的 Kotlin SDK 链路未实机验证。
+- `pack_metrics` 的 JVM 契约（11 条 `PackMetricsToolTest`、15 条 `PackQuotaCountersContractTest`、10 条 `PackLiveMetricsContractTest`）已在批八执行并通过（见批八实现报告）；**真实 MCP 服务器/设备调用、API 36 上 `Debug.threadCpuTimeNanos()` 的有效性与真实 loader/缓存计数仍归第二段 fullconn/packconn 验证**，本文件不宣称设备通过。
 - `PackMcpSchema.toToolSchema` 对受限子集到 MCP SDK `ToolSchema` 的转换细节（`app/src/main/java/io/legado/app/help/pack/PackMcpSchema.kt`）本轮未逐行复核。

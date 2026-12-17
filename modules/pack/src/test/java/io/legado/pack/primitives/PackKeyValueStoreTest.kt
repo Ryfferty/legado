@@ -40,6 +40,50 @@ class PackKeyValueStoreTest {
     }
 
     @Test
+    fun coldCacheRemoveKeepsCommittedBytesConsistent() {
+        val root = temp.newFolder("packs")
+        val layout = PackStorageLayout(root)
+        val id = PackId.require("kv-pack")
+        val guard = PackEpochGuard { true }
+        val warm = PackKeyValueStoreImpl(layout, id, limits, guard)
+        warm.put("alpha", "aaaa")
+        warm.put("beta", "bb")
+        val kvDir = layout.kvDir(id)
+
+        // Warm path keeps the original semantics: subtract the removed length.
+        warm.remove("beta")
+        assertEquals(
+            PackKeyValueStoreImpl.readCommittedBytes(kvDir),
+            warm.cachedTotalBytesForTest(),
+        )
+        warm.put("beta", "bb")
+
+        val sizesBefore = checkNotNull(kvDir.listFiles())
+            .filter { it.isFile && it.name.endsWith(".kv") }
+            .associate { it.name to it.length() }
+        assertEquals(2, sizesBefore.size)
+        val committedBefore = PackKeyValueStoreImpl.readCommittedBytes(kvDir)
+        assertEquals(sizesBefore.values.sum(), committedBefore)
+
+        // A brand-new instance has no cached total: remove takes the cold path.
+        val cold = PackKeyValueStoreImpl(layout, id, limits, guard)
+        cold.remove("alpha")
+        val sizesAfter = checkNotNull(kvDir.listFiles())
+            .filter { it.isFile && it.name.endsWith(".kv") }
+            .associate { it.name to it.length() }
+        val removedFile = sizesBefore.keys.first { it !in sizesAfter.keys }
+        val committedAfter = PackKeyValueStoreImpl.readCommittedBytes(kvDir)
+
+        // Ground truth: used bytes equal the remaining committed file total.
+        assertEquals(committedBefore - sizesBefore.getValue(removedFile), committedAfter)
+        assertEquals(
+            "the cold store's internal accounting must agree with the committed files after remove",
+            committedAfter,
+            cold.cachedTotalBytesForTest(),
+        )
+    }
+
+    @Test
     fun valuesPersistAcrossStoreInstances() {
         val root = temp.newFolder("packs")
         val first = store(root)

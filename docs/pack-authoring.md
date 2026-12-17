@@ -94,6 +94,7 @@ demo-source-tools/
 - 能力只是声明：使用 `mcpTools`/`apiRoutes`/`selfTests`/`ttsEngines`/`ui`/`hooks`/`tasks`/`source:true` 命令时，
   必须同时声明对应能力（`tasks` 对应 `SCHEDULER`），否则 manifest 校验直接拒绝；
 - 不声明 `network` 就是“无网络”，包内 HTTP 原语会拒绝一切请求。
+- **manifest 没有代理字段**：`proxy`、`proxyMode` 等未知字段会被 `MANIFEST_INVALID` 拒绝；包不能声明、指定或探测代理。宿主只在书源入口（`java.engineCall`/`pack://`）按该书源请求头规则里的 `proxy` 键选择代理；自检、MCP、Web、UI、hooks、定时任务等入口始终直连（见 §6、§7.1）。
 
 ### 2.2 JS 命令协议
 
@@ -358,6 +359,8 @@ node tools/pack-check.mjs --verbose <包>        # 人类可读输出中列出�
 - 边界：
   - 本工具**不联网**。未声明 HTTP/network 时，包内 http 调用按运行时契约确定性失败
     `PERMISSION_DENIED`；已声明时标为「未验证」，不伪造响应。
+  - 本工具**不设置、不模拟、不接受代理参数**；manifest 没有代理位，代理由宿主书源运行时选择，
+    `PROXY_*` 运行时错误只能在 App 内按 `docs/pack-api.md` §3.1 验收。
   - DEX/native 只做静态文件头检查，不装载、不执行；绑定 DEX/native 的自检标为「未验证」。
   - JS 在浏览器 Worker 或 `node:vm` 中真实运行，二者都不是 Rhino 安全边界；通过本工具不代表
     App 会接受该包，导入仍以 App 校验为准。
@@ -522,7 +525,8 @@ ef230a75508458b1d0d9de743362da298ab6f12aba978b5c42b629dfde77139c *demo-source-to
 - 只执行 manifest `selfTests` 声明的命令，参数固定为空；不要写依赖外部参数的用例；
 - PASS 只代表该命令在当次调用中成功返回；不代表所有命令、所有书源联动都可用；
 - 失败/超时/返回非法会进诊断；红牌会使包标记 BROKEN，需要修复或重新导入；
-- 自检与普通调用一样受懒加载、超时与 worker 队列约束。
+- 自检与普通调用一样受懒加载、超时与 worker 队列约束；
+- **自检/MCP/Web/UI/hooks/定时任务始终直连**：这些入口不经过书源调用桥，也不继承任何书源的代理；只有 `java.engineCall` 与 `pack://` 会携带宿主从书源动态头解析出的代理。不要用自检验证代理路径，代理只能在书源联动中按 §7.1 验收。
 
 ---
 
@@ -567,6 +571,15 @@ var data = JSON.parse(json);
 - 不向包传递书源 Cookie 或请求头；
 - **不能在主线程调用**；规则引擎/JS 书源都在后台线程执行，正常用法不受影响。
 
+**网络（代理）边界**（完整契约与事件字段见 `docs/pack-api.md` §3.1）：
+
+- 书源入口的每次 `engineCall` 携带调用级网络旁载。经过 `AnalyzeUrl` 的请求在构造期求值请求头规则一次；`AnalyzeUrl` 内的 `engineCall` 与 `pack://` 复用同一 `proxy`/`dnsIp` 快照，其他源入口（如 JS 书源函数）在六层准入后按当前书源 `getHeaderMap(false)` 求值一次，只消费精确小写 `proxy` 键。
+- `proxy` 支持 `http://`、`socks4://`、`socks5://`（可带 userinfo），与 URL 选项 `dnsIp` 互斥；格式非法或互斥冲突＝`PROXY_INVALID_CONFIG`。`proxy` 头不会发往目标站。
+- **包不能自填 `Proxy-Authorization`**：JS 请求头与 DEX `PackContext.http` 两路都会以 `INVALID_REQUEST` 拒绝（大小写不敏感），认证头只由宿主在 407 时产生；包也不能读取、指定或探测当前代理。
+- **动态头重入**：请求头规则（含 `@js` 动态头）执行期间再调 `engineCall` 会命中护栏——纯 crypto/KV/log 命令仍成功，真正发 HTTP 时显式 `PROXY_CONTEXT_UNAVAILABLE`，不递归求值、不回落直连。
+- 代理错误码均红牌：`PROXY_INVALID_CONFIG`、`PROXY_CONTEXT_UNAVAILABLE`、`PROXY_UNAVAILABLE`、`PROXY_AUTH_FAILED`、`PROXY_CONNECT_FAILED`、`PROXY_CLIENT_LIMIT`。
+- MCP/Web/自检/UI/hooks/定时任务不经过书源代码，始终 `Direct`。依赖代理的联动必须使用文档精确最低版本的新宿主（见 `docs/pack-api.md` §3.1 版本边界）；更早宿主可能按旧行为直连，不能把直连成功当代理成功。
+
 示例：`sample-packs/demo-sources/demo.engine-source.js` 的 `search` / `getContent` / 段评函数；
 `sample-packs/demo-sources/demo.rule-source.json` 的正文加工规则。
 
@@ -609,6 +622,7 @@ pack://<包id>/<命令>?arg=<URL 编码的 JSON>
 - 解析只接受 `<包id>/<命令>` 两段路径；只允许一个 `arg=`；`#`、非法百分号/UTF-8 都是
   `[PACK_ROUTE_INVALID]`；
 - 与 `engineCall` 共用同一准入链与 `source:true` 导出声明；不传 Cookie/请求头；
+- 代理与 `engineCall` 相同：复用 `AnalyzeUrl` 构造期已求值的 `proxy`/`dnsIp` 快照，不重跑请求头规则，因此同一源页面的代理语义与普通请求一致（见 §7.1）；
 - 返回的 JSON 文本作为响应体进入既有规则链；规则链里的 baseUrl 是 `http://localhost/`；
 - **只支持文本出口**：封面/图片/音频/上传/字节流会得到 `[PACK_ROUTE_TEXT_ONLY]`，不回落 OkHttp；
 - 总开关关闭时 `AnalyzeUrl` 走原路径，书源行为与未引入该 scheme 前一致；

@@ -10,6 +10,14 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 
+/** submit 的类型化拒绝原因；manager 按类型计数，不解析 message 文本。 */
+internal class PackWorkerRejectedException(
+    val reason: Reason,
+    message: String,
+) : RejectedExecutionException(message) {
+    enum class Reason { CLOSED, QUEUE_FULL }
+}
+
 /**
  * Exactly one daemon worker per pack with a bounded queue.
  *
@@ -35,9 +43,15 @@ internal class PackWorker(
     fun <T> submit(task: () -> T): JobHandle<T> {
         val handle = JobHandle<T>(task)
         synchronized(lock) {
-            if (closed) throw RejectedExecutionException("pack worker is closed")
+            if (closed) throw PackWorkerRejectedException(
+                PackWorkerRejectedException.Reason.CLOSED,
+                "pack worker is closed",
+            )
             if (queue.size >= policy.queueCapacity) {
-                throw RejectedExecutionException("pack worker queue is full")
+                throw PackWorkerRejectedException(
+                    PackWorkerRejectedException.Reason.QUEUE_FULL,
+                    "pack worker queue is full",
+                )
             }
             queue.addLast(handle.job)
             pending++
@@ -50,6 +64,16 @@ internal class PackWorker(
     fun isWorkerThread(): Boolean = Thread.currentThread().name == threadName
 
     fun hasPendingCalls(): Boolean = synchronized(lock) { pending > 0 }
+
+    /** 只读一致队列状态；worker 自身锁内成对取值，绝不与 manager stateLock 嵌套。 */
+    internal fun queueStats(): QueueSnapshot {
+        synchronized(lock) {
+            val depth = queue.size
+            return QueueSnapshot(queueDepth = depth, running = pending - depth > 0)
+        }
+    }
+
+    internal class QueueSnapshot(val queueDepth: Int, val running: Boolean)
 
     fun awaitIdle(timeoutMs: Long): Boolean {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L

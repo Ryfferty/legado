@@ -52,6 +52,8 @@
 
 JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字段、非约定类型、浮点数当整数、未知字段都是红牌错误 `MANIFEST_INVALID`。解析是纯函数：不执行 JS、不读 ZIP、不加载类、不碰文件系统。
 
+**manifest 没有代理位**：`proxy`、`proxyMode`、`proxyUrl` 等都不是合法字段，出现即按未知字段报 `MANIFEST_INVALID`。包不能声明、选择、覆盖或探测代理；代理由宿主书源在运行时按该源请求头规则中的 `proxy` 键选择，只作用于 `java.engineCall`/`pack://` 这类书源入口，包 JS 无法指定（语义与错误码见 `docs/pack-api.md` §3.1）。`network` 仍只约束目标 host 与域名白名单，代理不会绕过逐跳校验。
+
 ## 3. packLib 版本门
 
 框架当前版本：`PackLibVersion.CURRENT = 1.0.0`（`PackVersion.kt:31`）。
@@ -79,6 +81,8 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 | `open` | 可选 `reason` ≤512 | 任意主机；导入 UI 必须显式确认，manifest 解析会附带 `NETWORK_OPEN_REQUIRES_CONSENT` 警告 |
 
 域名模式（`NetworkPolicy.kt`）：精确主机名匹配一个 host；`*.example.com` 仅匹配子域（不匹配 `example.com` 本身）；通配符后必须至少两个标签（拒绝 `*.com`）；不接受端口、scheme、路径与 IPv6 字面量。**重定向逐跳重新校验**。
+
+`network` 只描述包自己能发起的目标访问；代理不是包能力，也没有任何 manifest 配置位（见 §2「manifest 没有代理位」）。宿主为书源调用选择的代理只是传输端点，目标 host 仍须通过本节的 `network` 策略。
 
 ## 6. components
 

@@ -867,3 +867,137 @@ function crc32(bytes) {
     }
     return (crc ^ 0xFFFFFFFF) >>> 0;
 }
+
+/* ---------- batch 8 mirror assertions ----------
+ * tools/pack-check.html mirrors two host facts that pack authors rely on:
+ * HOST_RESERVED_TOOLS must match HostMcpToolNames (now including the new
+ * read-only pack_metrics tool), and the capability-boundary text documents
+ * the PROXY_* runtime error codes without pretending the offline checker can
+ * exercise them. Keeping the mirror assertion here makes drift fail in the
+ * tool regression instead of surprising an author at import time.
+ */
+
+function htmlReservedTools(html) {
+    const match = html.match(/const HOST_RESERVED_TOOLS = Object\.freeze\(\[([\s\S]*?)\]\);/);
+    assert.ok(match, 'pack-check.html must declare HOST_RESERVED_TOOLS');
+    return Array.from(match[1].matchAll(/'([^']+)'/g), item => item[1]);
+}
+
+function kotlinHostToolNames(source, name) {
+    const match = source.match(new RegExp('val ' + name + ': Set<String> = linkedSetOf\\(([\\s\\S]*?)\\)'));
+    assert.ok(match, 'HostMcpToolNames.kt must declare ' + name);
+    return Array.from(match[1].matchAll(/"([^"]+)"/g), item => item[1]);
+}
+
+function manifestWithToolName(toolName) {
+    return JSON.stringify({
+        schemaVersion: 1,
+        id: 'reserved-tool-check',
+        name: 'Reserved Tool Check',
+        version: '1.0.0',
+        versionCode: 1,
+        packLib: '>=1.0.0 <2.0.0',
+        capabilities: ['MCP_TOOLS'],
+        components: [{ id: 'main', type: 'js', entry: 'main.js' }],
+        commands: [{ name: 'hello', component: 'main' }],
+        mcpTools: [{ name: toolName, command: 'hello' }]
+    });
+}
+
+function manifestWithProxyField(placement) {
+    const manifest = {
+        schemaVersion: 1,
+        id: 'proxy-slot-check',
+        name: 'Proxy Slot Check',
+        version: '1.0.0',
+        versionCode: 1,
+        packLib: '>=1.0.0 <2.0.0',
+        capabilities: [],
+        components: [{ id: 'main', type: 'js', entry: 'main.js' }],
+        commands: [{ name: 'hello', component: 'main' }]
+    };
+    if (placement === 'network') {
+        manifest.network = { mode: 'none', proxy: 'http://127.0.0.1:1' };
+    } else {
+        manifest.proxy = 'http://127.0.0.1:1';
+    }
+    return JSON.stringify(manifest);
+}
+
+test('HTML reserved-tool mirror matches HostMcpToolNames and documents the PROXY_* boundary', () => {
+    const html = readFileSync(HTML, 'utf8');
+    const hostSource = readFileSync(
+        join(HERE, '..', 'app', 'src', 'main', 'java', 'io', 'legado', 'app', 'help', 'pack', 'HostMcpToolNames.kt'),
+        'utf8'
+    );
+    const expected = [
+        ...kotlinHostToolNames(hostSource, 'BUILTIN'),
+        ...kotlinHostToolNames(hostSource, 'PACK_MANAGEMENT')
+    ].sort();
+    const actual = htmlReservedTools(html).slice().sort();
+    assert.deepEqual(actual, expected, 'HOST_RESERVED_TOOLS must mirror HostMcpToolNames exactly');
+    assert.ok(actual.includes('pack_metrics'), 'pack_metrics must be a host-reserved tool name');
+
+    const proxyCodes = [
+        'PROXY_INVALID_CONFIG',
+        'PROXY_CONTEXT_UNAVAILABLE',
+        'PROXY_UNAVAILABLE',
+        'PROXY_AUTH_FAILED',
+        'PROXY_CONNECT_FAILED',
+        'PROXY_CLIENT_LIMIT'
+    ];
+    for (const code of proxyCodes) {
+        assert.ok(html.includes(code), 'the boundary text must document ' + code);
+    }
+});
+
+test('manifest tools named pack_metrics are rejected as host-reserved (case-insensitive)', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'pack-check-reserved-'));
+    try {
+        for (const name of ['pack_metrics', 'PACK_METRICS']) {
+            const zipPath = join(directory, name + '.zip');
+            writeFileSync(zipPath, buildZip({
+                'pack.json': manifestWithToolName(name),
+                'main.js': 'globalThis.__packExports = { hello: function () { return 1; } };'
+            }));
+            const result = runCli(zipPath);
+            assert.equal(result.status, 1, 'expected exit code 1 for ' + name + ', stderr=' + result.stderr);
+            const report = JSON.parse(result.stdout).packages[0];
+            assert.equal(report.ok, false);
+            assert.ok(
+                report.checks.some(check =>
+                    check.code === 'TOOL_CONFLICT' && check.path === '$.mcpTools[0].name'),
+                'reserved tool name ' + name + ' must fail with TOOL_CONFLICT, checks=' + JSON.stringify(report.checks)
+            );
+        }
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+});
+
+test('manifest has no proxy slot: top-level and network-level proxy fields are rejected', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'pack-check-proxy-slot-'));
+    try {
+        const cases = [
+            { placement: 'top', path: '$.proxy' },
+            { placement: 'network', path: '$.network.proxy' }
+        ];
+        for (const item of cases) {
+            const zipPath = join(directory, item.placement + '.zip');
+            writeFileSync(zipPath, buildZip({
+                'pack.json': manifestWithProxyField(item.placement),
+                'main.js': 'globalThis.__packExports = { hello: function () { return 1; } };'
+            }));
+            const result = runCli(zipPath);
+            assert.equal(result.status, 1, 'expected exit code 1 for ' + item.placement + ', stderr=' + result.stderr);
+            const report = JSON.parse(result.stdout).packages[0];
+            assert.equal(report.ok, false);
+            assert.ok(
+                report.checks.some(check => check.code === 'MANIFEST_INVALID' && check.path === item.path),
+                'proxy field at ' + item.path + ' must be an unknown field, checks=' + JSON.stringify(report.checks)
+            );
+        }
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+});
