@@ -138,6 +138,36 @@ class PackControllerTest {
     }
 
     @Test
+    fun `chunked pack request bodies are rejected before the body is read`() = runBlocking {
+        val manager = FakePackManager(listOf(PackFixtures.info()))
+        val registry = newRegistry(PackFixtures.manifest(routeMethod = PackHttpMethod.POST))
+        var bodyReads = 0
+
+        val response = PackController.handle(
+            method = "POST",
+            uri = "/packs/demo.pack/api/echo",
+            headers = token + ("Transfer-Encoding" to "chunked"),
+            readBody = {
+                bodyReads++
+                "{\"value\":\"x\"}"
+            },
+            manager = manager,
+            registry = registry,
+            tokenValidator = tokenValidator,
+        )
+
+        // 与通用 POST 分支的 PostBodyGuard 一致：分块请求体在读取前即拒绝，而不是先整体读入内存
+        assertEquals(411, response.statusCode)
+        val payload = kotlinx.serialization.json.Json
+            .parseToJsonElement(response.body).jsonObject
+        assertEquals("LENGTH_REQUIRED", payload["code"]!!.jsonPrimitive.content)
+        assertEquals(true, payload["isError"]!!.jsonPrimitive.content.toBoolean())
+        assertTrue(response.closeConnection)
+        assertEquals(0, bodyReads)
+        assertNull(manager.lastInvocation)
+    }
+
+    @Test
     fun `self test execution and report lookup are separate and share runId`() = runBlocking {
         val manager = FakePackManager(listOf(PackFixtures.info()))
         val report = PackFixtures.report()

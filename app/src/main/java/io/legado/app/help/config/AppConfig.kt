@@ -607,6 +607,15 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
             appCtx.putPrefInt(PreferKey.webPort, value)
         }
 
+    /**
+     * Web 接口的危险操作总开关（书架书籍/书源/订阅源/替换规则删除、恢复备份、
+     * 覆盖式导入）。默认开启（上游同步决策 D2），用户可在「其它设置」中关闭；
+     * 关闭后上述接口一律拒绝，且这些接口无论「访问令牌保护」是否开启都必须携带令牌。
+     * 本机私有设置：不随备份导出，也不会被恢复覆盖。
+     */
+    val webDangerousOps: Boolean
+        get() = appCtx.getPrefBoolean(PreferKey.webDangerousOps, true)
+
     var mcpPort: Int
         get() = appCtx.getPrefInt(PreferKey.mcpPort, 1236)
         set(value) {

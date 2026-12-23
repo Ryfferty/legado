@@ -57,6 +57,9 @@ object PackController {
 
     private class BodyTooLargeException : Exception()
 
+    /** fork 独有补强：分块请求体在读取前即拒绝，不先把请求体整体读入内存 */
+    private class ChunkedBodyException : Exception()
+
     suspend fun handle(
         method: String,
         uri: String,
@@ -119,6 +122,13 @@ object PackController {
             throw failure
         } catch (ignored: BodyTooLargeException) {
             error(413, "PAYLOAD_TOO_LARGE", "扩展包请求体超过 $MAX_BODY_BYTES 字节")
+        } catch (ignored: ChunkedBodyException) {
+            error(
+                status = 411,
+                code = "LENGTH_REQUIRED",
+                message = "扩展包请求体必须提供 Content-Length，不支持 Transfer-Encoding",
+                closeConnection = true,
+            )
         } catch (failure: PackException) {
             diagnosticResponse(failure.diagnostic)
         } catch (failure: Exception) {
@@ -239,6 +249,9 @@ object PackController {
         headers: Map<String, String>,
         readBody: () -> String?,
     ): String {
+        if (header(headers, "transfer-encoding") != null) {
+            throw ChunkedBodyException()
+        }
         val declaredLength = header(headers, "content-length")?.trim()?.toLongOrNull()
         if (declaredLength != null && declaredLength > MAX_BODY_BYTES) {
             throw BodyTooLargeException()

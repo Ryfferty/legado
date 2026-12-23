@@ -109,6 +109,10 @@ object BackupConfig {
         PreferKey.webDavDeviceName,
         PreferKey.webDavBookAutoRestore,
         PreferKey.jsSourceApiToken,
+        // Only the user on this device can change Web service access and the
+        // dangerous-operations switch; neither is exported nor restored.
+        PreferKey.jsSourceApiTokenRequired,
+        PreferKey.webDangerousOps,
         PreferKey.launcherIcon,
         PreferKey.bitmapCacheSize,
         PreferKey.webServiceWakeLock,

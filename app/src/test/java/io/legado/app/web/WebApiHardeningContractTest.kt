@@ -1,0 +1,302 @@
+package io.legado.app.web
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * 上游 f1b17afa0（#1465）服务端移植的 fork 契约：
+ * - `webDangerousOps` 默认开启（决策 D2），且不随备份导出/恢复；
+ * - 上游的令牌轮换 / 外置令牌文件 / Keystore 手动令牌 / 启动调用一律不得进入 fork（决策 D5）；
+ * - 新接口 `/backup`、`/restoreBackup*`、`/searchBook`、`/llms.txt` 的守卫与顺序；
+ * - 恢复流程先校验、再恢复前备份、最后才恢复，失败时现有数据不受影响。
+ */
+class WebApiHardeningContractTest {
+
+    @Test
+    fun `web dangerous ops defaults to on and stays on this device`() {
+        val appConfig = projectFile("app/src/main/java/io/legado/app/help/config/AppConfig.kt")
+        val keys = projectFile("app/src/main/java/io/legado/app/constant/PreferKey.kt")
+        val preferences = projectFile("app/src/main/res/xml/pref_config_other.xml")
+        val backupConfig = projectFile("app/src/main/java/io/legado/app/help/storage/BackupConfig.kt")
+
+        assertTrue(keys.contains("const val webDangerousOps = \"webDangerousOps\""))
+        assertTrue(appConfig.contains("val webDangerousOps: Boolean"))
+        assertTrue(
+            appConfig.contains("getPrefBoolean(PreferKey.webDangerousOps, true)")
+        )
+
+        val switch = preferences.substringAfter("android:key=\"webDangerousOps\"")
+            .substringBefore("/>")
+        // 同一个 SwitchPreference 元素内（往前找）必须是默认开启
+        val element = preferences.substringBefore("android:key=\"webDangerousOps\"")
+            .substringAfterLast("<io.legado.app.lib.prefs.SwitchPreference")
+        assertTrue(element.contains("android:defaultValue=\"true\""))
+        assertTrue(switch.contains("android:summary=\"@string/web_dangerous_ops_summary\""))
+        assertTrue(switch.contains("android:title=\"@string/web_dangerous_ops\""))
+        // 不得插在访问令牌保护开关与令牌输入框之间
+        assertTrue(
+            preferences.indexOf("android:key=\"webDangerousOps\"") <
+                preferences.indexOf("android:key=\"jsSourceApiTokenRequired\"")
+        )
+
+        val ignored = backupConfig.substringAfter("private val ignorePrefKeys = arrayOf(")
+            .substringBefore(')')
+        assertTrue(ignored.contains("PreferKey.jsSourceApiTokenRequired"))
+        assertTrue(ignored.contains("PreferKey.webDangerousOps"))
+        assertTrue(ignored.contains("PreferKey.jsSourceApiToken,"))
+    }
+
+    @Test
+    fun `dangerous switch has titles in both maintained locales`() {
+        val en = projectFile("app/src/main/res/values/strings.xml")
+        val zh = projectFile("app/src/main/res/values-zh/strings.xml")
+
+        assertTrue(en.contains("<string name=\"web_dangerous_ops\">"))
+        assertTrue(en.contains("<string name=\"web_dangerous_ops_summary\">"))
+        assertTrue(zh.contains("<string name=\"web_dangerous_ops\">"))
+        assertTrue(zh.contains("<string name=\"web_dangerous_ops_summary\">"))
+    }
+
+    @Test
+    fun `upstream token rotation and external token file are not ported`() {
+        val forbidden = listOf(
+            "onServiceStartToken",
+            "ensureJsSourceApiToken",
+            "regenerateJsSourceApiToken",
+            "mirrorJsSourceApiToken",
+            "syncTokenMirror",
+            "setManualJsSourceApiToken",
+            "manualJsSourceApiToken",
+            "ApiTokenCipher",
+            "ApiTokenKeyStore",
+            "api_token.txt",
+            "webTokenMirror",
+            "jsSourceApiTokenManual",
+            "jsSourceApiTokenCopy",
+        )
+        val sources = projectPath("app/src/main/java").walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+        val hits = sources.flatMap { file ->
+            val text = file.readText()
+            forbidden.filter { it in text }.map { marker -> "${file.name}: $marker" }
+        }.toList()
+
+        assertEquals(emptyList<String>(), hits)
+        // fork 的稳定令牌仍是用户显式配置的值：服务启动不生成、不轮换
+        val mcpService = projectFile("app/src/main/java/io/legado/app/service/McpService.kt")
+        val webService = projectFile("app/src/main/java/io/legado/app/service/WebService.kt")
+        assertTrue(
+            mcpService.indexOf("AppConfig.jsSourceApiTokenRequired && token.isNullOrBlank()") <
+                mcpService.indexOf("embeddedServer(")
+        )
+        assertFalse(webService.contains("AppConfig.jsSourceApiToken ="))
+        assertFalse(mcpService.contains("AppConfig.jsSourceApiToken ="))
+    }
+
+    @Test
+    fun `backup export is gated before any backup work`() {
+        val body = function("private fun backupResponse(session: NanoHTTPD.IHTTPSession): Response")
+        val guard = body.indexOf("WebDangerousOps.backupExportError(")
+        val backup = body.indexOf("Backup.backupForLanTransferLocked(appCtx)")
+
+        assertTrue(guard >= 0)
+        assertTrue(backup > guard)
+        // 令牌必须是严格令牌：不受访问令牌保护开关影响
+        assertTrue(body.indexOf("hasValidTokenStrict(session.headers)") in guard until backup)
+        // 导出的备份包含凭据：发送完毕即删除临时目录，并清理陈旧导出目录
+        assertTrue(body.contains("DeleteDirectoryOnCloseInputStream(zip)"))
+        assertTrue(body.contains("STALE_EXPORT_DIR_MILLIS"))
+        assertTrue(body.contains("application/zip"))
+    }
+
+    @Test
+    fun `search book requires the source api token before searching`() {
+        val body = function("private fun searchBookResponse(session: NanoHTTPD.IHTTPSession): Response")
+        val guard = body.indexOf("BookSourceController.hasValidJsSourceApiToken(session.headers)")
+        val search = body.indexOf("SearchController.search(")
+
+        assertTrue(guard >= 0)
+        assertTrue(search > guard)
+        assertTrue(body.contains("closeConnection = true"))
+    }
+
+    @Test
+    fun `llms txt is public documentation and never carries the token value`() {
+        val body = function("private fun llmsTxtResponse(origin: String?, uri: String): Response")
+
+        // 只暴露“保护是否开启”，不读取令牌本身
+        assertTrue(body.contains("AppConfig.jsSourceApiTokenRequired"))
+        assertFalse(body.contains("AppConfig.jsSourceApiToken,"))
+        assertFalse(body.contains("AppConfig.jsSourceApiToken)"))
+        assertTrue(body.contains("AppConfig.webPort"))
+        assertTrue(body.contains("AppConfig.mcpPort"))
+        assertTrue(body.contains("AppConfig.mcpIdleTimeoutMinutes"))
+        assertTrue(body.contains("packMcpToolDocs()"))
+        assertTrue(body.contains("text/plain; charset=utf-8"))
+        assertTrue(body.contains("addHeader(\"Cache-Control\", \"no-store\")"))
+    }
+
+    @Test
+    fun `restore routes are dangerous posts gated before the body is read`() {
+        val post = server().substringAfter("Method.POST ->").substringBefore("Method.GET ->")
+        val gate = post.indexOf("uri in WebDangerousOps.dangerousPostRoutes")
+        val parse = post.indexOf("preparePostBody(uri, session, files)")
+
+        assertTrue(gate >= 0)
+        assertTrue(parse > gate)
+        assertTrue(post.contains("WebDangerousOps.dangerousRouteError("))
+        // 恢复上传读取原始流，不经过 parseBody；其余 POST 仍走统一的请求体边界
+        assertTrue(post.contains("postBodyGuardError(uri, session)"))
+        assertTrue(post.contains("if (uri == \"/restoreBackup\")"))
+        // 无论成败都关闭连接
+        assertTrue(post.contains("shouldCloseConnection = true"))
+    }
+
+    @Test
+    fun `restore validates the archive and takes a pre-restore backup before restoring`() {
+        val body = function("private suspend fun restoreZip(zip: File, restart: Boolean, lanTransfer: Boolean): ReturnData")
+        val validate = body.indexOf("LanBackupTransfer.validateBackupArchive(")
+        val space = body.indexOf("LanBackupTransfer.requireRestoreSpace(")
+        val preBackup = body.indexOf("createPreRestoreBackup(preDir, lanTransfer)")
+        val restore = body.indexOf("Restore.restoreOrThrow(appCtx, Uri.fromFile(zip), lanTransfer = lanTransfer)")
+
+        assertTrue(validate >= 0)
+        assertTrue(space > validate)
+        assertTrue(preBackup > space)
+        assertTrue(restore > preBackup)
+        // 校验或恢复前备份失败：直接返回错误，位于恢复调用之前
+        val beforeRestore = body.substring(0, restore)
+        assertTrue(beforeRestore.contains("备份文件校验失败，未执行恢复"))
+        assertTrue(beforeRestore.contains("恢复空间不足，未执行恢复"))
+        assertTrue(beforeRestore.contains("恢复前备份失败，已取消恢复"))
+        // 校验沿用局域网恢复已有的路径穿越防护，并限制解压体积
+        assertTrue(body.contains("maxEntries = WEB_RESTORE_MAX_ENTRIES"))
+        assertTrue(body.contains("maxBytes = WEB_RESTORE_MAX_UNCOMPRESSED_BYTES"))
+        // 恢复与应用内恢复共用同一入口（同一把 backupRestoreMutex）
+        assertTrue(body.contains("PRE_RESTORE_KEEP"))
+    }
+
+    @Test
+    fun `restore from url only accepts http and https and caps the download`() {
+        val body = function("private suspend fun restoreFromUrl(postData: String?): ReturnData")
+
+        assertTrue(body.contains("parsed.scheme !in setOf(\"http\", \"https\")"))
+        assertTrue(body.contains("RestoreRequest.parse(postData)"))
+        assertTrue(body.contains("restoreZip(zip, request.restart == true, lanTransfer)"))
+        // 临时文件在 finally 中删除
+        val download = function("private fun downloadZip(url: String, target: File)")
+        assertTrue(download.contains("check(total <= MAX_RESTORE_BYTES)"))
+        assertTrue(download.contains("connectTimeout = 15_000"))
+        assertTrue(download.contains("readTimeout = 60_000"))
+    }
+
+    @Test
+    fun `restore upload reads exactly the declared length and cleans up`() {
+        val body = function("private suspend fun restoreFromUpload(session: NanoHTTPD.IHTTPSession): ReturnData")
+
+        assertTrue(body.contains("while (remaining > 0L)"))
+        assertTrue(body.contains("if (read < 0) break"))
+        assertTrue(body.contains("isIncompleteUpload(zip, contentLength)"))
+        assertTrue(body.contains("上传不完整"))
+        assertTrue(body.contains("请求体为空，请上传 zip"))
+        // 不能关闭 socket 输入流，否则响应发不出去
+        assertFalse(body.contains("input.close()"))
+        assertTrue(body.contains("zip.delete()"))
+    }
+
+    @Test
+    fun `fork private data is neither backed up nor restored by the restore flow`() {
+        val backup = projectFile("app/src/main/java/io/legado/app/help/storage/Backup.kt")
+        val restore = projectFile("app/src/main/java/io/legado/app/help/storage/Restore.kt")
+        listOf(backup, restore).forEach { text ->
+            // 扩展包目录、MCP 权限文件、访问令牌偏好文件都不在备份/恢复范围内
+            assertFalse(text.contains("PACKS_DIR_NAME"))
+            assertFalse(text.contains("\"packs\""))
+            assertFalse(text.contains("builtin-tool-permissions"))
+            assertFalse(text.contains("js_source_api_credentials"))
+            assertFalse(text.contains("JS_SOURCE_API_PREFS"))
+        }
+        // 恢复偏好时仍按 ignorePrefKeys 过滤
+        assertTrue(restore.contains("BackupConfig.keyIsNotIgnore(key)"))
+    }
+
+    @Test
+    fun `restart after restore is opt in and reuses the app restart path`() {
+        val body = function("private suspend fun restoreZip(zip: File, restart: Boolean, lanTransfer: Boolean): ReturnData")
+        val decision = body.indexOf("RestoreRequest.restartSkipReason(")
+        val schedule = body.indexOf("scheduleRestart()")
+
+        assertTrue(decision >= 0)
+        assertTrue(schedule > decision)
+        assertTrue(body.contains("requested = restart"))
+        assertTrue(body.contains("mcpServiceRunning = McpService.isRun"))
+        assertTrue(body.contains("data[\"restartSkipped\"]"))
+
+        val scheduler = function("private fun scheduleRestart(): Boolean")
+        assertTrue(scheduler.contains("LifecycleHelp.getTopActivity() == null || McpService.isRun"))
+        assertTrue(scheduler.contains("appCtx.restart()"))
+        assertFalse(scheduler.contains("exitProcess"))
+    }
+
+    @Test
+    fun `pack routes still run before the generic post path reads a body`() {
+        val server = server()
+        val pack = server.indexOf("PackRoutes.isPackPath(uri)) {")
+        val post = server.indexOf("Method.POST ->")
+        val parse = server.indexOf("session.parseBody(files)")
+
+        assertTrue(pack >= 0)
+        assertTrue(post > pack)
+        assertTrue(parse > post)
+        assertTrue(server.contains("return servePackRequest(session)"))
+    }
+
+    @Test
+    fun `ordinary post routes keep their behaviour`() {
+        val server = server()
+        val post = server.substringAfter("Method.POST ->").substringBefore("Method.GET ->")
+
+        // postData 仍只来自请求体；不引入上游“query 里的 postData 也可以”的回退
+        assertTrue(post.contains("val postData = files[\"postData\"]"))
+        assertFalse(post.contains("session.parameters[\"postData\"]"))
+        // 既有分派原样保留
+        listOf(
+            "\"/saveBookSource\" -> BookSourceController.saveSource(postData)",
+            "\"/saveBook\" -> BookController.saveBook(postData)",
+            "\"/saveBookProgress\" -> BookController.saveBookProgress(postData)",
+            "\"/saveReadConfig\" -> BookController.saveWebReadConfig(postData)",
+            "\"/saveRssSource\" -> RssSourceController.saveSource(postData)",
+            "\"/testReplaceRule\" -> ReplaceRuleController.testRule(postData)",
+        ).forEach { assertTrue("缺少既有分派：$it", post.contains(it)) }
+        // 普通写接口未被纳入严格令牌/危险开关（决策 D6）
+        assertFalse(post.contains("uri == \"/saveBook\" ->"))
+    }
+
+    private fun server(): String = projectFile("app/src/main/java/io/legado/app/web/HttpServer.kt")
+
+    /** 截取 HttpServer 中某个成员函数的正文（从签名到下一个同级成员声明或 companion object） */
+    private fun function(signature: String): String {
+        val server = server()
+        val start = server.indexOf(signature)
+        require(start >= 0) { "HttpServer 缺少 $signature" }
+        val from = start + signature.length
+        val boundaries = listOf("\n    private ", "\n    companion object ")
+            .map { marker -> server.indexOf(marker, from) }
+            .filter { it >= 0 }
+        val next = boundaries.minOrNull()
+        return if (next == null) server.substring(start) else server.substring(start, next)
+    }
+
+    private fun projectFile(path: String): String = projectPath(path).readText().replace("\r\n", "\n")
+
+    private fun projectPath(path: String): File {
+        val userDirectory = File(requireNotNull(System.getProperty("user.dir"))).absoluteFile
+        val repositoryRoot = generateSequence(userDirectory) { it.parentFile }
+            .firstOrNull { File(it, "app/src/main").isDirectory }
+        requireNotNull(repositoryRoot) { "Repository root not found from $userDirectory" }
+        return File(repositoryRoot, path)
+    }
+}
