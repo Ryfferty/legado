@@ -9,6 +9,7 @@ import {
 export const baseURL_localStorage_key = 'remoteUrl'
 const SECOND = 1000
 const protectedSourcePaths = new Set([
+  'deleteBook',
   'getBookSourcesForManagement',
   'getBookSourceCheckStates',
   'startBookSourceCheck',
@@ -26,6 +27,13 @@ const protectedSourcePaths = new Set([
   'openLegacyReview',
   'runLegacyReview',
 ])
+// 危险删除接口：即使「访问令牌保护」关闭，也必须索取并发送令牌（方案甲）。
+const requireTokenPaths = new Set([
+  'deleteBook',
+  'deleteBookSources',
+  'deleteRssSources',
+  'deleteReplaceRule',
+])
 
 const ajax = axios.create({
   baseURL:
@@ -42,7 +50,11 @@ ajax.interceptors.request.use(async config => {
   ).pathname
   const endpoint = path.split('/').filter(Boolean).pop() || ''
   if (protectedSourcePaths.has(endpoint)) {
-    const token = getSourceApiToken() || (await requestSourceApiToken())
+    const token =
+      getSourceApiToken() ||
+      (await requestSourceApiToken({
+        requireToken: requireTokenPaths.has(endpoint),
+      }))
     if (token) config.headers.set('X-Legado-Token', token)
   }
   return config

@@ -42,9 +42,12 @@ const isSourceApiTokenRequired = async () => {
 }
 
 export const requestSourceApiToken = async (
-  options: { force?: boolean; remember?: boolean } = {},
+  options: { force?: boolean; remember?: boolean; requireToken?: boolean } = {},
 ) => {
-  if (!(await isSourceApiTokenRequired())) return undefined
+  // requireToken：危险删除接口不受「访问令牌保护」开关影响，保护关闭时也索取令牌。
+  if (!options.requireToken) {
+    if (!(await isSourceApiTokenRequired())) return undefined
+  }
   const remember = options.remember ?? true
   const currentToken = remember ? sourceApiToken : undefined
   if (!options.force && currentToken) return currentToken
