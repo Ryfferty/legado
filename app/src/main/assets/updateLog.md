@@ -8,6 +8,32 @@
 - 质量验收：五轮门禁全绿（pack 单测/Lint/构建/全量单测/设备 connected 测试）、GPT-6.1 五次独立终局复核、app connected 355 用例；修复上游 11 处存量 lint 错误、重建 htmlunit-core-js fork（5.3.0-legado.5）
 - 应用身份切换为 `io.legado.ryz`（与官方可并存）；更新源指向本 fork releases（仅手动检查）
 
+**2026/12/23（更新日志补全 · 3.26122316）**
+- 本次仅更新应用内「更新日志」：补齐 3.26120900、3.26121116、3.26121801、3.26122313 的更新记录；应用功能与 3.26122313 一致
+
+**2026/12/23（3.26122313）**
+- MCP 服务新增 24 个工具（静态工具共 50 个）：只读内省与观测 13 个、控制 10 个、扩展包通用调用 `pack_call` 1 个；控制与执行层在开启令牌保护时校验 `X-Legado-Token`，关闭保护时明确返回 `CONTROL_LAYER_LOCKED`
+- 新增 `set_mcp_tool_enabled` 与 4 个旧数据写工具（`save_source`、`delete_sources`、`set_cookie`、`clear_cookies`）的逐工具开关，默认关闭
+- 新增应用事件 SSE 订阅（`subscribe_app_events` / `unsubscribe_app_events` / `get_app_events`），覆盖应用日志、全局 HTTP、扩展包事件与本地崩溃索引（不新增遥测）
+- 扩展包：支持动态包工具注册；新增全局 native 加载模式设置（自动/强制文件/强制内存）；新增网络 TLS 预设档位（`modern` / `compatible` / `restricted`）；补全包管理页示例与 `pack.schema.json` 编辑器 schema；评论长内容增加字符/节点/深度上限与可展开截断
+- 修复检查更新：不再把 `app-app-release.apk` 误判为测试版，不再按变体过滤发布候选，并移除测试版更新无效入口
+- 修复 HTTPS 到 HTTP 降级、openResource 符号链接竞争、超时预算精度、worker 中断竞态等问题；移除仓库中上游公开 CI 测试 keystore 引用（不改个人签名配置）
+
+**2026/12/18（3.26121801）**
+- 新增宿主书源代理逐调用旁载：支持 HTTP / SOCKS5 代理，认证头仅宿主构造，具备超时/取消/限额与显式 `PROXY_UNAVAILABLE` 错误；包 JS 不能指定代理，默认直连行为不变
+- 新增跨环境比对工具链：确定性语料 `pack-reference-v1`、`reference-vectors` 参考向量包、`pack-check` / `pack-diff` / `pack-cross-env` 及对应 schema 与 Node 测试
+- 新增只读 MCP 工具 `pack_metrics`：返回进程内计量计数、KV 已提交字节、worker 与缓存状态（无新增遥测、无时序数据库）
+
+**2026/12/11（3.26121116）**
+- 新增扩展包 JS `cryptoDecipher` 解密原语（与 `cryptoCipher` 对称；旧四参接口默认加密行为不变，旧宿主调用返回显式 `CRYPTO_UNSUPPORTED`）
+- 文档补充算法支持表、自检报告 JSON 字段表、「书源＋扩展包联动」教程；工具同步
+- 新增跨章书源完整链设备测试与既有机制回归测试
+
+**2026/12/09（3.26120900）**
+- 崩溃诊断：仅在安装并调用过扩展包时，崩溃日志末尾追加有界的活跃扩展包信息（五字段）；「关于 → 保存日志」增加每个扩展包的有界日志尾部与最新自检报告，并统一脱敏；无扩展包时与原版逐字节一致
+- 升级体验：更新检查改用 versionCode 比较（资产缺 versionCode 时回退版本名）；安装前用真实包信息校验，同版本/降级安装弹二次确认，包名不符或无法读取直接拒绝
+- README 补充本地源码构建的版本号说明
+
 ---
 
 > 自 2026/11/28 起为本 fork（io.legado.ryz，[Ryfferty/legado](https://github.com/Ryfferty/legado)）的独立变更记录；以下为继承自上游 [LegadoTeam/legado](https://github.com/LegadoTeam/legado) 的历史日志，保留供参考。
