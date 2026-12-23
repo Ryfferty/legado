@@ -8,6 +8,7 @@ import io.legado.app.constant.AppLog
 import io.legado.app.constant.PreferKey
 import io.legado.app.help.pack.PackTaskSync
 import io.legado.app.model.AutoTask
+import io.legado.app.model.AutoTaskCheckpoint
 import io.legado.app.model.AutoTaskSchedulePolicy
 import io.legado.app.utils.getPrefBoolean
 import splitties.init.appCtx
@@ -37,10 +38,14 @@ object AutoTaskScheduler {
         val runAt = if (afterBatch) {
             AutoTaskSchedulePolicy.nextAfterBatchAt(rules, now)
         } else {
-            AutoTaskSchedulePolicy.nextDueAt(rules, now)
+            AutoTaskSchedulePolicy.nextDueAt(rules, now)?.let { next ->
+                // A first run can be outside its grace period after a process restart.
+                if (AutoTaskCheckpoint.hasUnstarted(context)) now else next
+            }
         }
         val scheduler = context.getSystemService(JobScheduler::class.java) ?: return false
         if (runAt == null) {
+            AutoTaskCheckpoint.discardUnstarted(context)
             cancelPendingJobs(scheduler)
             return false
         }
@@ -83,6 +88,7 @@ object AutoTaskScheduler {
 
     @Synchronized
     fun cancelAll(context: Context = appCtx) {
+        AutoTaskCheckpoint.discardUnstarted(context)
         val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
         jobIds.forEach(scheduler::cancel)
     }

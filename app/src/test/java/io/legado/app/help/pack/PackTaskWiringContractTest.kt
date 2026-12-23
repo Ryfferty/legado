@@ -1,5 +1,7 @@
 package io.legado.app.help.pack
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -35,12 +37,57 @@ class PackTaskWiringContractTest {
     @Test
     fun `runner branches to pack tasks before evalJS and keeps the script path`() {
         val runner = file("app/src/main/java/io/legado/app/model/AutoTaskRunner.kt").readText()
-        val branch = runner.indexOf("PackTaskRunner.run(task, persist)")
+        val branch = runner.indexOf("PackTaskRunner.run(task, persistPackRunState)")
         val eval = runner.indexOf("runScriptWithContext {")
 
         assertTrue(branch >= 0)
         assertTrue(eval > branch)
         assertTrue(runner.contains("error.autoTaskCancellation()?.let { throw it }"))
+    }
+
+    /**
+     * 上游 #1498 批次框架与扩展包任务的边界（fork D8 适配）：
+     * * 扩展包任务与普通任务走同一个批次、同一预算（execute 统一经 runTask）；
+     * * 定论结果只由 PackTaskRunner 在 NonCancellable 中落库一次，批次 record
+     *   对这类结果不再写（record 的落库决策必须先经过 hasRecordedRunState）；
+     * * 普通脚本任务的 runTask 不落库，只由批次 record 落库；
+     * * 包权限门、包自身超时（FakePackManager/真实 manager）仍在 PackTaskRunner 内。
+     */
+    @Test
+    fun `pack tasks share the batch budget and keep a single run state writer`() {
+        val runner = file("app/src/main/java/io/legado/app/model/AutoTaskRunner.kt").readText()
+        val packRunner =
+            file("app/src/main/java/io/legado/app/help/pack/PackTaskRunner.kt").readText()
+        val batch = file("app/src/main/java/io/legado/app/model/AutoTaskBatch.kt").readText()
+
+        assertTrue(runner.contains("execute = { runTask(context, it, persistPackRunState = true) }"))
+        assertTrue(runner.contains("record = { task, result -> recordBatchResult(task, result) }"))
+        assertTrue(batch.contains("private val taskTimeoutMs: Long = 90_000"))
+        assertTrue(batch.contains("private val batchBudgetMs: Long = 120_000"))
+        assertTrue(batch.contains("withTimeoutOrNull(taskTimeoutMs)"))
+        // 批次 record：先判断是否由包执行器落库，再决定写入。
+        val record = runner.substringAfter("internal fun recordBatchResult(")
+            .substringBefore("suspend fun runTask(")
+        val skip = record.indexOf("PackTaskRunner.hasRecordedRunState(task, result)")
+        val write = record.indexOf("AutoTask.updateRunState(")
+        assertTrue(skip >= 0)
+        assertTrue(write > skip)
+        // 普通脚本路径不落库。
+        assertFalse(runner.substringAfter("suspend fun runTask(").contains("AutoTask.updateRunState("))
+        // 包执行器是扩展包任务运行状态的唯一写入点：NonCancellable + 快照校验。
+        val persist = packRunner.substringAfter("private suspend fun persistCompletedRunState(")
+            .substringBefore("private suspend fun execute(")
+        assertTrue(persist.contains("withContext(NonCancellable)"))
+        assertTrue(
+            persist.contains(
+                "AutoTask.updateRunState(task, finishedAt, resultText, lastError, log)"
+            )
+        )
+        assertEquals(1, Regex("AutoTask\\.updateRunState\\(").findAll(packRunner).count())
+        // hasRecordedRunState 的判定：保留命名空间 + 定论结果。
+        val decision = packRunner.substringAfter("internal fun hasRecordedRunState(")
+            .substringBefore("suspend fun run(")
+        assertTrue(decision.contains("result != null && PackTaskId.parse(task.id) != null"))
     }
 
     @Test

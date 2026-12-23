@@ -156,7 +156,14 @@ object AutoTask {
             val value = if (existing == null) {
                 rule.copy(customOrder = appDb.autoTaskRuleDao.maxOrder() + 1)
             } else {
-                rule.copy(customOrder = existing.customOrder)
+                // The edit screen can outlive a scheduled run.
+                rule.copy(
+                    customOrder = existing.customOrder,
+                    lastRunAt = existing.lastRunAt,
+                    lastResult = existing.lastResult,
+                    lastError = existing.lastError,
+                    lastLog = existing.lastLog
+                )
             }
             appDb.autoTaskRuleDao.upsert(value)
             value
@@ -227,14 +234,23 @@ object AutoTask {
         appDb.autoTaskRuleDao.clearRunLog(id)
     }
 
+    /**
+     * 落库一次运行结果。只对「执行前读到的同一版本」生效：任务行在执行期间被
+     * 编辑（脚本/周期/开关等）或已被更新的一次运行写入时，这次的旧结果不再回写。
+     */
     fun updateRunState(
-        id: String,
+        task: AutoTaskRule,
         lastRunAt: Long,
         lastResult: String?,
         lastError: String?,
         lastLog: String?
     ) = synchronized(this) {
-        appDb.autoTaskRuleDao.updateRunState(id, lastRunAt, lastResult, lastError, lastLog)
+        appDb.runInTransaction {
+            val current = appDb.autoTaskRuleDao.getById(task.id)
+            if (current?.executionSnapshot() == task.executionSnapshot()) {
+                appDb.autoTaskRuleDao.updateRunState(task.id, lastRunAt, lastResult, lastError, lastLog)
+            }
+        }
     }
 
 }

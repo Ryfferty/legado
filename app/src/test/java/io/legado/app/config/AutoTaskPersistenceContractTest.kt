@@ -184,11 +184,13 @@ class AutoTaskPersistenceContractTest {
         assertTrue(service.contains("cancelPendingAlternate"))
         assertTrue(service.contains("return AutoTaskScheduler.shouldRetry(this)"))
         assertTrue(service.contains("start = CoroutineStart.LAZY"))
-        assertTrue(service.contains("jobs.remove(jobId, currentJob)"))
+        assertTrue(service.contains("SupervisorJob() + Dispatchers.Main.immediate"))
+        assertTrue(service.contains("withContext(Dispatchers.IO)"))
+        assertTrue(service.contains("executionLock.withLock"))
         val scheduleNext = service.indexOf(
-            "val nextScheduled = AutoTaskScheduler.refresh(this, afterBatch = true)"
+            "nextScheduled = AutoTaskScheduler.refresh(this, afterBatch = true)"
         )
-        val runDueTasks = service.indexOf("AutoTaskRunner.runDueTasks(this@AutoTaskJobService)")
+        val runDueTasks = service.indexOf("AutoTaskRunner.runDueTasks(this@AutoTaskJobService, checkpoint)")
         assertTrue(scheduleNext >= 0)
         assertTrue(runDueTasks > scheduleNext)
         val saveJob = service.indexOf("jobs[jobId] = currentJob")
@@ -197,25 +199,64 @@ class AutoTaskPersistenceContractTest {
         assertTrue(startJob > saveJob)
         val completion = service.substringAfter("} finally {")
             .substringBefore("override fun onStopJob")
-        val stoppedFlag = completion.indexOf("stoppedJobs.remove(jobId)")
+        val ownsSlot = completion.indexOf("if (jobs.remove(jobId, currentJob))")
+        val currentGeneration = completion.indexOf("if (!checkpoint.enabled())")
+        val cancelAlternate = completion.indexOf("AutoTaskScheduler.cancelPendingAlternate")
+        val rearm = completion.indexOf("AutoTaskScheduler.refresh(context)")
         val completionRelease = completion.indexOf("AutoTaskScheduler.markStopped(jobId)")
         val jobFinished = completion.indexOf("jobFinished(params, retry)")
-        assertTrue(stoppedFlag >= 0)
-        assertTrue(completionRelease > stoppedFlag)
+        assertTrue(ownsSlot >= 0)
+        assertTrue(currentGeneration > ownsSlot)
+        assertTrue(cancelAlternate > currentGeneration)
+        assertTrue(rearm > ownsSlot)
+        assertTrue(completionRelease > rearm)
         assertTrue(jobFinished > completionRelease)
         val destroy = service.substringAfter("override fun onDestroy()")
-        val stopMarker = destroy.indexOf("stoppedJobs.add(jobId)")
         val cancelJob = destroy.indexOf("jobs.remove(jobId)?.cancel()")
         val releaseSlot = destroy.indexOf("AutoTaskScheduler.markStopped(jobId)")
         val cancelScope = destroy.indexOf("scope.cancel()")
-        assertTrue(stopMarker >= 0)
-        assertTrue(cancelJob > stopMarker)
+        assertTrue(cancelJob >= 0)
         assertTrue(releaseSlot > cancelJob)
         assertTrue(cancelScope > releaseSlot)
         assertTrue(preferences.contains("android:key=\"autoTaskService\""))
         assertTrue(myFragment.contains("val appContext = requireContext().applicationContext"))
         assertTrue(myFragment.contains("Coroutine.async { AutoTaskScheduler.refresh(appContext) }"))
         assertTrue(myFragment.contains("AutoTaskScheduler.cancelAll(appContext)"))
+    }
+
+    /**
+     * 上游 #1498：运行状态只回写到执行前读到的同一版本；调度器用检查点区分
+     * 「未启动」与「已尝试」的批次尾部，关闭总开关时丢弃未启动部分。
+     */
+    @Test
+    fun `run state writes are guarded by the execution snapshot and the scheduler keeps a checkpoint`() {
+        val autoTask = file("app/src/main/java/io/legado/app/model/AutoTask.kt").readText()
+        val scheduler = file("app/src/main/java/io/legado/app/service/AutoTaskScheduler.kt").readText()
+        val batch = file("app/src/main/java/io/legado/app/model/AutoTaskBatch.kt").readText()
+
+        val update = autoTask.substringAfter("fun updateRunState(")
+        val transaction = update.indexOf("appDb.runInTransaction {")
+        val snapshot = update.indexOf("current?.executionSnapshot() == task.executionSnapshot()")
+        val write = update.indexOf("appDb.autoTaskRuleDao.updateRunState(task.id,")
+        assertTrue(transaction >= 0)
+        assertTrue(snapshot > transaction)
+        assertTrue(write > snapshot)
+        // 编辑界面保存时保留既有运行状态。
+        val upsert = autoTask.substringAfter("fun upsert(").substringBefore("fun importRules(")
+        assertTrue(upsert.contains("lastRunAt = existing.lastRunAt"))
+        assertTrue(upsert.contains("lastLog = existing.lastLog"))
+
+        val sync = scheduler.indexOf("PackTaskSync.sync()")
+        val gate = scheduler.indexOf("getPrefBoolean(PreferKey.autoTaskService)")
+        assertTrue(sync >= 0)
+        assertTrue(gate > sync)
+        assertTrue(scheduler.contains("AutoTaskCheckpoint.hasUnstarted(context)"))
+        assertEquals(
+            2,
+            Regex("AutoTaskCheckpoint\\.discardUnstarted\\(context\\)").findAll(scheduler).count()
+        )
+        assertTrue(batch.contains("putBoolean(\"unstarted\", pending.containsValue(0L))"))
+        assertTrue(batch.contains("return pending.containsValue(0L)"))
     }
 
     @Test

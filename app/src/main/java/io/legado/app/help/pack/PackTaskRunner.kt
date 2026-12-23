@@ -37,6 +37,15 @@ import kotlinx.coroutines.withContext
  * 调用经既有包机制：`PackManager.invokeBlocking` + `PackCaller.Host` +
  * `DirectCommand`，复用包 worker 的串行队列、默认 10s 超时/30s 硬上限、
  * 红牌诊断与日志；首次执行才加载组件（导入/启用只登记元数据）。
+ *
+ * 与调度批次（上游 #1498 的 `AutoTaskBatch`，fork D8 适配）的边界：扩展包任务与
+ * 普通脚本任务同属一个批次，同样受单任务 90 秒/批次 120 秒预算与检查点续跑约束；
+ * 包自身超时先于批次预算生效时，结果照常是定论。两者各保留自己的职责：
+ * * 权限门、包自身超时、红牌结果都在这里判定，批次不重复校验；
+ * * 定论结果的运行状态只由本类的 [persistCompletedRunState] 在 `NonCancellable`
+ *   中写入一次，批次回调 [AutoTaskRunner.recordBatchResult] 对这类结果不再落库
+ *   （见 [hasRecordedRunState]）；只有批次预算先超时、包执行器没有定论时，才由
+ *   批次记录超时失败。
  */
 object PackTaskRunner {
 
@@ -47,11 +56,42 @@ object PackTaskRunner {
     @Volatile
     private var diagnosticsForTest: ((String, Throwable?) -> Unit)? = null
 
+    /**
+     * JVM 测试注入的运行状态落库出口：测试环境没有 Android Room `appDb`；生产路径
+     * 固定为 [AutoTask.updateRunState]（快照校验），并由 [persistCompletedRunState]
+     * 保证在 `NonCancellable` 中执行。
+     */
+    @Volatile
+    private var runStateWriterForTest: ((AutoTaskRule, Long, String?, String?, String) -> Unit)? =
+        null
+
     internal fun installDiagnosticsForTest(sink: ((String, Throwable?) -> Unit)?) {
         diagnosticsForTest = sink
     }
 
-    /** 返回 null 表示不是包声明任务，调用方必须继续原有脚本执行路径。 */
+    internal fun installRunStateWriterForTest(
+        writer: ((AutoTaskRule, Long, String?, String?, String) -> Unit)?
+    ) {
+        runStateWriterForTest = writer
+    }
+
+    /**
+     * 扩展包任务本次运行的状态是否已由 [run] 自行落库。
+     *
+     * 返回 true 的条件是「保留命名空间的任务行 + 批次拿到的定论结果」：[run] 对
+     * 定论结果（成功、红牌、包自身超时）已在 `NonCancellable` 中写库，是这类任务
+     * 运行状态的唯一写入点，批次回调不得重复写。`result == null` 表示批次预算先
+     * 于包执行器超时，[run] 没有得出定论、也没有落库，由批次记录超时失败；若包
+     * 执行器恰在超时瞬间已落库，[AutoTask.updateRunState] 的快照校验会拒绝该回写。
+     */
+    internal fun hasRecordedRunState(task: AutoTaskRule, result: AutoTaskRunner.Result?): Boolean =
+        result != null && PackTaskId.parse(task.id) != null
+
+    /**
+     * [persist] 为 true 时（调度批次），包命令得出定论后在本类的 `NonCancellable`
+     * 中落库；为 false 时（调试运行）只返回结果，不改变任务行。
+     * 返回 null 表示不是包声明任务，调用方必须继续原有脚本执行路径。
+     */
     suspend fun run(
         task: AutoTaskRule,
         persist: Boolean,
@@ -110,11 +150,14 @@ object PackTaskRunner {
      * 命令已经执行完成（包侧效果已发生）后，运行状态必须落库。执行协程可能在
      * invoke 返回之后被取消：`AutoTaskScheduler.refresh` 会取消「已在
      * JobScheduler 侧启动、但 `markRunning` 尚未在主线程落地」的同 id 作业
-     * （内存 runningJobIds 集合滞后于 JobScheduler 的 START），旧实现在此处
-     * 直接抛取消，`lastRunAt`/`lastResult`/`lastError` 永不写入——效果已发生
-     * 而任务行显示“从未运行”，下一轮到期还会按 FIRST_RUN_GRACE 立即重算造成
-     * 同周期重复执行。用 NonCancellable 保证已完成执行的记录不被取消打断，
-     * 落库之后再让取消照常传播。
+     * （内存 runningJobIds 集合滞后于 JobScheduler 的 START），或批次预算/系统
+     * 停止在 invoke 返回的同一瞬间到期。旧实现在此处直接抛取消，
+     * `lastRunAt`/`lastResult`/`lastError` 永不写入——效果已发生而任务行显示
+     * “从未运行”。用 NonCancellable 保证已完成执行的记录不被取消打断，落库之后
+     * 再让取消照常传播。
+     *
+     * 这是扩展包任务运行状态的唯一写入点（批次回调不再重复写）；传入的 [task]
+     * 是执行前读到的任务行，[AutoTask.updateRunState] 只对仍是同一版本的行生效。
      */
     private suspend fun persistCompletedRunState(
         task: AutoTaskRule,
@@ -123,7 +166,12 @@ object PackTaskRunner {
         lastError: String?,
         log: String,
     ) = withContext(NonCancellable) {
-        AutoTask.updateRunState(task.id, finishedAt, resultText, lastError, log)
+        val writerForTest = runStateWriterForTest
+        if (writerForTest != null) {
+            writerForTest(task, finishedAt, resultText, lastError, log)
+        } else {
+            AutoTask.updateRunState(task, finishedAt, resultText, lastError, log)
+        }
     }
 
     private suspend fun execute(identity: PackTaskIdentity): Outcome {
