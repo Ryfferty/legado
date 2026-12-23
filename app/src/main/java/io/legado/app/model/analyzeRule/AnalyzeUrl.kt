@@ -196,13 +196,37 @@ class AnalyzeUrl(
         }
     }
 
+    /**
+     * 合并初始请求头并提取内部代理选项（上游 #1509 / 41b52cc60）。
+     *
+     * 键名 trim 后大小写不敏感等于 `proxy` 的项是内部选项而非请求头：
+     * 值 trim 后作为代理配置，任何大小写/空白形态的 proxy 键都不会写入
+     * [headerMap]，代理地址因此不会作为 `Proxy` 请求头发往目标站。
+     * 多个 proxy 键 trim 后取值不一致时抛 [IllegalArgumentException]，
+     * 文案固定为 `Conflicting proxy options`，不回显取值（可能含代理凭证）；
+     * 取值全为空白视为未配置代理。传入的 map 不被修改。
+     *
+     * fork 适配：上游把 [proxy] 改为 `val` 并内联在 init 中；fork 的赋值点在
+     * 本函数内（批八代理旁载要求 [proxy] 保持 `private var`，由
+     * [applySourceHeaders] 的固定头与 JS 求值两个分支汇入此处），故只改本函数。
+     */
     private fun applyHeaderOverrides(headers: Map<String, String>?) {
         headers ?: return
-        headerMap.putAll(headers)
-        if (headers.containsKey("proxy")) {
-            proxy = headers["proxy"]
-            headerMap.remove("proxy")
+        var proxyOption: String? = null
+        headers.forEach { (name, value) ->
+            if (name.trim().equals("proxy", ignoreCase = true)) {
+                // 声明类型为非空 String，但 getHeaderMap() 经 Gson 解析，
+                // 书源写成 {"proxy": null} 时仍可能放入 null 值。
+                val option = value.orEmpty().trim()
+                require(proxyOption == null || proxyOption == option) {
+                    "Conflicting proxy options"
+                }
+                proxyOption = option
+            } else {
+                headerMap[name] = value
+            }
         }
+        proxy = proxyOption?.takeIf { it.isNotEmpty() }
     }
 
     /**
