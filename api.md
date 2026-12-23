@@ -4,15 +4,19 @@
 
 您需要先在设置中启用"Web 服务"。
 
-> Web 服务默认监听手机网络接口，多数接口不提供身份认证，请仅在可信局域网中启用，使用后及时关闭。“访问令牌保护”默认开启，保护书源写入、搜索、调试、HTTP 日志和 MCP 接口；关闭后这些接口均可不带令牌访问，仅应在可信网络中使用。
+> Web 服务默认监听手机网络接口，多数接口不提供身份认证，请仅在可信局域网中启用，使用后及时关闭。“访问令牌保护”默认开启，保护书源写入、搜索、调试、HTTP 日志和 MCP 接口；关闭后这些接口均可不带令牌访问，仅应在可信网络中使用。例外：`GET /backup`、恢复接口（`POST /restoreBackup`、`POST /restoreBackupFromUrl`）、4 条危险删除接口（`POST /deleteBook`、`POST /deleteBookSources`、`POST /deleteRssSources`、`POST /deleteReplaceRule`）以及覆盖式导入（`POST /saveBookSources?mode=replace`）无论该开关是否开启，都必须先配置并携带正确的 `X-Legado-Token`，并且还需要开启「危险操作开关」（默认开启，见下文「危险操作开关与严格令牌」）。
+
+本 fork 的访问令牌由用户自行配置：在“我的 → 其它设置 → Web 与 MCP 访问令牌”中填写，Web 与 MCP 共用同一个令牌。令牌是固定值——覆盖安装、冷重启后保持不变，应用不会自动生成令牌，也不会在每次服务启动时更换令牌，更不会写入外部文件；它只保存在应用私有存储中，不随备份导出，恢复备份或更换设备后需要重新配置。开启「访问令牌保护」但令牌为空时，MCP 服务拒绝启动并提示先配置令牌；Web 服务仍可启动，但受保护接口会返回“Web 书源访问令牌未配置或不正确”。
 
 保护开启时，旧 JSON 书源写入接口也必须通过 `X-Legado-Token` 提供令牌。搜索和调试 WebSocket 在 Upgrade 握手时使用 `Sec-WebSocket-Protocol: legado, legado.token.<令牌 UTF-8 字节的 base64url，无填充>`；固定协议必须位于第一项，服务端会在读取任何 WebSocket 帧前完成验证。浏览器同源状态不作为身份凭据；Web 页面中的令牌只保存在当前浏览器标签页会话中，关闭标签页或切换服务地址后需要重新输入。关闭访问令牌保护时，WebSocket 只需使用固定协议 `legado`。
 
 ## 使用
 
+所有 POST 请求体都有上限：普通 JSON 接口 32MB，`/addLocalBook` 512MB，`/saveJsSource` 1MiB，`/restoreBackup` 512MB。带请求体时必须提供 `Content-Length`，不支持 `Transfer-Encoding`；超限、`Content-Length` 非法，或带了请求体却缺少长度都会被直接拒绝并关闭连接。`/packs/` 扩展包接口在通用 POST 路径之前分派，沿用扩展包自身的请求体边界。
+
 ### Web
 
-以下说明假设您的操作在本机进行。本 fork 的 Web 服务默认端口为 **1122**（`AppConfig.webPort`），MCP 服务默认端口为 **1236**；下面请求示例沿用的 **1234** 是上游历史示例端口，实际请替换为应用设置中的端口。  
+以下说明假设您的操作在本机进行。本 fork 的 Web 服务默认端口为 **1122**（`AppConfig.webPort`），MCP 服务默认端口为 **1236**；WebSocket 监听 Web 端口 + 1（默认 **1123**）。端口可在“我的 → 其它设置”中修改（“Web 端口”/“MCP 端口”），请按实际设置替换。  
 如果您要从远程计算机访问[阅读]()，请将`127.0.0.1`替换成手机IP。
 
 #### 插入单个书源
@@ -21,7 +25,7 @@
 格式参考[这个文件](/app/src/main/java/io/legado/app/data/entities/BookSource.kt)
 
 ```
-URL = http://127.0.0.1:1234/saveBookSource
+URL = http://127.0.0.1:1122/saveBookSource
 Method = POST
 ```
 
@@ -29,14 +33,14 @@ Method = POST
 
 请求 BODY 为纯 JavaScript 书源脚本文本，`Content-Type` 使用 `text/plain; charset=utf-8`，最大 1 MiB，并且必须提供正确的 `Content-Length`。HTTP 层会去除脚本文本首尾空白，应用随后复用编辑器的提取、校验和保存逻辑；等待其他保存和解析脚本各自最多 30 秒。
 
-访问令牌保护开启时，请先在“设置 > 其他设置 > Web 与 MCP 访问令牌”中配置令牌，并通过 `X-Legado-Token` 请求头提供完全相同的值。令牌验证会在读取请求体之前完成。令牌不会进入应用备份，恢复或更换设备后需要重新配置。关闭保护后可省略令牌；使用明文 HTTP 时仍只能在可信网络中使用。
+访问令牌保护开启时，请先在“我的 → 其它设置 → Web 与 MCP 访问令牌”中配置令牌，并通过 `X-Legado-Token` 请求头提供完全相同的值。令牌是固定值（覆盖安装、重启后保持不变，应用不会自动生成或更换令牌），验证会在读取请求体之前完成。令牌不会进入应用备份，恢复或更换设备后需要重新配置。关闭保护后可省略令牌；使用明文 HTTP 时仍只能在可信网络中使用。
 
 覆盖已有书源时会保留启用状态、发现开关、排序、权重、响应时间，以及脚本未声明时的原分组。书源有实质变化时会更新时间并回写脚本中的 `lastUpdateTime`；内容未变化时保留原时间。
 
 接口按脚本声明的 `bookSourceUrl` 新建或覆盖。编辑已有脚本时可通过 `openedSourceUrl` 查询参数传入原书源 URL，以获得与应用内编辑器一致的改名和冲突检查语义。
 
 ```
-URL = http://127.0.0.1:1234/saveJsSource?openedSourceUrl=原书源URL（可选）
+URL = http://127.0.0.1:1122/saveJsSource?openedSourceUrl=原书源URL（可选）
 Method = POST
 Content-Type = text/plain; charset=utf-8
 X-Legado-Token = 设置中配置的令牌（访问令牌保护开启时）
@@ -44,28 +48,40 @@ X-Legado-Token = 设置中配置的令牌（访问令牌保护开启时）
 
 #### 插入多个书源or订阅源
 
-请求BODY内容为`JSON`字符串，  
-格式参考[这个文件](/app/src/main/java/io/legado/app/data/entities/BookSource.kt)，**为数组格式**。
+请求 BODY 内容为 `JSON` 字符串（原始 JSON 请求体，如 `Content-Type: application/json`），
+格式参考[这个文件](/app/src/main/java/io/legado/app/data/entities/BookSource.kt)，**为数组格式**。名称或 URL 为空的条目会被忽略；如果没有任何合法条目，接口直接返回错误。`postData` 只从请求体读取，不接受 query/表单参数回退。
+
+`mode=merge`（默认）逐条按 `bookSourceUrl` 写入或覆盖；`mode=replace` 会先清空现有书源再导入，属于危险操作：无论「访问令牌保护」是否开启，都必须携带正确的 `X-Legado-Token`，并且「危险操作开关」需要保持开启（默认开启）。`mode` 请通过 query 传入（如 `?mode=replace`）；服务端读取的参数映射也识别表单参数中的 `mode`，同时出现时以 query 为准。`mode` 忽略大小写和首尾空白，只有显式 `replace` 才触发覆盖式导入（其他值按 merge 处理）。该接口请求体上限 32MB，且不支持 `Transfer-Encoding`。
+
+合并导入（默认，不带 `mode` 即为 merge）：
 
 ```
-URL = http://127.0.0.1:1234/saveBookSources
-URL = http://127.0.0.1:1234/saveRssSources
+URL = http://127.0.0.1:1122/saveBookSources
+URL = http://127.0.0.1:1122/saveRssSources
 Method = POST
+```
+
+覆盖式导入（仅 `/saveBookSources` 支持 `mode=replace`）：清空旧书源与写入新书源在同一个数据库事务内完成，随后清理旧书源的源配置与源变量；接口返回成功导入的书源数组。
+
+```
+URL = http://127.0.0.1:1122/saveBookSources?mode=replace
+Method = POST
+Headers = X-Legado-Token: <令牌>
 ```
 
 #### 获取书源
 
 ```
-URL = http://127.0.0.1:1234/getBookSource?url=xxx
-URL = http://127.0.0.1:1234/getRssSource?url=xxx
+URL = http://127.0.0.1:1122/getBookSource?url=xxx
+URL = http://127.0.0.1:1122/getRssSource?url=xxx
 Method = GET
 ``` 
 
 #### 获取所有书源or订阅源
 
 ```
-URL = http://127.0.0.1:1234/getBookSources
-URL = http://127.0.0.1:1234/getRssSources
+URL = http://127.0.0.1:1122/getBookSources
+URL = http://127.0.0.1:1122/getRssSources
 Method = GET
 ```
 
@@ -74,10 +90,13 @@ Method = GET
 请求BODY内容为`JSON`字符串，  
 格式参考[这个文件](/app/src/main/java/io/legado/app/data/entities/BookSource.kt)，**为数组格式**。
 
-```
-URL = http://127.0.0.1:1234/deleteBookSources
-URL = http://127.0.0.1:1234/deleteRssSources
+`/deleteBookSources`、`/deleteRssSources` 属于危险删除接口：无论「访问令牌保护」是否开启，都必须先配置并携带正确的 `X-Legado-Token`，且「危险操作开关」必须开启（默认开启；关闭后直接拒绝）。
+
+```text
+URL = http://127.0.0.1:1122/deleteBookSources
+URL = http://127.0.0.1:1122/deleteRssSources
 Method = POST
+Headers = X-Legado-Token: <令牌>
 ```
 
 #### 调试源
@@ -85,8 +104,8 @@ Method = POST
 key为书源搜索关键词，tag为源链接
 
 ```
-URL = ws://127.0.0.1:1235/bookSourceDebug
-URL = ws://127.0.0.1:1235/rssSourceDebug
+URL = ws://127.0.0.1:1123/bookSourceDebug
+URL = ws://127.0.0.1:1123/rssSourceDebug
 Message = { key: [String], tag: [String] }
 ```
 
@@ -97,8 +116,8 @@ HTTP 日志仅在设置中启用“记录 HTTP 日志”后写入内存，最多
 两个接口都要求通过 `X-Legado-Token` 提供访问令牌；关闭保护后也只应在可信局域网中使用。
 
 ```text
-URL = http://127.0.0.1:1234/getHttpLogs?limit=50
-URL = http://127.0.0.1:1234/getHttpLog?id=1
+URL = http://127.0.0.1:1122/getHttpLogs?limit=50
+URL = http://127.0.0.1:1122/getHttpLog?id=1
 Method = GET
 X-Legado-Token = 设置中配置的令牌（访问令牌保护开启时）
 ```
@@ -107,8 +126,8 @@ X-Legado-Token = 设置中配置的令牌（访问令牌保护开启时）
 
 #### MCP 服务
 
-应用可直接提供 Streamable HTTP MCP 服务，默认端口为 `1236`，端点为 `/mcp`（Web 服务默认端口为 `1122`，两者相互独立；旧文档/示例中的 `1234` 为历史端口示例）。服务与 Web 服务相互独立，
-并复用“Web 与 MCP 访问令牌”。访问令牌保护开启时，启动前必须先配置非空令牌，所有 MCP 请求都必须携带 `X-Legado-Token`，缺失或错误时在 JSON-RPC 解析与任何工具派发前返回 HTTP 401；关闭保护后 MCP 可在未配置令牌时启动，请求也可省略该请求头。
+应用可直接提供 Streamable HTTP MCP 服务，默认端口为 `1236`，端点为 `/mcp`（Web 服务默认端口为 `1122`，两者相互独立）。服务与 Web 服务相互独立，
+并复用“Web 与 MCP 访问令牌”。令牌是用户配置的固定值：覆盖安装、冷重启后保持不变，应用不会自动生成令牌，也不会在每次服务启动时更换令牌，更不会写入外部文件。访问令牌保护开启时，启动前必须先配置非空令牌，所有 MCP 请求都必须携带 `X-Legado-Token`，缺失或错误时在 JSON-RPC 解析与任何工具派发前返回 HTTP 401；关闭保护后 MCP 可在未配置令牌时启动，请求也可省略该请求头。
 无论是否开启令牌保护，服务都保留 SDK 的 Host 和 Origin 校验，只允许本机地址与设备当前局域网地址（不合法返回 HTTP 403）。服务只应在可信局域网中使用。
 端点面向可设置自定义请求头的本地或桌面客户端，不提供浏览器跨域 CORS 预检。
 
@@ -125,7 +144,7 @@ X-Legado-Token = 设置中配置的令牌（访问令牌保护开启时）
 
 服务按需运行：启动后若连续 30 分钟没有新的 MCP 请求且没有正在处理的请求，会自动停止，
 效果与手动关闭一致；之后需要重新打开“MCP 服务”开关才能再次连接。空闲时间可在
-“设置 > 其他设置 > MCP 空闲自动停止”中调整，设为 0 表示常驻、不自动停止。
+“我的 → 其它设置 → MCP 空闲自动停止”中调整，设为 0 表示常驻、不自动停止。
 请求处理期间（包括 `debug_source`、`eval_js`、`check_source` 等长任务）不会触发自动停止；
 GET 事件流连接只刷新活动时间，不计为正在处理的请求，保持打开也不会阻止空闲停止；
 未通过 `X-Legado-Token` 校验的请求也不会延长空闲时间。应用不会在系统开机时自动启动 MCP 服务。
@@ -214,13 +233,13 @@ GET 事件流连接只刷新活动时间，不计为正在处理的请求，保�
 本地书章节只有在已有缓存文件时才可读取（EPUB 在应用内阅读时会自动物化缓存），工具不会主动生成缓存。
 这 4 个工具是单次本地查询，不发送进度通知；它们只在 MCP 服务启动后随服务注册，未启动时不暴露。
 
-服务还会将应用内置 Markdown 帮助文档作为只读 resources 暴露，URI 格式为 `legado://help/<文件名>`，
-例如 `legado://help/jsHelp` 和 `legado://help/ruleHelp`。客户端可先列出 resources，再按 URI 读取；
-返回内容使用 UTF-8 和 `text/markdown`，不会修改应用状态。
+服务还会将应用内置 Markdown 帮助文档（`app/src/main/assets/web/help/md/*.md`，包括 `mcpHelp.md`）作为只读 resources 暴露，URI 格式为 `legado://help/<文件名>`，
+例如 `legado://help/appHelp`、`legado://help/mcpHelp`、`legado://help/jsHelp` 和 `legado://help/ruleHelp`。客户端可先列出 resources，再按 URI 读取；
+返回内容使用 UTF-8 和 `text/markdown`，不会修改应用状态。`legado://help/mcpHelp` 是当前 MCP 工具分组与权限边界的帮助文档。
 
 MCP 不新增 WebSocket 通道：该端点本身是 Streamable HTTP，进度与日志通知经 SDK 的 SSE 事件流下发；
 另开 WS 会形成第二套握手鉴权面，并绕开现有的 Host/Origin 校验。上文
-`ws://127.0.0.1:1235/bookSourceDebug` 等 WebSocket 属于 Web 服务（监听 Web 端口 + 1；Web 默认 1122 时为 1123，示例 1235 对应历史 Web 端口 1234），
+`ws://127.0.0.1:1123/bookSourceDebug` 等 WebSocket 属于 Web 服务（监听 Web 端口 + 1，默认 1123），
 与 MCP 端口（默认 `1236`）、`/mcp` 路径和 `X-Legado-Token` 鉴权相互独立，不承载 MCP 通知。
 客户端需要保持 GET SSE 事件流才能实时收到 `notifications/progress`；事件流不可用时以工具结果为准。
 批九新增的事件订阅（`subscribe_app_events` / `unsubscribe_app_events` / `get_app_events`）复用同一 SSE 事件流，
@@ -230,7 +249,7 @@ MCP 不新增 WebSocket 通道：该端点本身是 Streamable HTTP，进度与�
 #### 获取替换规则
 
 ```
-URL = http://127.0.0.1:1234/getReplaceRules
+URL = http://127.0.0.1:1122/getReplaceRules
 Method = GET
 ```
 
@@ -241,15 +260,18 @@ Method = GET
 
 ##### 删除
 
+`/deleteReplaceRule` 属于危险删除接口：无论「访问令牌保护」是否开启，都必须携带正确的 `X-Legado-Token`，且「危险操作开关」必须开启（默认开启；关闭后直接拒绝）。
+
 ```
-URL = http://127.0.0.1:1234/deleteReplaceRule
+URL = http://127.0.0.1:1122/deleteReplaceRule
 Method = POST
+Headers = X-Legado-Token: <令牌>
 Body = [ReplaceRule]
 ```
 ##### 插入
 
 ```
-URL = http://127.0.0.1:1234/saveReplaceRule
+URL = http://127.0.0.1:1122/saveReplaceRule
 Method = POST
 Body = [ReplaceRule]
 ```
@@ -259,7 +281,7 @@ Body = [ReplaceRule]
 返回测试文本text替换结果
 
 ```
-URL = http://127.0.0.1:1234/testReplaceRule
+URL = http://127.0.0.1:1122/testReplaceRule
 Method = POST
 Body = { rule: [ReplaceRule], text: [String] }
 ```
@@ -269,9 +291,23 @@ Body = { rule: [ReplaceRule], text: [String] }
 若想获取对应的书籍的目录正文 请先**插入书籍**以启用缓存，如果试读后决定不添加到书籍，请**删除书籍**
 
 ```
-URL = ws://127.0.0.1:1235/searchBook
+URL = ws://127.0.0.1:1123/searchBook
 Message = { key: [String] }
 ```
+
+#### 搜索在线书籍（HTTP）
+
+与上面的 WebSocket 搜索使用同一套引擎，区别是同步等待结果（超时返回最近一次完整结果），适合脚本或 AI 调用。访问令牌保护开启时必须携带 `X-Legado-Token`（与既有搜索/书源写入同一保护规则，不会扩大到既有只读接口）；关闭保护后可在可信局域网内直接访问。
+
+```
+URL = http://127.0.0.1:1122/searchBook?key=剑来&limit=100&timeoutSec=40&threadCount=6
+Method = GET
+Headers = X-Legado-Token: <令牌>
+```
+
+参数：`key` 必填（为空直接报错）；`limit` 默认 100（范围 1–500）；`timeoutSec` 默认 40（范围 10–120）；`threadCount` 默认 6（范围 1–16）。只搜索已启用且位于当前搜索范围内的书源。
+
+返回 `{key,total,returned,timedOut,books}`，`books` 为 `SearchBook` 数组，可直接作为 `saveBook` 的输入。超时会把 `timedOut` 置为 `true` 并返回最近一次完整结果；尚无任何结果且搜索出错时返回错误信息。
 
 #### 插入书籍
 
@@ -279,21 +315,27 @@ Message = { key: [String] }
 格式参考[这个文件](/app/src/main/java/io/legado/app/data/entities/Book.kt)。
 
 ```
-URL = http://127.0.0.1:1234/saveBook
+URL = http://127.0.0.1:1122/saveBook
 Method = POST
 ```
 
 #### 删除书籍
 
-```
-URL = http://127.0.0.1:1234/deleteBook
+`/deleteBook` 属于危险删除接口：无论「访问令牌保护」是否开启，都必须携带正确的 `X-Legado-Token`，且「危险操作开关」必须开启（默认开启；关闭后直接拒绝）。
+
+```text
+URL = http://127.0.0.1:1122/deleteBook
 Method = POST
+Headers = X-Legado-Token: <令牌>
+Body = Book JSON（格式参考 Book.kt）
 ```
+
+Web 页面删除书籍（含搜索试读后选择“不加入”）时也会按同样规则索取令牌：取消令牌输入或关闭弹窗会保留书籍并留在当前页面；删除失败时弹窗会显示原因，可选择“重试移除”或“保留现状并退出”，选择“保留现状并退出”后才会离开页面。
 
 #### 获取所有书籍
 
 ```
-URL = http://127.0.0.1:1234/getBookshelf
+URL = http://127.0.0.1:1122/getBookshelf
 Method = GET
 ```
 
@@ -302,7 +344,7 @@ Method = GET
 #### 获取书籍章节列表
 
 ```
-URL = http://127.0.0.1:1234/getChapterList?url=xxx
+URL = http://127.0.0.1:1122/getChapterList?url=xxx
 Method = GET
 ```
 
@@ -311,7 +353,7 @@ Method = GET
 #### 获取书籍内容
 
 ```
-URL = http://127.0.0.1:1234/getBookContent?url=xxx&index=1
+URL = http://127.0.0.1:1122/getBookContent?url=xxx&index=1
 Method = GET
 ```
 
@@ -320,14 +362,14 @@ Method = GET
 #### 获取封面
 
 ```
-URL = http://127.0.0.1:1234/cover?path=xxxxx
+URL = http://127.0.0.1:1122/cover?path=xxxxx
 Method = GET
 ```
 
 #### 获取正文图片
 
 ```
-URL = http://127.0.0.1:1234/image?url=${bookUrl}&path=${picUrl}&width=${width}
+URL = http://127.0.0.1:1122/image?url=${bookUrl}&path=${picUrl}&width=${width}
 Method = GET
 ```
 
@@ -337,15 +379,92 @@ Method = GET
 格式参考[这个文件](/app/src/main/java/io/legado/app/data/entities/BookProgress.kt)。
 
 ```
-URL = http://127.0.0.1:1234/saveBookProgress
+URL = http://127.0.0.1:1122/saveBookProgress
 Method = POST
 ```
+
+#### 典型流程
+
+**搜书并加入书架**
+
+1. `GET /searchBook?key=关键词&limit=20`，从 `data.books` 取一本书
+2. `POST /saveBook`，`postData` 传该书的 JSON
+
+**备份与恢复**
+
+1. `GET /backup` 下载 zip
+2. `POST /restoreBackup?restart=1&mode=lan`（body 为 zip）
+
+#### 接口清单 `/llms.txt`
+
+`GET /llms.txt` 不需要访问令牌，返回由应用内路由表实时生成的纯文本接口说明（UTF-8，`text/plain; charset=utf-8`，`Cache-Control: no-store`），可直接交给 AI 或脚本解析。内容包括：
+
+- 当前 Web 端口（默认 `1122`）、MCP 端口（默认 `1236`）与 `/mcp` 地址；
+- 令牌的配置位置与固定值说明、当前「访问令牌保护」的开关状态（不包含令牌值）；
+- 请求约定、各接口请求体上限与 `[token]` / `[token*]` / `[dangerous]` / `[危险开关]` 标记；
+- 50 个宿主静态 MCP 工具的分组与工具名、已安装扩展包声明的动态工具（只读注册表快照，不执行包代码），以及当前空闲自动停止设置；
+- 全部 GET/POST 路由的方法、路径、参数与说明。
+
+```
+URL = http://127.0.0.1:1122/llms.txt
+Method = GET
+```
+
+#### 备份与恢复
+
+`GET /backup` 生成并下载备份 zip（`application/zip`，带 `Content-Disposition` 文件名）。它使用与“局域网发送”相同的内容与语义（按当前备份内容选项导出）：不包含已保存的 Cookie、登录信息、源/书籍变量、WebDAV/远程服务器设置、直链上传设置、缓存、字体和本地书原文件；扩展包目录、MCP 权限数据、访问令牌以及「访问令牌保护」「危险操作开关」等本机私有设置也不在导出或恢复范围内。临时导出目录在响应发送完毕后立即删除。
+
+`GET /backup` 受严格令牌与危险操作开关保护：无论「访问令牌保护」是否开启，都必须携带正确的 `X-Legado-Token`，且「危险操作开关」需要开启（默认开启）。
+
+```text
+URL = http://127.0.0.1:1122/backup
+Method = GET
+Headers = X-Legado-Token: <令牌>
+```
+
+恢复有两种投递方式。两者同样必须携带正确的 `X-Legado-Token`（不受「访问令牌保护」开关影响）并开启「危险操作开关」，单次上传/下载上限 512 MB：
+
+```text
+# 直接上传 zip（restart/mode 是 query 参数，body 是原始 zip）
+URL = http://127.0.0.1:1122/restoreBackup?restart=1&mode=lan
+Method = POST
+Headers = X-Legado-Token: <令牌>
+Content-Type = application/octet-stream
+Body = zip 二进制
+
+# 让设备自行下载（JSON 请求体；也接受 postData=<JSON> 形式的原始请求体）
+URL = http://127.0.0.1:1122/restoreBackupFromUrl
+Method = POST
+Headers = X-Legado-Token: <令牌>
+Content-Type = application/json
+Body = {"url":"http://nas/backup.zip","restart":false,"mode":"lan"}
+```
+
+- `mode`：`lan`（默认，与 `GET /backup` 的产出一致）或 `full`（应用内“备份”生成的完整备份，包含 Cookie/服务器配置等，可能需要先设置备份密码）；未知取值直接报错。**`GET /backup` 下载的 zip 应使用默认的 `mode=lan` 恢复**；对局域网备份使用 `mode=full` 会按完整备份语义恢复，书籍变量等可能被覆盖为空。
+- `POST /restoreBackupFromUrl` 的 `url` 必填且只接受 `http`/`https`；下载连接超时 15 秒、读取超时 60 秒、跟随重定向，总大小超过 512MB 会中止；临时文件在请求结束后删除。
+- 恢复顺序固定：先校验压缩包（zip 结构、条目数上限 50000、解压后总大小上限 2GB、路径穿越防护）并检查剩余空间，校验不通过不触碰现有数据；再自动生成一份恢复前备份（保留最近 3 份，位于 `files/web_restore/pre/`；`mode=full` 时优先完整备份，缺少备份密码等导致完整备份失败时回退为局域网语义，响应中的 `preRestoreMode` 会标明），生成失败则取消恢复；最后才与应用内恢复共用同一把锁和同一套恢复逻辑执行恢复。校验、空间检查或恢复前备份失败时直接返回错误，不执行恢复；恢复执行过程中出错会返回错误，恢复前备份仍保留在 `files/web_restore/pre/` 并会在错误信息中给出路径。
+- 恢复会覆盖书源、书架、阅读进度、阅读设置等数据；`mode=lan` 不恢复 Cookie、服务器设置、源/书籍变量等。访问令牌、访问令牌保护、危险操作开关、扩展包目录与 MCP 权限数据不会被恢复覆盖。
+- `restart`：`POST /restoreBackup` 的 query 传 `1` 或 `true`（不区分大小写），或 `POST /restoreBackupFromUrl` 的 JSON 中 `"restart":true`，恢复成功后会尽力重启应用；只有应用在前台且 MCP 服务未运行才会调度（延迟约 3 秒）。应用在后台时返回 `restartScheduled:false`、`restartSkipped:"app_in_background"`；MCP 服务正在运行时 fork 不会结束进程，返回 `restartSkipped:"mcp_service_running"`，需要调用方自行重启。
+- 成功响应 `data` 形如 `{restored:true,needRestart:true,restartScheduled:<bool>,mode:"lan"|"full",preRestoreMode:"lan"|"full"|"lan_fallback",preRestoreBackupDir:"..."}`；请求重启但被跳过时另含 `restartSkipped`。
+
+#### 危险操作开关与严格令牌
+
+「我的 → 其它设置 → 危险操作开关」（`AppConfig.webDangerousOps`）在本 fork **默认开启**，可在设置中关闭。关闭时以下接口直接拒绝（不执行任何修改）：
+
+- `GET /backup`（导出备份）
+- `POST /restoreBackup`、`POST /restoreBackupFromUrl`
+- `POST /deleteBook`、`POST /deleteBookSources`、`POST /deleteRssSources`、`POST /deleteReplaceRule`
+- `POST /saveBookSources?mode=replace`（覆盖式导入）
+
+以上接口无论「访问令牌保护」是否开启，都必须先配置并携带正确的 `X-Legado-Token`；未配置令牌时这些接口不可用。拒绝时返回的 `errorMsg` 会说明是令牌问题还是危险操作开关未开启（例如“危险操作必须携带正确的访问令牌（不受访问令牌保护开关影响）”“危险操作开关未开启（设置 → 其它设置 → 危险操作开关）”）。「危险操作开关」和「访问令牌保护」都是本机私有设置，不随备份导出或恢复。
+
+保护范围不会因此扩大到其他接口：既有只读接口（如 `/getBookshelf`、`/getBookSources`、`/getChapterList` 等）和普通写接口（如 `/saveBook`、`/saveRssSource` 等）保持原有规则，仅受「访问令牌保护」开关控制，不需要危险操作开关。
 
 ### [Content Provider](/app/src/main/java/io/legado/app/api/ReaderProvider.kt)
 
 
-* 需声明`io.legado.READ_WRITE`权限
-* `providerHost`为`包名.readerProvider`, 如`io.legado.app.release.readerProvider`,不同包的地址不同,防止冲突安装失败
+* 本 fork 的 applicationId 为 `io.legado.ryz`；`providerHost` 为 `<应用包名>.readerProvider`（Manifest 中 `android:authorities="${applicationId}.readerProvider"`），即 `io.legado.ryz.readerProvider`，不同安装包（改包名构建）的地址随包名变化
+* Manifest 中该 Provider 为 `android:exported="true"`，未声明自定义读写权限
 * 以下出现的`providerHost`请自行替换
 
 #### 插入单个书源or订阅源

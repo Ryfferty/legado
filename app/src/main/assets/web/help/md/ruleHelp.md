@@ -215,7 +215,8 @@ infoMap.save();
 * 请求头,支持http代理,socks4 socks5代理设置
 > 注意请求头的key是区分大小写的  
 > 正确格式 User-Agent Referer  
-> 错误格式 user-agent referer
+> 错误格式 user-agent referer  
+> 例外：作为内部代理选项的 `proxy` 键不区分大小写，键名和取值都会去掉首尾空白（`proxy`、`Proxy`、`" PROXY "` 均可）；它不会作为请求头发送给目标站
 ```
 socks5代理
 { "proxy":"socks5://127.0.0.1:1080" }
@@ -228,6 +229,8 @@ http代理
 支持标准http代理服务器验证格式
 { "proxy":"http://用户名:密码@127.0.0.1:1080" }
 注意: socks4代理不支持账号密码验证，无效代理配置会直接返回错误，不会绕过代理直连
+注意: 书源请求头（含 header JS 求值结果）中可以出现多个只有大小写/空白差异的 proxy 键，它们 trim 后的取值必须一致，否则直接报错 `Conflicting proxy options`（错误不会回显取值）；取值全为空白视为未配置代理
+注意: `proxy` 只作用于当前链接发起的请求（包括该次请求的重定向），不会修改应用的全局网络设置
 注意:这些请求头是无意义的,会被忽略掉
 ```
 
@@ -247,7 +250,7 @@ https://www.baidu.com,{"bodyJs":"if(result)'这里的文本作为访问返回的
 https://dns.google,{"dnsIp":"8.8.8.8"}
 ```
 `dnsIp`支持使用英文逗号分隔多个IPv4或IPv6地址，仅作用于当前链接的目标域名，不会覆盖重定向或CDN域名。
-`dnsIp`不能与`proxy`同时使用，组合配置会直接返回错误。
+`dnsIp`写在 url 参数（JSON）中，`proxy` 写在书源请求头中；两者不能同时使用，组合配置会直接返回错误（`dnsIp cannot be used together with a proxy`）。
 
 * url添加timeout和followRedirects参数，设置读取超时（毫秒）和是否跟随重定向,例
 ```
