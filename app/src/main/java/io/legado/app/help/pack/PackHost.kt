@@ -4,12 +4,22 @@ import android.os.Build
 import android.system.Os
 import android.system.OsConstants
 import io.legado.app.BuildConfig
+import io.legado.app.help.config.AppConfig
 import io.legado.pack.api.ComponentKind
+import io.legado.pack.api.DiagnosticEvent
 import io.legado.pack.api.NativeAbi
 import io.legado.pack.api.NativeLoadMode
+import io.legado.pack.api.NativeLoadModeReader
+import io.legado.pack.api.NativeLoadModeSnapshot
+import io.legado.pack.api.NativeLoadPolicy
+import io.legado.pack.api.NativePendingRestart
+import io.legado.pack.api.NativeLoadPolicySource
 import io.legado.pack.api.PackDiagnostic
+import io.legado.pack.api.PackDiagnosticListener
 import io.legado.pack.api.PackDiagnosticsReader
 import io.legado.pack.api.PackErrorCode
+import io.legado.pack.api.PackEventReader
+import io.legado.pack.api.PackEventTap
 import io.legado.pack.api.PackException
 import io.legado.pack.api.PackGrant
 import io.legado.pack.api.PackHostEnvironment
@@ -18,7 +28,10 @@ import io.legado.pack.api.PackId
 import io.legado.pack.api.PackInfo
 import io.legado.pack.api.PackLibVersion
 import io.legado.pack.api.PackManager
+import io.legado.pack.api.PackManifest
+import io.legado.pack.api.PackMcpCommandAuthority
 import io.legado.pack.api.PackMetricsReader
+import io.legado.pack.api.PackRef
 import io.legado.pack.api.PackMetricsSnapshot
 import io.legado.pack.api.PackPlatform
 import io.legado.pack.api.PackResourceLimits
@@ -30,6 +43,7 @@ import io.legado.pack.api.PackRuntimeProvider
 import io.legado.pack.api.PackStorageLayout
 import io.legado.pack.api.PackWorkerCpuClock
 import io.legado.pack.api.PackHostRuntimeMetricsSource
+import io.legado.pack.api.PackLoadCounts
 import io.legado.pack.api.SelfTestReport
 import io.legado.pack.api.ToolSpec
 import io.legado.pack.api.UninstallReport
@@ -62,12 +76,18 @@ object PackHost {
     private var testManager: PackManager? = null
     private var testRegistry: PackRegistry? = null
     private var testToolPermissions: PackToolPermissionStore? = null
+    private var testCommandGrants: PackCommandGrantStore? = null
+
+    /** F2-02 测试缝：非 null 时 [currentNativeLoadPolicy] 每次现取该源的值。 */
+    @Volatile
+    private var testNativeLoadPolicySource: (() -> NativeLoadPolicy)? = null
 
     private var environmentInstance: PackHostEnvironment? = null
     private var registryInstance: PackRegistry? = null
     private var uiRegistryInstance: PackUiRegistry? = null
     private var managerInstance: PackManager? = null
     private var permissionsInstance: PackToolPermissionStore? = null
+    private var commandGrantsInstance: PackCommandGrantStore? = null
 
     /**
      * Crash-path witness of the resolved packs root, published outside the
@@ -105,6 +125,19 @@ object PackHost {
             // 提交的导入/启停/卸载报告失败；错误写入宿主日志待诊断。
             io.legado.app.constant.AppLog.put("扩展包生命周期调度通知失败", error)
         }
+    }
+
+    /**
+     * 批九 O4（W3-I）pack 实时诊断事件 tap 的登记表：有序、按登记身份摘除，
+     * 受 [lock] 保护。每个登记记住自己当前挂在哪个 manager 的 [PackEventTap]
+     * 上（尚未挂上时为 null）。为空即“无人在听”，包执行路径不做任何额外工作。
+     */
+    private val packEventTaps = ArrayList<PackEventTapRegistration>()
+
+    /** One registered pack event listener and the manager tap it is attached to. */
+    private class PackEventTapRegistration(val listener: PackDiagnosticListener) {
+        /** The tap this listener is attached to right now; null while only registered. */
+        var attachedTo: PackEventTap? = null
     }
 
     val limits: PackResourceLimits by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -170,7 +203,13 @@ object PackHost {
                     },
                 ),
                 permissions = toolPermissions,
-            ).also { managerInstance = it }
+                commandGrants = commandGrants,
+            ).also { resolved ->
+                managerInstance = resolved
+                // 批九 O4（W3-I）：manager 构造出来之前登记的 pack 事件监听
+                // 现在自动挂上（仍在本监视器内，登记与挂接对订阅方原子可见）。
+                attachRegisteredPackEventTapsLocked(resolved as? PackEventTap)
+            }
         }
 
     /**
@@ -247,19 +286,179 @@ object PackHost {
         synchronized(lock) { testManager ?: managerInstance } as? PackMetricsReader
 
     /**
+     * Read-only pack event facade over an already-resolved manager (F8/G2).
+     * Like [diagnosticsReader] it never constructs the manager; null means no
+     * manager exists in this process. The returned reader never executes
+     * package code or performs file IO under a manager lock.
+     */
+    fun eventReader(): PackEventReader? =
+        synchronized(lock) { testManager ?: managerInstance } as? PackEventReader
+
+    /**
+     * F2-02（W3-L）全局 native 加载策略的只读出口。
+     *
+     * 每次调用都现读 [AppConfig.nativeLoadMode]，不缓存任何一次读到的值；
+     * 经 [NativeLoadPolicy.parse] 严格映射。缺失或非法的历史值已由该属性
+     * 回落 `auto`，这里再防御性回落 [NativeLoadPolicy.AUTO]。
+     *
+     * 宿主环境（[AndroidPackHostEnvironment]）把它交给 manager 的加载会话
+     * 快照；构造时注入的构建默认模式（`defaultNativeLoadMode`）只作 auto 档
+     * 的回落值，不再代表全局策略。
+     */
+    fun currentNativeLoadPolicy(): NativeLoadPolicy {
+        val injected = synchronized(lock) { testNativeLoadPolicySource }
+        if (injected != null) return injected()
+        return NativeLoadPolicy.parse(AppConfig.nativeLoadMode) ?: NativeLoadPolicy.AUTO
+    }
+
+    /**
+     * D-03 只读出口（F2-02）：已解析 manager 的 native 实例模式只读门面。
+     * 与 [diagnosticsReader] 同款：不构造 manager，本进程尚无 manager 时为
+     * null；注入的普通测试 manager 未实现该门面时同样为 null。
+     */
+    fun nativeLoadModeReader(): NativeLoadModeReader? =
+        synchronized(lock) { testManager ?: managerInstance } as? NativeLoadModeReader
+
+    /**
+     * [policy] 下待处理的包，即 `set_app_setting(nativeLoadMode)` 返回的
+     * `pendingRestartPacks` 的数据源：`process_restart`＝native 驻留失败
+     * （无论有无实例）；`reloadable`＝有已加载实例且实例模式与该策略的
+     * effective 模式不一致。默认按当前策略求值。
+     *
+     * 本进程没有已解析 manager 时为空列表：没有 manager 就没有任何已加载
+     * 实例，也没有任何驻留；此方法不会为此构造 manager。
+     */
+    fun pendingNativeRestarts(
+        policy: NativeLoadPolicy = currentNativeLoadPolicy(),
+    ): List<NativePendingRestart> = nativeLoadModeReader()?.pendingNativeRestarts(policy) ?: emptyList()
+
+    /**
+     * `get_app_state.packs` 的同源只读计数（installed／enabled／loaded）。
+     * 不构造 manager、不初始化 runtime；本进程尚无已解析 manager 时为 null，
+     * 调用方应保持整体不可用，不得用元数据半值冒充。
+     */
+    fun resolvedPackCounts(): PackLoadCounts? = nativeLoadModeReader()?.packLoadCounts()
+
+    /** 测试缝：注入策略源（每次调用现取）；传 null 恢复为读取 [AppConfig]。 */
+    internal fun installNativeLoadPolicySourceForTest(source: (() -> NativeLoadPolicy)?) {
+        synchronized(lock) { testNativeLoadPolicySource = source }
+    }
+
+    /**
+     * 批九 O4（W3-I）：登记一个 pack 实时诊断事件监听，返回“按身份摘除”的
+     * 回调（可重复调用，第二次起为 no-op）。供 MCP 事件 broker 在出现含
+     * `pack` 主题的订阅时挂接，最后一个此类订阅消失时摘除。
+     *
+     * **非构造型**：只看本进程已解析的 manager（[testManager]／
+     * [managerInstance]），绝不解析、构造或初始化 manager／runtime，也不读包
+     * 文件。本进程尚无 manager、或已解析的 manager 不提供 [PackEventTap]
+     * （如普通测试替身）时只登记不挂；之后 manager 首次解析（[manager]）或
+     * 经 [installForTest] 换入提供 tap 的 manager 时自动挂上。
+     *
+     * 事件由框架的诊断环在写入之后、于记录事件的线程（包 worker 或交付结果
+     * 的调用线程）同步回调；监听必须非阻塞，其异常由框架隔离。
+     */
+    internal fun addPackEventListener(listener: PackDiagnosticListener): () -> Unit {
+        val registration = synchronized(lock) {
+            PackEventTapRegistration(listener).also {
+                packEventTaps += it
+                attachPackEventTapLocked(it, currentPackEventTapLocked())
+            }
+        }
+        return { removePackEventListener(registration) }
+    }
+
+    private fun removePackEventListener(registration: PackEventTapRegistration) {
+        synchronized(lock) {
+            // 身份已不在登记表（重复摘除）：no-op。
+            if (!packEventTaps.remove(registration)) return
+            detachPackEventTapLocked(registration)
+        }
+    }
+
+    /** 已解析 manager 的只读 tap（未实现该门面时为 null）；不构造 manager。 */
+    private fun currentPackEventTapLocked(): PackEventTap? =
+        (testManager ?: managerInstance) as? PackEventTap
+
+    private fun attachPackEventTapLocked(
+        registration: PackEventTapRegistration,
+        tap: PackEventTap?,
+    ) {
+        if (tap == null || registration.attachedTo === tap) return
+        detachPackEventTapLocked(registration)
+        val attached = runCatching { tap.addDiagnosticListener(registration.listener) }
+            .getOrDefault(false)
+        registration.attachedTo = if (attached) tap else null
+    }
+
+    private fun detachPackEventTapLocked(registration: PackEventTapRegistration) {
+        val tap = registration.attachedTo ?: return
+        registration.attachedTo = null
+        runCatching { tap.removeDiagnosticListener(registration.listener) }
+    }
+
+    private fun attachRegisteredPackEventTapsLocked(tap: PackEventTap?) {
+        if (packEventTaps.isEmpty()) return
+        packEventTaps.forEach { attachPackEventTapLocked(it, tap) }
+    }
+
+    private fun detachRegisteredPackEventTapsLocked() {
+        if (packEventTaps.isEmpty()) return
+        packEventTaps.forEach { detachPackEventTapLocked(it) }
+    }
+
+    /**
      * Host-owned write grants for pack MCP tools. Default state is empty, so
      * every manifest write tool is denied until explicitly enabled through
      * [setPackWriteToolEnabled] by the management surface.
      */
     val toolPermissions: PackToolPermissionStore
         get() = synchronized(lock) {
-            testToolPermissions ?: permissionsInstance ?: PackToolPermissionStore(
-                File(
-                    File(environment.packsRoot, ".host"),
-                    "tool-permissions.json",
-                )
-            ).also { permissionsInstance = it }
+            testToolPermissions ?: permissionsInstance ?: run {
+                val env = environment
+                val resolved = if (env is AndroidPackHostEnvironment) {
+                    env.toolPermissionStore
+                } else {
+                    PackToolPermissionStore(
+                        File(File(env.packsRoot, ".host"), "tool-permissions.json")
+                    )
+                }
+                permissionsInstance = resolved
+                resolved
+            }
         }
+
+    /**
+     * Host-owned command grants for G2 MCP commands (`packs/.host/command-grants.json`).
+     * Independent from [toolPermissions]; default empty (every command denied).
+     */
+    internal val commandGrants: PackCommandGrantStore
+        get() = synchronized(lock) {
+            testCommandGrants ?: commandGrantsInstance ?: run {
+                val env = environment
+                val resolved = if (env is AndroidPackHostEnvironment) {
+                    env.commandGrantStore
+                } else {
+                    PackCommandGrantStore(
+                        File(File(env.packsRoot, ".host"), "command-grants.json")
+                    )
+                }
+                commandGrantsInstance = resolved
+                resolved
+            }
+        }
+
+    /**
+     * Publishes immutable grant snapshots before a pack command admission.
+     * Runs outside the manager admission lock (each store uses its own lock),
+     * satisfying the fixed lock order: permission IO first, manager second.
+     */
+    internal fun prepareCommandAuthorization() {
+        val grants = commandGrants
+        val tools = toolPermissions
+        runCatching { grants.ensureLoaded() }
+        runCatching { tools.ensureLoaded() }
+    }
 
     val packsRoot: File
         get() = environment.packsRoot
@@ -349,40 +548,66 @@ object PackHost {
         return host.commitImportForReload(previewToken, grant, currentInstall)
     }
 
+    /** Preserves the original four-parameter test/install descriptor. */
     internal fun installForTest(
         environment: PackHostEnvironment,
         manager: PackManager?,
         registry: PackRegistry,
         toolPermissions: PackToolPermissionStore,
     ) {
+        installForTest(environment, manager, registry, toolPermissions, null)
+    }
+
+    internal fun installForTest(
+        environment: PackHostEnvironment,
+        manager: PackManager?,
+        registry: PackRegistry,
+        toolPermissions: PackToolPermissionStore,
+        commandGrants: PackCommandGrantStore?,
+    ) {
         synchronized(lock) {
+            // 批九 O4（W3-I）：已登记的 pack 事件监听先离开原 manager 的 tap，
+            // 再随新换入的 manager 重新挂上；新 manager 不提供 tap 时保持登记。
+            detachRegisteredPackEventTapsLocked()
             testEnvironment = environment
             testManager = manager
             testRegistry = registry
             testToolPermissions = toolPermissions
+            testCommandGrants = commandGrants
+            testNativeLoadPolicySource = null
             environmentInstance = null
             managerInstance = null
             registryInstance = null
             permissionsInstance = null
+            commandGrantsInstance = null
             crashWitnessRoot = environment.packsRoot
             // The UI registry is attached to whatever `registry` resolves to;
             // swapping the registry detaches the old sink so it cannot keep
             // receiving updates from a previous test's registry.
             uiRegistryInstance?.close()
             uiRegistryInstance = null
+            attachRegisteredPackEventTapsLocked(currentPackEventTapLocked())
         }
     }
 
     internal fun resetForTest() {
         synchronized(lock) {
+            // 批九 O4（W3-I）：回到“本进程尚未解析任何东西”的初始状态——已登记
+            // 的 pack 事件监听从原 manager 的 tap 摘除并清空登记表；仍存活的
+            // 订阅方需重新订阅（其摘除回调随后调用为 no-op）。
+            detachRegisteredPackEventTapsLocked()
+            packEventTaps.clear()
             testEnvironment = null
             testManager = null
             testRegistry = null
             testToolPermissions = null
+            testCommandGrants = null
+            testNativeLoadPolicySource = null
             environmentInstance = null
             managerInstance = null
             registryInstance = null
             permissionsInstance = null
+            commandGrantsInstance = null
             crashWitnessRoot = null
             uiRegistryInstance?.close()
             uiRegistryInstance = null
@@ -408,7 +633,50 @@ object PackHost {
 internal class HostPackManager(
     private val delegate: PackManager,
     private val permissions: PackToolPermissionStore,
-) : PackManager by delegate, PackRuntimeInvoker, PackDiagnosticsReader, PackMetricsReader {
+    private val commandGrants: PackCommandGrantStore? = null,
+) : PackManager by delegate, PackRuntimeInvoker, PackDiagnosticsReader, PackMetricsReader, PackEventReader,
+    NativeLoadModeReader, PackEventTap {
+
+    /** Preserves the original two-argument constructor descriptor. */
+    constructor(
+        delegate: PackManager,
+        permissions: PackToolPermissionStore,
+    ) : this(delegate, permissions, null)
+
+    private val eventDelegate: PackEventReader? = delegate as? PackEventReader
+
+    override fun readEvents(id: PackId?, limit: Int): List<DiagnosticEvent> =
+        eventReader().readEvents(id, limit)
+
+    override fun hasPack(id: PackId): Boolean = eventReader().hasPack(id)
+
+    private fun eventReader(): PackEventReader = eventDelegate ?: throw PackException(
+        PackDiagnostic(
+            code = PackErrorCode.INTERNAL,
+            message = "pack event reader is not available for this manager",
+        ),
+    )
+
+    /**
+     * 批九 O4（W3-I）pack 实时事件 tap：只转发给提供 [PackEventTap] 的
+     * delegate（生产为 [DefaultPackManager]）；delegate 没有该门面时如实
+     * 报告“未挂接”，不伪造成功。
+     */
+    override fun addDiagnosticListener(listener: PackDiagnosticListener): Boolean =
+        (delegate as? PackEventTap)?.addDiagnosticListener(listener) ?: false
+
+    override fun removeDiagnosticListener(listener: PackDiagnosticListener): Boolean =
+        (delegate as? PackEventTap)?.removeDiagnosticListener(listener) ?: false
+
+    /**
+     * Cooperative cancellation hook for a revoked MCP command grant. Forwards
+     * only when the delegate is the production framework manager; test
+     * doubles without active-call bookkeeping are a no-op.
+     */
+    internal fun cancelActiveMcpCommand(id: PackId, command: String) {
+        (delegate as? io.legado.pack.manager.DefaultPackManager)
+            ?.cancelActiveMcpCommand(id, command)
+    }
 
     /**
      * The production delegate is the only diagnostics provider; an injected
@@ -445,6 +713,29 @@ internal class HostPackManager(
         )
         return reader.readMetrics(id)
     }
+
+    /**
+     * F2-02 / D-03 只读出口：仅生产 delegate（[DefaultPackManager]）提供。
+     * 注入的普通测试 manager 没有该门面时显式拒绝（INTERNAL），不返回空表，
+     * 以免把“读不到”误当成“没有待处理包”。
+     */
+    private val nativeLoadDelegate: NativeLoadModeReader? = delegate as? NativeLoadModeReader
+
+    override fun nativeLoadModeSnapshots(policy: NativeLoadPolicy): List<NativeLoadModeSnapshot> =
+        nativeLoadReader().nativeLoadModeSnapshots(policy)
+
+    override fun pendingNativeRestarts(policy: NativeLoadPolicy): List<NativePendingRestart> =
+        nativeLoadReader().pendingNativeRestarts(policy)
+
+    override fun packLoadCounts(): PackLoadCounts = nativeLoadReader().packLoadCounts()
+
+    private fun nativeLoadReader(): NativeLoadModeReader =
+        nativeLoadDelegate ?: throw PackException(
+            PackDiagnostic(
+                code = PackErrorCode.INTERNAL,
+                message = "native load mode reader is not available for this manager",
+            ),
+        )
 
     /**
      * Serializes the auto-reload's install-identity publication with the
@@ -503,17 +794,23 @@ internal class HostPackManager(
         // be persisted throws: the pack is imported, but no write tool is
         // granted and the caller sees the red card.
         try {
-            permissions.removePack(info.ref.id)
-            info.manifest.mcpTools
-                .filter { it.isWrite && grant.permitsTool(it.name) }
-                .forEach { tool ->
-                    permissions.setWriteToolEnabled(
-                        info.ref,
-                        info.manifest,
-                        tool.name,
-                        true,
-                    )
-                }
+            try {
+                permissions.removePack(info.ref.id)
+                info.manifest.mcpTools
+                    .filter { it.isWrite && grant.permitsTool(it.name) }
+                    .forEach { tool ->
+                        permissions.setWriteToolEnabled(
+                            info.ref,
+                            info.manifest,
+                            tool.name,
+                            true,
+                        )
+                    }
+            } finally {
+                // Import/upgrade always revokes command grants so a new
+                // installation never inherits a previous command authorization.
+                commandGrants?.removePack(info.ref.id)
+            }
         } finally {
             // 导入已完成，无论写工具授权是否持久化成功都要让调度层看到
             // 新声明（总开关/执行门仍由既有设置控制）。
@@ -578,12 +875,18 @@ internal class HostPackManager(
             // afterwards. No toggle can land between the two.
             synchronized(reloadGate) {
                 try {
-                    permissions.migrateWriteToolsForReload(
-                        previousRef = currentInstall.ref,
-                        previousManifest = currentInstall.manifest,
-                        ref = info.ref,
-                        manifest = info.manifest,
-                    )
+                    try {
+                        permissions.migrateWriteToolsForReload(
+                            previousRef = currentInstall.ref,
+                            previousManifest = currentInstall.manifest,
+                            ref = info.ref,
+                            manifest = info.manifest,
+                        )
+                    } finally {
+                        // Upgrade/reload always revokes command grants; the new
+                        // revision/epoch never inherits the old authorization.
+                        commandGrants?.removePack(id)
+                    }
                 } finally {
                     reloadPending.remove(id)
                 }
@@ -602,7 +905,13 @@ internal class HostPackManager(
             return result
         }
         return try {
-            permissions.removePack(id)
+            try {
+                permissions.removePack(id)
+            } finally {
+                // Enable/disable both revoke command grants (disable revokes
+                // explicitly; enable keeps it safe if a stale grant is found).
+                commandGrants?.removePack(id)
+            }
             result
         } catch (failure: PackException) {
             PackResult.failure(result.requestId, failure.diagnostic, result.elapsedMs)
@@ -615,7 +924,11 @@ internal class HostPackManager(
     override suspend fun uninstall(id: PackId): UninstallReport {
         val report = delegate.uninstall(id)
         try {
-            permissions.removePack(id)
+            try {
+                permissions.removePack(id)
+            } finally {
+                commandGrants?.removePack(id)
+            }
             return report
         } catch (failure: PackException) {
             return report.copy(failure = failure.diagnostic)
@@ -672,7 +985,28 @@ internal class AndroidPackHostEnvironment private constructor(
     override val platform: PackPlatform,
     override val defaultNativeLoadMode: NativeLoadMode,
     override val deviceFacts: PackHostDeviceFacts,
-) : PackHostEnvironment, PackHostRuntimeMetricsSource {
+    internal val toolPermissionStore: PackToolPermissionStore,
+    internal val commandGrantStore: PackCommandGrantStore,
+) : PackHostEnvironment, PackHostRuntimeMetricsSource, PackMcpCommandAuthority, NativeLoadPolicySource {
+
+    private val commandAuthority = HostPackCommandAuthority(
+        commandGrants = commandGrantStore,
+        toolPermissions = toolPermissionStore,
+    )
+
+    override fun isCommandGranted(
+        ref: PackRef,
+        manifest: PackManifest,
+        command: String,
+        clientId: String?,
+    ): Boolean = commandAuthority.isCommandGranted(ref, manifest, command, clientId)
+
+    /**
+     * F2-02（W3-L）：每次加载会话都现读宿主策略出口，不缓存构造时的值；
+     * 构造参数 [defaultNativeLoadMode] 仅保留为 auto 档的构建默认值
+     * （provider 构造参数，旧公开 ABI 不动）。
+     */
+    override fun currentNativeLoadPolicy(): NativeLoadPolicy = PackHost.currentNativeLoadPolicy()
 
     override val frameworkPackLibVersion: PackLibVersion = PackLibVersion.CURRENT
 
@@ -761,6 +1095,7 @@ internal class AndroidPackHostEnvironment private constructor(
             } else {
                 NativeLoadMode.FILE
             }
+            val hostDir = File(layout.packsRoot, ".host")
             return AndroidPackHostEnvironment(
                 packsRoot = layout.packsRoot,
                 platform = PackPlatform(
@@ -788,6 +1123,12 @@ internal class AndroidPackHostEnvironment private constructor(
                         "ro.build.version.release" to Build.VERSION.RELEASE.orEmpty(),
                         "ro.build.version.sdk" to Build.VERSION.SDK_INT.toString(),
                     ),
+                ),
+                toolPermissionStore = PackToolPermissionStore(
+                    File(hostDir, "tool-permissions.json")
+                ),
+                commandGrantStore = PackCommandGrantStore(
+                    File(hostDir, "command-grants.json")
                 ),
             )
         }

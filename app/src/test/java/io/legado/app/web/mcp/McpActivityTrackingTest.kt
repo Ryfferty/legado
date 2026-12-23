@@ -129,8 +129,13 @@ class McpActivityTrackingTest {
 
     private fun Application.testMcpApplication(tracker: McpIdleTracker) {
         configureMcp(
-            tokenRequiredProvider = { true },
-            tokenProvider = { "secret" },
+            authSnapshotProvider = {
+                io.legado.app.help.config.McpAuthSnapshot(
+                    required = true,
+                    token = "secret",
+                    generation = 1L,
+                )
+            },
             unauthorizedMessage = { "unauthorized" },
             allowedHosts = listOf("localhost"),
             allowedOrigins = listOf("http://localhost"),

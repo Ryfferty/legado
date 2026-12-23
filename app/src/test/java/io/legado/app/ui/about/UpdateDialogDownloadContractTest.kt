@@ -15,10 +15,11 @@ class UpdateDialogDownloadContractTest {
         ).readText()
         val clickHandler = source.substringAfter(
             "binding.btnBetaUpdate.setOnClickListener"
-        ).substringBefore("if (!isBetaUpdate)")
+        ).substringBefore("binding.toolBar.inflateMenu")
 
         assertTrue(clickHandler.contains("startDownload(arguments?.getString(\"url\"))"))
         assertFalse(clickHandler.contains("openUrl"))
+        assertFalse(source.contains("isBetaUpdate"))
     }
 
     @Test
@@ -27,6 +28,7 @@ class UpdateDialogDownloadContractTest {
         assertTrue(source.contains("binding.toolBar.inflateMenu(R.menu.app_update)"))
         assertTrue(source.contains("binding.toolBar.menu.findItem(R.id.menu_open_in_browser).isVisible = true"))
         assertTrue(source.contains("arguments?.getString(\"url\").orEmpty()"))
+        assertFalse(source.contains("isBetaUpdate"))
     }
 
     @Test
@@ -35,17 +37,19 @@ class UpdateDialogDownloadContractTest {
             "src/main/java/io/legado/app/help/update/AppUpdateGitHub.kt"
         ).readText()
         val stableCheck = source.substringAfter("override fun check(")
-            .substringBefore("fun checkBeta(")
-        val betaCheck = source.substringAfter("fun checkBeta(")
+            .substringBefore("internal fun AppReleaseInfo.toUpdateInfo")
 
         assertTrue(
             stableCheck.contains("currentVersionCode = AppConst.appInfo.versionCode")
         )
         assertTrue(
-            betaCheck.contains("currentVersionCode = AppConst.appInfo.versionCode")
+            stableCheck.contains("AppUpdateChecker.checkNow(")
         )
+        assertFalse(source.contains("fun checkBeta("))
+        assertFalse(source.contains("getBetaRelease"))
+        assertFalse(source.contains("tags/beta"))
         assertEquals(
-            2,
+            1,
             Regex("currentVersionCode = AppConst\\.appInfo\\.versionCode")
                 .findAll(source)
                 .count()

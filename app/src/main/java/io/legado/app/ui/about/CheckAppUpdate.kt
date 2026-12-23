@@ -8,17 +8,16 @@ import io.legado.app.utils.showDialogFragment
 import io.legado.app.utils.toastOnUi
 import splitties.init.appCtx
 
-/** Shared by About and the optional My-page update entries. */
-fun Fragment.checkAppUpdate(beta: Boolean = false) {
+/** Shared by About and the optional My-page update entry. Stable fork check only. */
+fun Fragment.checkAppUpdate() {
     val waitDialog = WaitDialog(requireContext())
     waitDialog.show()
-    val request = if (beta) AppUpdate.checkBeta(lifecycleScope)
-        else AppUpdate.gitHubUpdate.check(lifecycleScope)
-    request.onSuccess {
-        if (isAdded && !childFragmentManager.isStateSaved) showDialogFragment(UpdateDialog(it))
-    }.onError {
-        appCtx.toastOnUi(it.localizedMessage)
-    }.onFinally {
-        waitDialog.dismiss()
-    }
+    AppUpdate.gitHubUpdate.check(lifecycleScope)
+        .onSuccess {
+            if (isAdded && !childFragmentManager.isStateSaved) showDialogFragment(UpdateDialog(it))
+        }.onError {
+            appCtx.toastOnUi(it.localizedMessage)
+        }.onFinally {
+            waitDialog.dismiss()
+        }
 }

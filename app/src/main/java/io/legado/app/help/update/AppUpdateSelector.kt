@@ -1,5 +1,25 @@
 package io.legado.app.help.update
 
+internal sealed class UpdateSelectionResult {
+    data class Available(val release: AppReleaseInfo) : UpdateSelectionResult()
+    data class NoCompatibleAbi(
+        val newestVersionName: String,
+        val newestVersionCode: Long
+    ) : UpdateSelectionResult()
+    object Latest : UpdateSelectionResult()
+}
+
+/**
+ * Fork candidates are selected from stable published releases only:
+ * valid APK asset + compatible ABI + strictly newer version.
+ *
+ * The [appVariant] parameter is kept for call compatibility and deliberately
+ * does not filter fork candidates anymore: an asset such as
+ * `app-app-release.apk` must stay selectable regardless of its inferred
+ * legacy variant label. Stable filtering (draft/prerelease) happens while
+ * parsing the GitHub release list, and [Asset.isValid] checks the asset
+ * contentType/state/APK filename.
+ */
 internal fun selectUpdateRelease(
     releases: List<AppReleaseInfo>,
     appVariant: AppVariant,
@@ -7,19 +27,70 @@ internal fun selectUpdateRelease(
     supportedAbis: List<String>,
     currentVersionCode: Long = 0L
 ): AppReleaseInfo? {
+    return (selectUpdateReleaseResult(
+        releases = releases,
+        appVariant = appVariant,
+        currentVersionName = currentVersionName,
+        supportedAbis = supportedAbis,
+        currentVersionCode = currentVersionCode
+    ) as? UpdateSelectionResult.Available)?.release
+}
+
+@Suppress("UNUSED_PARAMETER")
+internal fun selectUpdateReleaseResult(
+    releases: List<AppReleaseInfo>,
+    appVariant: AppVariant,
+    currentVersionName: String,
+    supportedAbis: List<String>,
+    currentVersionCode: Long = 0L
+): UpdateSelectionResult {
+    val validReleases = releases.filter { isRecognizableApkFileName(it.name) }
     val prefersArm = supportedAbis.firstOrNull()?.isArmAbi() == true
-    val candidates = releases.filter {
-        it.appVariant == appVariant &&
-            it.isNewerThan(currentVersionName, currentVersionCode) &&
-            (prefersArm || it.isUniversalPackage())
+    val newerReleases = validReleases.filter {
+        it.isNewerThan(currentVersionName, currentVersionCode)
     }
-    val useVersionCode = currentVersionCode > 0L && candidates.any { it.versionCode > 0L }
+    val newerCompatible = newerReleases.filter {
+        prefersArm || it.isUniversalPackage()
+    }
+    val useVersionCode = currentVersionCode > 0L && newerCompatible.any { it.versionCode > 0L }
     val comparableCandidates = if (useVersionCode) {
-        candidates.filter { it.versionCode > 0L }
+        newerCompatible.filter { it.versionCode > 0L }
     } else {
-        candidates
+        newerCompatible
     }
-    val latest = comparableCandidates.maxWithOrNull(Comparator { left, right ->
+    val latest = comparableCandidates.maxWithOrNull(versionComparator(useVersionCode))
+    if (latest != null) {
+        val sameVersion = comparableCandidates
+            .filter {
+                if (useVersionCode) {
+                    it.versionCode == latest.versionCode
+                } else {
+                    compareReleaseVersions(it.versionName, latest.versionName) == 0
+                }
+            }
+            .sortedByDescending { it.createdAt }
+        val selected = if (prefersArm) {
+            sameVersion.firstOrNull { !it.isUniversalPackage() } ?: sameVersion.firstOrNull()
+        } else {
+            sameVersion.firstOrNull { it.isUniversalPackage() }
+        }
+        if (selected != null) return UpdateSelectionResult.Available(selected)
+    }
+    if (newerReleases.isNotEmpty()) {
+        val useVersionCodeForNewest =
+            currentVersionCode > 0L && newerReleases.any { it.versionCode > 0L }
+        val newest = newerReleases.maxWithOrNull(versionComparator(useVersionCodeForNewest))
+            ?: newerReleases.first()
+        return UpdateSelectionResult.NoCompatibleAbi(
+            newestVersionName = newest.versionName,
+            newestVersionCode = newest.versionCode
+        )
+    }
+    return UpdateSelectionResult.Latest
+}
+
+private fun versionComparator(useVersionCode: Boolean): Comparator<AppReleaseInfo> {
+    return Comparator { left, right ->
         val comparison = if (useVersionCode) {
             left.versionCode.compareTo(right.versionCode)
         } else {
@@ -27,20 +98,6 @@ internal fun selectUpdateRelease(
         }
         comparison.takeIf { it != 0 }
             ?: left.createdAt.compareTo(right.createdAt)
-    }) ?: return null
-    val sameVersion = comparableCandidates
-        .filter {
-            if (useVersionCode) {
-                it.versionCode == latest.versionCode
-            } else {
-                compareReleaseVersions(it.versionName, latest.versionName) == 0
-            }
-        }
-        .sortedByDescending { it.createdAt }
-    return if (prefersArm) {
-        sameVersion.firstOrNull { !it.isUniversalPackage() } ?: sameVersion.firstOrNull()
-    } else {
-        sameVersion.firstOrNull { it.isUniversalPackage() }
     }
 }
 

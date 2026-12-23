@@ -32,6 +32,15 @@ import java.util.Date
 import java.util.concurrent.TimeUnit
 
 /**
+ * Optional non-blocking observer of a just-written crash file. Implementations
+ * must not block, open sockets, wait for notifications, scan directories or
+ * read package state from the crash thread.
+ */
+fun interface CrashEventListener {
+    fun onCrashRecorded(id: String, atEpochMs: Long, summary: String)
+}
+
+/**
  * 异常管理类
  */
 class CrashHandler(val context: Context) : Thread.UncaughtExceptionHandler {
@@ -123,6 +132,15 @@ class CrashHandler(val context: Context) : Thread.UncaughtExceptionHandler {
         private val format = SimpleDateFormat("yyyy-MM-dd-HH-mm-ss")
 
         /**
+         * Optional best-effort observer invoked after a crash file has been
+         * written. Implementations must only perform non-blocking in-memory
+         * work (tryLock/drop allowed): no network, SSE wait, directory scan or
+         * package snapshot on the crash thread. Exceptions are swallowed.
+         */
+        @Volatile
+        var crashEventListener: CrashEventListener? = null
+
+        /**
          * 保存错误信息到文件中
          */
         fun saveCrashInfo2File(ex: Throwable) {
@@ -174,6 +192,19 @@ class CrashHandler(val context: Context) : Thread.UncaughtExceptionHandler {
                     FileUtils.createFileIfNotExist(rootFile, "crash", fileName)
                         .writeText(crashLog)
                 }
+            }
+            // Best-effort optional event delivery after the existing crash
+            // writes: strictly non-blocking and exception-isolated so the
+            // original crash handling and file output stay untouched.
+            runCatching {
+                val listener = crashEventListener ?: return@runCatching
+                val message = ex.localizedMessage
+                val rawSummary = if (message.isNullOrEmpty()) {
+                    ex.javaClass.name
+                } else {
+                    "${ex.javaClass.name}: $message"
+                }
+                listener.onCrashRecorded(fileName, timestamp, rawSummary.take(8192))
             }
         }
 

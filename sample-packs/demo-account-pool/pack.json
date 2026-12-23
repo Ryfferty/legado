@@ -5,9 +5,9 @@
     "version": "1.0.0",
     "versionCode": 1,
     "packLib": ">=1.0.0 <2.0.0",
-    "description": "双账号轮换示范：用命名 Cookie 罐让 A/B 两份登录态互不串线；只访问 127.0.0.1 的本地 mock 服务，不访问真实站点。",
+    "description": "双账号轮换示范：用命名 Cookie 罐让 A/B 两份登录态互不串线；只访问 127.0.0.1 的本地 mock 服务，不访问真实站点。附带包自建账号管理表单页与静态说明页（ui.pages）。",
     "author": "Legado Pack Samples",
-    "capabilities": ["HTTP", "KV", "LOG", "SELF_TEST"],
+    "capabilities": ["HTTP", "KV", "LOG", "SELF_TEST", "UI"],
     "network": {
         "mode": "patterns",
         "patterns": ["127.0.0.1"]
@@ -50,8 +50,27 @@
             "name": "last",
             "component": "main",
             "description": "返回最近一次 rotate 写入包 KV 的摘要。"
+        },
+        {
+            "name": "accounts",
+            "component": "main",
+            "description": "包自建账号管理页命令：{\"action\":\"schema\"} 从包 KV 回读账号实体并返回自描述字段表；{\"action\":\"submit\"} 把字段写入包 KV 的 accounts，并按开关调用 cookieClear 清空命名罐。"
         }
     ],
+    "ui": {
+        "pages": [
+            {
+                "id": "accounts-page",
+                "title": "账号池管理",
+                "command": "accounts"
+            },
+            {
+                "id": "accounts-guide",
+                "title": "账号池说明",
+                "path": "page/accounts.html"
+            }
+        ]
+    },
     "selfTests": [
         { "name": "describe-default", "command": "describe", "timeoutMs": 5000 }
     ]

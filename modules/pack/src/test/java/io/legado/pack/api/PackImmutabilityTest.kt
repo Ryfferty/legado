@@ -6,6 +6,7 @@ import io.legado.pack.registry.PackRegistrationSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -228,5 +229,44 @@ class PackImmutabilityTest {
             (policy.patterns as MutableList<DomainPattern>).clear()
             Unit
         }
+    }
+
+    @Test
+    fun manifestCopyAndEqualityCarryTheTlsPolicy() {
+        val plain = TestPacks.parseValid(TestPacks.manifestJson())
+        val withModern = TestPacks.parseValid(
+            TestPacks.manifestJson(
+                network = """{"mode":"patterns","patterns":["example.com"],"tlsPolicy":"modern"}""",
+            ),
+        )
+        val withRestricted = TestPacks.parseValid(
+            TestPacks.manifestJson(
+                network = """{"mode":"patterns","patterns":["example.com"],"tlsPolicy":"restricted"}""",
+            ),
+        )
+
+        assertNull(plain.tlsPolicy)
+        assertEquals(TlsPolicy.MODERN, withModern.tlsPolicy)
+        assertEquals(TlsPolicy.RESTRICTED, withRestricted.tlsPolicy)
+
+        // The legacy 20-argument copy keeps the declaration.
+        assertEquals(withModern, withModern.copy())
+        assertEquals(TlsPolicy.MODERN, withModern.copy().tlsPolicy)
+        assertEquals(TlsPolicy.MODERN, withModern.copy(version = "2.0.0").tlsPolicy)
+
+        // copyWithTlsPolicy is the defaulted additive path; unset fields stay.
+        assertEquals(withRestricted, withModern.copyWithTlsPolicy(tlsPolicy = TlsPolicy.RESTRICTED))
+        assertEquals(withModern, withModern.copyWithTlsPolicy())
+        assertEquals(TlsPolicy.RESTRICTED, withRestricted.copyWithTlsPolicy().tlsPolicy)
+        assertNull(
+            plain.copyWithTlsPolicy(tlsPolicy = TlsPolicy.MODERN)
+                .copyWithTlsPolicy(tlsPolicy = null)
+                .tlsPolicy,
+        )
+
+        // A tlsPolicy-only difference must not compare equal.
+        assertNotEquals(withModern, withRestricted)
+        assertNotEquals(withModern, plain)
+        assertNotEquals(withModern.hashCode(), withRestricted.hashCode())
     }
 }

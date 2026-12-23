@@ -248,11 +248,8 @@
     <string name="paste_source">Paste source</string>
     <string name="source_rule_s">Source rules description</string>
     <string name="check_update">Check for Updates</string>
-    <string name="check_beta_update">Check for Beta Updates</string>
-    <string name="check_beta_update_failed">Failed to check for beta updates</string>
-    <string name="beta_update_unsupported">This installation cannot be updated to a beta build. Only beta-signed release or releaseA packages are supported.</string>
-    <string name="beta_update_no_compatible_apk">A newer beta exists, but it has no APK compatible with this device</string>
-    <string name="latest_beta_version">Already on the latest beta version</string>
+    <string name="update_no_compatible_apk">A newer version is available, but no APK is compatible with this device</string>
+    <string name="update_check_timeout">Update check timed out</string>
     <string name="beta_update_now">Update now</string>
     <string name="app_update_install">Install</string>
     <string name="app_update_same_version_title">Reinstall same version</string>
@@ -752,6 +749,14 @@
     <string name="js_source_api_token_title">Web and MCP access token</string>
     <string name="js_source_api_token_summary">Used when access token protection is enabled</string>
     <string name="js_source_api_token_configured">Configured</string>
+    <string name="mcp_builtin_save_source_title">Allow MCP save_source</string>
+    <string name="mcp_builtin_save_source_summary">Disabled by default. Allows the MCP save_source tool to write book sources.</string>
+    <string name="mcp_builtin_delete_sources_title">Allow MCP delete_sources</string>
+    <string name="mcp_builtin_delete_sources_summary">Disabled by default. Allows the MCP delete_sources tool to delete book sources.</string>
+    <string name="mcp_builtin_set_cookie_title">Allow MCP set_cookie</string>
+    <string name="mcp_builtin_set_cookie_summary">Disabled by default. Allows the MCP set_cookie tool to persist cookies.</string>
+    <string name="mcp_builtin_clear_cookies_title">Allow MCP clear_cookies</string>
+    <string name="mcp_builtin_clear_cookies_summary">Disabled by default. Allows the MCP clear_cookies tool to clear cookies.</string>
     <string name="qr_share">QR code sharing</string>
     <string name="str_share">Strings sharing</string>
     <string name="wifi_share">Wifi sharing</string>
@@ -1886,4 +1891,19 @@
     <string name="content_search_scope_up">From here up</string>
     <string name="content_search_anchor_unavailable">The reading position could not be located after text processing. Return to the reader and try again, or choose Whole book.</string>
     <string name="content_search_result_unavailable">This result could not be located reliably in the displayed text. Check text replacement and title settings, then search again.</string>
+    <string name="native_load_mode_title">Native extension loading mode</string>
+    <string name="native_load_mode_summary">How native (C/C++) extension libraries are mapped into the app. Applies the next time a pack loads; packs that are already loaded keep their current mode until they are reloaded or the app restarts.</string>
+    <string name="native_load_mode_auto">Automatic (pack default)</string>
+    <string name="native_load_mode_force_file">Always load from file</string>
+    <string name="native_load_mode_force_memfd">Always load from memory (Android 11+)</string>
+    <string-array name="native_load_mode_entries">
+        <item>@string/native_load_mode_auto</item>
+        <item>@string/native_load_mode_force_file</item>
+        <item>@string/native_load_mode_force_memfd</item>
+    </string-array>
+    <string-array name="native_load_mode_values" translatable="false">
+        <item>auto</item>
+        <item>force_file</item>
+        <item>force_memfd</item>
+    </string-array>
 </resources>

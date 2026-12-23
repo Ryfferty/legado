@@ -1,5 +1,6 @@
 package io.legado.pack.api
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -65,5 +66,26 @@ class NetworkPolicyTest {
         assertFalse(policy.permits("example.com"))
         assertTrue(policy.permits("api.test"))
         assertFalse(policy.permits("other.test"))
+    }
+
+    @Test
+    fun tlsPolicyParsesOnlyExactLowercaseWireValues() {
+        assertEquals(TlsPolicy.MODERN, TlsPolicy.parse("modern"))
+        assertEquals(TlsPolicy.COMPATIBLE, TlsPolicy.parse("compatible"))
+        assertEquals(TlsPolicy.RESTRICTED, TlsPolicy.parse("restricted"))
+        assertEquals("modern", TlsPolicy.MODERN.wire)
+        assertEquals("compatible", TlsPolicy.COMPATIBLE.wire)
+        assertEquals("restricted", TlsPolicy.RESTRICTED.wire)
+        assertEquals(3, TlsPolicy.entries.size)
+
+        assertNull(TlsPolicy.parse("Modern"))
+        assertNull(TlsPolicy.parse("MODERN"))
+        assertNull(TlsPolicy.parse("Compatible"))
+        assertNull(TlsPolicy.parse("COMPATIBLE"))
+        assertNull(TlsPolicy.parse("RESTRICTED"))
+        assertNull(TlsPolicy.parse(" modern"))
+        assertNull(TlsPolicy.parse("modern "))
+        assertNull(TlsPolicy.parse(""))
+        assertNull(TlsPolicy.parse("strict"))
     }
 }

@@ -2,17 +2,26 @@ package io.legado.pack.diagnostics
 
 import io.legado.pack.api.DiagnosticEvent
 import io.legado.pack.api.PackDiagnostic
+import io.legado.pack.api.PackDiagnosticListener
 import io.legado.pack.api.PackErrorCode
 import io.legado.pack.api.PackId
 import io.legado.pack.api.PackLogLevel
 import io.legado.pack.api.PackRef
 import java.util.ArrayDeque
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Bounded, structured diagnostics for the UI and the diagnostics snapshot API.
  *
  * It is deliberately memory-only: pack log files have the 100 MB disk budget;
  * structured events answer "what failed" and vanish with the process.
+ *
+ * Batch 9 (O4 / W3-I) adds an optional live tap: listeners registered with
+ * [addDiagnosticListener] receive every recorded event, in registration order,
+ * after the event was committed to the ring and after the ring lock was
+ * released (see [record]). With no listener the only extra cost of a record
+ * is one empty check; the ring, its bounds and the snapshot semantics are
+ * unchanged either way.
  */
 class PackDiagnosticsStore(
     private val maxGlobalEvents: Int = 2_000,
@@ -22,6 +31,16 @@ class PackDiagnosticsStore(
     private val lock = Any()
     private val globalEvents = ArrayDeque<DiagnosticEvent>()
     private val perPack = LinkedHashMap<PackId, ArrayDeque<DiagnosticEvent>>()
+
+    /**
+     * Live tap listeners in registration order (Batch 9, O4 / W3-I).
+     *
+     * Copy-on-write so [record] reads it without the ring lock: an empty
+     * array is the "nobody is listening" fast path, and an iteration never
+     * sees a half-updated list. Listeners are matched and removed by
+     * identity ([addDiagnosticListener] / [removeDiagnosticListener]).
+     */
+    private val listeners = CopyOnWriteArrayList<PackDiagnosticListener>()
 
     fun record(
         packRef: PackRef?,
@@ -54,6 +73,53 @@ class PackDiagnosticsStore(
                 events.addLast(event)
                 while (events.size > maxPerPackEvents) events.removeFirst()
             }
+        }
+        // Batch 9 (O4 / W3-I): notify the live tap only after the ring lock has
+        // been released, on the thread that recorded the event. A listener
+        // must not block; whatever it throws is dropped here so a diagnostics
+        // consumer can never fail, delay or alter a pack call.
+        notifyListeners(event)
+    }
+
+    /**
+     * Registers [listener] on the live tap. Registering the same listener
+     * (by object identity) again has no effect. Returns true when this call
+     * registered it.
+     */
+    fun addDiagnosticListener(listener: PackDiagnosticListener): Boolean = synchronized(listeners) {
+        if (listeners.any { it === listener }) {
+            false
+        } else {
+            listeners.add(listener)
+            true
+        }
+    }
+
+    /**
+     * Removes exactly [listener] (by object identity) from the live tap;
+     * every other listener stays registered. Returns true when this call
+     * removed it.
+     */
+    fun removeDiagnosticListener(listener: PackDiagnosticListener): Boolean = synchronized(listeners) {
+        val index = listeners.indexOfFirst { it === listener }
+        if (index < 0) {
+            false
+        } else {
+            listeners.removeAt(index)
+            true
+        }
+    }
+
+    /** Number of listeners currently registered on the live tap. */
+    fun diagnosticListenerCount(): Int = listeners.size
+
+    private fun notifyListeners(event: DiagnosticEvent) {
+        if (listeners.isEmpty()) return
+        // Same defensive copy as snapshot(): a listener can never mutate what
+        // the ring holds.
+        val delivered = event.copy(details = event.details.toMap())
+        for (listener in listeners) {
+            runCatching { listener.onDiagnosticEvent(delivered) }
         }
     }
 

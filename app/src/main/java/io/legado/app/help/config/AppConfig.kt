@@ -25,8 +25,34 @@ import io.legado.app.utils.putPrefString
 import io.legado.app.utils.removePref
 import io.legado.app.utils.sysConfiguration
 import io.legado.app.utils.toastOnUi
+import io.legado.pack.api.NativeLoadPolicy
 import splitties.init.appCtx
 import java.net.InetAddress
+import java.security.SecureRandom
+
+/**
+ * `nativeLoadMode` 的纯值语义（批九 F2-02／W3-L）。不依赖 Android Context，
+ * 可在普通 JVM 单测中直接验证；[AppConfig.nativeLoadMode] 与
+ * `McpSettingsCatalog`、设置页 `ListPreference` 共用同一个默认偏好键与同一
+ * 组三态值，不另起键。
+ */
+internal object NativeLoadModeSetting {
+
+    /** 默认偏好键：设置页 XML、MCP get_app_settings/set_app_setting 与此属性同键。 */
+    const val KEY = "nativeLoadMode"
+
+    /** 无历史值（或历史值非法）时的回落值；等于 [NativeLoadPolicy.AUTO] 的 wire 值。 */
+    const val DEFAULT: String = "auto"
+
+    /** 合法三值（小写、大小写敏感），顺序与设置页选项一致。 */
+    val VALUES: List<String> = NativeLoadPolicy.entries.map { it.wire }
+
+    /** 非法值（含 null、空串、大小写变体）一律回落 [DEFAULT]，不迁移、不改写历史值。 */
+    fun normalize(raw: String?): String = NativeLoadPolicy.parse(raw)?.wire ?: DEFAULT
+
+    /** 严格校验：只有精确的小写三值之一为真。 */
+    fun isValid(raw: String?): Boolean = NativeLoadPolicy.parse(raw) != null
+}
 
 @Suppress("MemberVisibilityCanBePrivate", "ConstPropertyName")
 object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
@@ -37,6 +63,16 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
     private const val JS_SOURCE_API_TOKEN = "token"
     private const val DEFAULT_MCP_IDLE_TIMEOUT_MINUTES = 30
     private const val MAX_MCP_IDLE_TIMEOUT_MINUTES = 24 * 60
+
+    /**
+     * MCP 请求级认证证明（D-01）的单一快照锁：令牌/保护开关写入、
+     * 代次递增与快照读取全部在同一临界区完成。标记只保存代次，
+     * 不保存原始令牌。
+     */
+    private val mcpAuthLock = Any()
+
+    @Volatile
+    private var mcpAuthState: McpAuthState? = null
 
     val isCronet: Boolean
         get() = appCtx.getPrefBoolean(PreferKey.cronet)
@@ -83,6 +119,7 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
 
     override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
         when (key) {
+            PreferKey.jsSourceApiTokenRequired -> syncMcpAuthLocked()
             PreferKey.editFontScale -> editFontScale = appCtx.getPrefInt(PreferKey.editFontScale, 16)
             PreferKey.editNonPrintable -> editNonPrintable = appCtx.getPrefInt(PreferKey.editNonPrintable, 0)
             PreferKey.editAutoWrap -> editAutoWrap = appCtx.getPrefBoolean(PreferKey.editAutoWrap, true)
@@ -591,32 +628,108 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
             )
         }
 
-    val jsSourceApiTokenRequired: Boolean
+    var jsSourceApiTokenRequired: Boolean
         get() = appCtx.getPrefBoolean(PreferKey.jsSourceApiTokenRequired, true)
+        set(value) {
+            synchronized(mcpAuthLock) {
+                appCtx.putPrefBoolean(PreferKey.jsSourceApiTokenRequired, value)
+                publishMcpAuthLocked()
+            }
+        }
 
     /**
      * pack:// URL 路由总开关，默认关闭。仅在 AnalyzeUrl 已识别出
      * pack:// URL 后短路读取（未识别时不触碰），关闭时书源行为与原版一致。
+     * D-02：W2-B 仅补充 setter，旧 getter/属性语义不变。
      */
-    val packUrlRouteEnabled: Boolean
+    var packUrlRouteEnabled: Boolean
         get() = appCtx.getPrefBoolean(PreferKey.packUrlRouteEnabled, false)
+        set(value) {
+            appCtx.putPrefBoolean(PreferKey.packUrlRouteEnabled, value)
+        }
+
+    /**
+     * 全局 native 加载模式（批九 F2-02，键 `nativeLoadMode`）。
+     *
+     * 三态字符串枚举 `auto|force_file|force_memfd`（小写、大小写敏感）：
+     * * `auto`：扩展包声明的加载模式优先，未声明时取构建默认（含 SDK 分支）；
+     * * `force_file` / `force_memfd`：对所有原生组件强制该模式，不被包声明覆盖。
+     *
+     * 与设置页（`pref_config_other.xml` 同键的 ListPreference）和 MCP
+     * `get_app_settings` / `set_app_setting` 同源：读写的是同一个默认偏好键。
+     * getter 每次现读，缺失或非法的历史值回落 `auto`（无迁移代码）；setter 只写
+     * 合法三值，非法值抛 [IllegalArgumentException]，由调用方（MCP 工具层）先行校验。
+     *
+     * 本属性只决定**下一次**加载会话如何映射原生库；已加载的实例保持其加载时的
+     * 模式，直到重新加载或进程重启。
+     */
+    var nativeLoadMode: String
+        get() = NativeLoadModeSetting.normalize(appCtx.getPrefString(NativeLoadModeSetting.KEY))
+        set(value) {
+            require(NativeLoadModeSetting.isValid(value)) { "invalid nativeLoadMode value" }
+            appCtx.putPrefString(NativeLoadModeSetting.KEY, value)
+        }
 
     var jsSourceApiToken: String?
         get() = appCtx.getSharedPreferences(JS_SOURCE_API_PREFS, MODE_PRIVATE)
             .getString(JS_SOURCE_API_TOKEN, null)
         set(value) {
             val normalizedValue = normalizeJsSourceApiToken(value)
-            appCtx.getSharedPreferences(JS_SOURCE_API_PREFS, MODE_PRIVATE)
-                .edit()
-                .apply {
-                    if (normalizedValue == null) {
-                        remove(JS_SOURCE_API_TOKEN)
-                    } else {
-                        putString(JS_SOURCE_API_TOKEN, normalizedValue)
+            synchronized(mcpAuthLock) {
+                appCtx.getSharedPreferences(JS_SOURCE_API_PREFS, MODE_PRIVATE)
+                    .edit()
+                    .apply {
+                        if (normalizedValue == null) {
+                            remove(JS_SOURCE_API_TOKEN)
+                        } else {
+                            putString(JS_SOURCE_API_TOKEN, normalizedValue)
+                        }
                     }
-                }
-                .commit()
+                    .commit()
+                publishMcpAuthLocked()
+            }
         }
+
+    /**
+     * 单一快照读取 {required, token, generation}。写入与代次递增共用
+     * [mcpAuthLock]；读取时也在锁内同步一次持久化值，避免 SharedPreferences
+     * 直接写入（设置页开关）与监听回调之间的窗口。
+     */
+    fun mcpAuthSnapshot(): McpAuthSnapshot = synchronized(mcpAuthLock) {
+        syncMcpAuthLocked()
+    }
+
+    private fun readMcpAuthToken(): String? =
+        normalizeJsSourceApiToken(
+            appCtx.getSharedPreferences(JS_SOURCE_API_PREFS, MODE_PRIVATE)
+                .getString(JS_SOURCE_API_TOKEN, null)
+        )
+
+    private fun mcpAuthStateLocked(required: Boolean, token: String?): McpAuthState {
+        return mcpAuthState ?: McpAuthState(
+            McpAuthSnapshot(
+                required = required,
+                token = token,
+                generation = McpAuthState.randomInitialGeneration(),
+            )
+        ).also { mcpAuthState = it }
+    }
+
+    private fun syncMcpAuthLocked(): McpAuthSnapshot {
+        return synchronized(mcpAuthLock) {
+            val required = appCtx.getPrefBoolean(PreferKey.jsSourceApiTokenRequired, true)
+            val token = readMcpAuthToken()
+            mcpAuthStateLocked(required, token).sync(required, token)
+        }
+    }
+
+    private fun publishMcpAuthLocked(): McpAuthSnapshot {
+        return synchronized(mcpAuthLock) {
+            val required = appCtx.getPrefBoolean(PreferKey.jsSourceApiTokenRequired, true)
+            val token = readMcpAuthToken()
+            mcpAuthStateLocked(required, token).publish(required, token)
+        }
+    }
 
     var tocUiUseReplace: Boolean
         get() = appCtx.getPrefBoolean(PreferKey.tocUiUseReplace)
@@ -1152,10 +1265,103 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
             appCtx.putPrefBoolean(PreferKey.welcomeShowIconDark, value)
         }
 
-    val autoUpdateVariant get() = appCtx.getPrefBoolean("autoUpdateVariant", false)
+    // D-02：W2-B 仅补充 setter，旧 getter/属性语义不变（键名保持字面量）。
+    var autoUpdateVariant: Boolean
+        get() = appCtx.getPrefBoolean("autoUpdateVariant", false)
+        set(value) {
+            appCtx.putPrefBoolean("autoUpdateVariant", value)
+        }
 }
 
 internal fun normalizeJsSourceApiToken(value: String?): String? {
     return value?.trim()?.takeIf { it.isNotEmpty() }
+}
+
+/**
+ * MCP 认证快照：{required, token, generation} 三元组。toString 不输出原始
+ * 令牌，避免被意外写入日志或错误信息。
+ */
+data class McpAuthSnapshot(
+    val required: Boolean,
+    val token: String?,
+    val generation: Long,
+) {
+    val tokenConfigured: Boolean
+        get() = !token.isNullOrBlank()
+
+    val newControlAvailable: Boolean
+        get() = required && tokenConfigured
+
+    override fun toString(): String =
+        "McpAuthSnapshot(required=$required, tokenConfigured=$tokenConfigured, generation=$generation)"
+}
+
+/**
+ * In-memory publisher for [McpAuthSnapshot]. Every actual {required, token}
+ * change (detected on read or on explicit write) advances
+ * [McpAuthSnapshot.generation] inside the same synchronized section, so a
+ * request that read a snapshot can never have its comparison result stamped
+ * with a newer generation. The initial generation is a random non-zero 63-bit
+ * value.
+ */
+class McpAuthState(
+    initial: McpAuthSnapshot = McpAuthSnapshot(
+        required = true,
+        token = null,
+        generation = McpAuthState.randomInitialGeneration(),
+    ),
+) {
+    private var current: McpAuthSnapshot = initial.copy(
+        token = normalizeJsSourceApiToken(initial.token),
+    )
+
+    @Synchronized
+    fun snapshot(): McpAuthSnapshot = current
+
+    /**
+     * Reconciles with the persisted values without inventing a new generation
+     * when nothing changed (e.g. the preference change listener firing after a
+     * property setter already published the same values).
+     */
+    @Synchronized
+    fun sync(required: Boolean, token: String?): McpAuthSnapshot {
+        val normalizedToken = normalizeJsSourceApiToken(token)
+        if (current.required != required || current.token != normalizedToken) {
+            current = McpAuthSnapshot(
+                required = required,
+                token = normalizedToken,
+                generation = current.generation + 1,
+            )
+        }
+        return current
+    }
+
+    /**
+     * Explicit write path: advances the generation only when {required, token}
+     * actually changed. Saving identical values keeps the generation so an
+     * in-flight request authenticated against the unchanged snapshot is not
+     * rejected; a real token/switch change still advances inside the same
+     * synchronized section (D-01).
+     */
+    @Synchronized
+    fun publish(required: Boolean, token: String?): McpAuthSnapshot =
+        sync(required, token)
+
+    companion object {
+        /**
+         * Non-zero random 63-bit initial generation (SecureRandom). Starting
+         * from zero would make the per-request marker generation guessable in
+         * narrow switching windows; Long.MAX_VALUE is excluded so the +1
+         * monotonic advance can never overflow into a negative value.
+         */
+        fun randomInitialGeneration(): Long {
+            val random = SecureRandom()
+            var value: Long
+            do {
+                value = random.nextLong() and Long.MAX_VALUE
+            } while (value <= 0L || value == Long.MAX_VALUE)
+            return value
+        }
+    }
 }
 

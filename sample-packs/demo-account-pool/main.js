@@ -184,5 +184,82 @@ globalThis.__packExports = {
     last: function (arg) {
         var raw = __packApi.kvGet("lastRotation");
         return raw ? JSON.parse(raw) : null;
+    },
+
+    // 包自建账号实体管理页（manifest ui.pages 中 accounts-page 的 command）:
+    // 账号实体由本包自己存放在包 KV 键 "accounts"（JSON 对象 jar -> 账号名），
+    // 不是宿主预置的账号模型；表单页字段表与提交回读全部来自包 KV。
+    // submit 时按开关调用 cookieClear 清空对应命名罐（动作作用于本包 Cookie 存储）。
+    accounts: function (arg) {
+        var action = arg && arg.action ? String(arg.action) : "schema";
+        if (action === "submit") {
+            var values = arg && arg.values && typeof arg.values === "object" ? arg.values : {};
+            var nameA = values.nameA == null ? "" : String(values.nameA).replace(/^\s+|\s+$/g, "");
+            var nameB = values.nameB == null ? "" : String(values.nameB).replace(/^\s+|\s+$/g, "");
+            if (!nameA) return fail("nameA is required");
+            if (!nameB) return fail("nameB is required");
+            var stored = {};
+            stored[JARS.a] = nameA;
+            stored[JARS.b] = nameB;
+            __packApi.kvPut("accounts", JSON.stringify(stored));
+            var cleared = [];
+            if (values.clearA === true) {
+                __packApi.cookieClear(JARS.a);
+                cleared.push(JARS.a);
+            }
+            if (values.clearB === true) {
+                __packApi.cookieClear(JARS.b);
+                cleared.push(JARS.b);
+            }
+            return {
+                message: "saved accounts to pack KV; cleared jars: " +
+                    (cleared.length ? cleared.join(",") : "none")
+            };
+        }
+        if (action !== "schema") return fail("unsupported action: " + action);
+        var existing = {};
+        var raw = __packApi.kvGet("accounts");
+        if (raw) {
+            try {
+                var parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === "object") {
+                    if (parsed[JARS.a] != null) existing[JARS.a] = String(parsed[JARS.a]);
+                    if (parsed[JARS.b] != null) existing[JARS.b] = String(parsed[JARS.b]);
+                }
+            } catch (e) {
+                // 损坏的账号实体不崩溃：按未保存回落到示例账号名，重新提交即可覆盖。
+            }
+        }
+        return {
+            fields: [
+                {
+                    name: "nameA",
+                    label: "账号 A（" + JARS.a + " 罐）",
+                    type: "text",
+                    value: existing[JARS.a] != null ? existing[JARS.a] : "alice",
+                    required: true
+                },
+                {
+                    name: "nameB",
+                    label: "账号 B（" + JARS.b + " 罐）",
+                    type: "text",
+                    value: existing[JARS.b] != null ? existing[JARS.b] : "bob",
+                    required: true
+                },
+                {
+                    name: "clearA",
+                    label: "提交时清空 " + JARS.a + " 罐 Cookie",
+                    type: "switch",
+                    value: false
+                },
+                {
+                    name: "clearB",
+                    label: "提交时清空 " + JARS.b + " 罐 Cookie",
+                    type: "switch",
+                    value: false
+                }
+            ],
+            submitLabel: "保存账号池（写入包 KV）"
+        };
     }
 };

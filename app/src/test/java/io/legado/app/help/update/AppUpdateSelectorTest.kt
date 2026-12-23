@@ -303,21 +303,183 @@ class AppUpdateSelectorTest {
 
     @Test
     fun updateChannelRemainsIsolated() {
-        val release = release("legado_app_version_release.apk")
-        val releaseA = release(
-            "legado_app_version_releaseA.apk",
-            appVariant = AppVariant.BETA_RELEASEA
+        // Fork releases have one stable channel: legacy asset variant labels
+        // (including the "release"/"releaseA" filename fragments) no longer
+        // gate candidates, and every appVariant argument selects the same release.
+        val release = release(
+            "app-app-release.apk",
+            appVariant = AppVariant.BETA_RELEASE,
+            createdAt = 1
         )
+        val releaseA = release(
+            "app-app-releaseA.apk",
+            appVariant = AppVariant.BETA_RELEASEA,
+            createdAt = 2
+        )
+        val releases = listOf(release, releaseA)
+        for (variant in listOf(
+            AppVariant.OFFICIAL,
+            AppVariant.BETA_RELEASE,
+            AppVariant.BETA_RELEASEA
+        )) {
+            assertSame(
+                releaseA,
+                selectUpdateRelease(
+                    releases = releases,
+                    appVariant = variant,
+                    currentVersionName = "3.26071312",
+                    supportedAbis = listOf("arm64-v8a")
+                )
+            )
+        }
+    }
+
+    @Test
+    fun officialVariantSelectsPublishedForkReleaseAsset() {
+        val arm = release("app-app-release.apk", appVariant = AppVariant.BETA_RELEASE)
+        val universal = release(
+            "app-app-universal-release.apk",
+            appVariant = AppVariant.BETA_RELEASE
+        )
+        val releases = listOf(arm, universal)
 
         assertSame(
-            releaseA,
+            arm,
             selectUpdateRelease(
-                releases = listOf(release, releaseA),
-                appVariant = AppVariant.BETA_RELEASEA,
+                releases = releases,
+                appVariant = AppVariant.OFFICIAL,
+                currentVersionName = "3.26071312",
+                supportedAbis = listOf("arm64-v8a", "armeabi-v7a")
+            )
+        )
+        assertSame(
+            universal,
+            selectUpdateRelease(
+                releases = releases,
+                appVariant = AppVariant.OFFICIAL,
+                currentVersionName = "3.26071312",
+                supportedAbis = listOf("x86_64", "x86")
+            )
+        )
+    }
+
+    @Test
+    fun noCompatibleAbiIsDistinctFromLatest() {
+        val newerArmOnly = release(
+            "app-app-release.apk",
+            versionName = "3.26071313"
+        )
+        assertEquals(
+            UpdateSelectionResult.NoCompatibleAbi(
+                newestVersionName = "3.26071313",
+                newestVersionCode = 0L
+            ),
+            selectUpdateReleaseResult(
+                releases = listOf(newerArmOnly),
+                appVariant = AppVariant.OFFICIAL,
+                currentVersionName = "3.26071312",
+                supportedAbis = listOf("x86_64")
+            )
+        )
+        assertNull(
+            selectUpdateRelease(
+                releases = listOf(newerArmOnly),
+                appVariant = AppVariant.OFFICIAL,
+                currentVersionName = "3.26071312",
+                supportedAbis = listOf("x86_64")
+            )
+        )
+        assertEquals(
+            UpdateSelectionResult.Latest,
+            selectUpdateReleaseResult(
+                releases = listOf(newerArmOnly),
+                appVariant = AppVariant.OFFICIAL,
+                currentVersionName = "3.26071313",
+                supportedAbis = listOf("x86_64")
+            )
+        )
+    }
+
+    @Test
+    fun invalidApkFileNameIsIgnoredInsteadOfSelected() {
+        val badName = release(
+            "app-app-release.zip",
+            versionName = "3.26071313"
+        )
+        assertEquals(
+            UpdateSelectionResult.Latest,
+            selectUpdateReleaseResult(
+                releases = listOf(badName),
+                appVariant = AppVariant.OFFICIAL,
                 currentVersionName = "3.26071312",
                 supportedAbis = listOf("arm64-v8a")
             )
         )
+        assertNull(
+            selectUpdateRelease(
+                releases = listOf(badName),
+                appVariant = AppVariant.OFFICIAL,
+                currentVersionName = "3.26071312",
+                supportedAbis = listOf("arm64-v8a")
+            )
+        )
+    }
+
+    @Test
+    fun githubReleaseParsingKeepsOnlyUploadedRecognizableApks() {
+        val releases = GithubRelease(
+            assets = listOf(
+                Asset(
+                    apkUrl = "https://example.com/app-app-release.apk",
+                    contentType = "application/vnd.android.package-archive",
+                    createdAt = "2026-08-09T18:12:00Z",
+                    downloadCount = 0,
+                    id = 1,
+                    name = "app-app-release.apk",
+                    state = "uploaded",
+                    url = "https://api.github.com/assets/1",
+                    size = 100L
+                ),
+                Asset(
+                    apkUrl = "https://example.com/notes.txt",
+                    contentType = "application/vnd.android.package-archive",
+                    createdAt = "2026-08-09T18:12:00Z",
+                    downloadCount = 0,
+                    id = 2,
+                    name = "notes.txt",
+                    state = "uploaded",
+                    url = "https://api.github.com/assets/2",
+                    size = 100L
+                ),
+                Asset(
+                    apkUrl = "https://example.com/pending.apk",
+                    contentType = "application/vnd.android.package-archive",
+                    createdAt = "2026-08-09T18:12:00Z",
+                    downloadCount = 0,
+                    id = 3,
+                    name = "app-app-pending.apk",
+                    state = "starter",
+                    url = "https://api.github.com/assets/3",
+                    size = 100L
+                ),
+                Asset(
+                    apkUrl = "https://example.com/universal.apk",
+                    contentType = "text/plain",
+                    createdAt = "2026-08-09T18:12:00Z",
+                    downloadCount = 0,
+                    id = 4,
+                    name = "app-app-universal-release.apk",
+                    state = "uploaded",
+                    url = "https://api.github.com/assets/4",
+                    size = 100L
+                )
+            ),
+            body = "notes",
+            isPreRelease = false,
+            tagName = "3.26071313"
+        ).gitReleaseToAppReleaseInfo()
+
+        assertEquals(listOf("app-app-release.apk"), releases.map { it.name })
     }
 
     @Test

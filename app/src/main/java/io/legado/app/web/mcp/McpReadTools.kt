@@ -47,105 +47,118 @@ internal class McpReadTools(
         openWorldHint = false,
     )
 
+    fun register(registry: McpToolRegistry) {
+        registry.registerHostAll(
+            listOf(
+                McpToolDescriptor(
+                    name = "get_bookshelf",
+                    description = "只读列出本地书架上的书籍（不含临时书），可按书名或作者子串过滤并分页。" +
+                        "不联网、不打开书籍、不修改书架或阅读进度。",
+                    inputSchema = ToolSchema(
+                        properties = buildJsonObject {
+                            put("search", stringProp("书名或作者子串，大小写不敏感"))
+                            putJsonObject("limit") {
+                                put("type", "integer")
+                                put("description", "返回条数，默认 50，范围 1..200")
+                            }
+                            putJsonObject("offset") {
+                                put("type", "integer")
+                                put("description", "跳过条数，默认 0")
+                            }
+                        },
+                        required = emptyList(),
+                    ),
+                    toolAnnotations = readAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) { request ->
+                    readToolCall {
+                        shelfResult(
+                            request.arguments.str("search"),
+                            request.arguments.int("limit"),
+                            request.arguments.int("offset"),
+                        )
+                    }
+                },
+                McpToolDescriptor(
+                    name = "get_reading_progress",
+                    description = "只读返回书籍已持久化的阅读进度和本机累计阅读时长。" +
+                        "省略 url 时取书架中最近阅读的书；不打开书籍、不写回进度。",
+                    inputSchema = ToolSchema(
+                        properties = buildJsonObject {
+                            put("url", stringProp("可选的书本 bookUrl"))
+                        },
+                        required = emptyList(),
+                    ),
+                    toolAnnotations = readAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) { request ->
+                    readToolCall {
+                        progressResult(request.arguments.str("url"))
+                    }
+                },
+                McpToolDescriptor(
+                    name = "search_books",
+                    description = "只读检索本地数据：省略 url 时在书架中按书名或作者匹配；" +
+                        "传入 url 时在该书已缓存的章节目录中按标题匹配。不访问在线书源、不写搜索缓存。",
+                    inputSchema = ToolSchema(
+                        properties = buildJsonObject {
+                            put("key", stringProp("关键词；书架模式匹配书名/作者，章节模式匹配章节标题"))
+                            put("url", stringProp("可选的书本 bookUrl；提供时检索章节目录"))
+                            putJsonObject("limit") {
+                                put("type", "integer")
+                                put("description", "返回条数，默认 50，范围 1..200")
+                            }
+                        },
+                        required = listOf("key"),
+                    ),
+                    toolAnnotations = readAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) { request ->
+                    readToolCall {
+                        searchResult(
+                            request.arguments.str("key"),
+                            request.arguments.str("url"),
+                            request.arguments.int("limit"),
+                        )
+                    }
+                },
+                McpToolDescriptor(
+                    name = "get_book_content",
+                    description = "只读返回已持久化的章节缓存正文；缓存未命中时明确报错，不联网抓取。" +
+                        "只读取缓存文件本身，不修复 EPUB 缓存、不物化本地书章节、不触发远端恢复下载；" +
+                        "不修改书架、进度或书源。",
+                    inputSchema = ToolSchema(
+                        properties = buildJsonObject {
+                            put("url", stringProp("书本 bookUrl"))
+                            putJsonObject("index") {
+                                put("type", "integer")
+                                put("description", "章节序号；与 title 至少提供一个，同时提供时以 index 为准")
+                            }
+                            put("title", stringProp("章节标题，需与目录中的标题完全一致"))
+                        },
+                        required = listOf("url"),
+                    ),
+                    toolAnnotations = readAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) { request ->
+                    readToolCall {
+                        contentResult(
+                            request.arguments.str("url"),
+                            request.arguments.int("index"),
+                            request.arguments.str("title"),
+                        )
+                    }
+                },
+            )
+        )
+    }
+
     fun register(server: Server) {
-        server.addTool(
-            name = "get_bookshelf",
-            description = "只读列出本地书架上的书籍（不含临时书），可按书名或作者子串过滤并分页。" +
-                "不联网、不打开书籍、不修改书架或阅读进度。",
-            inputSchema = ToolSchema(
-                properties = buildJsonObject {
-                    put("search", stringProp("书名或作者子串，大小写不敏感"))
-                    putJsonObject("limit") {
-                        put("type", "integer")
-                        put("description", "返回条数，默认 50，范围 1..200")
-                    }
-                    putJsonObject("offset") {
-                        put("type", "integer")
-                        put("description", "跳过条数，默认 0")
-                    }
-                },
-                required = emptyList(),
-            ),
-            toolAnnotations = readAnnotations,
-        ) { request ->
-            readToolCall {
-                shelfResult(
-                    request.arguments.str("search"),
-                    request.arguments.int("limit"),
-                    request.arguments.int("offset"),
-                )
-            }
-        }
-
-        server.addTool(
-            name = "get_reading_progress",
-            description = "只读返回书籍已持久化的阅读进度和本机累计阅读时长。" +
-                "省略 url 时取书架中最近阅读的书；不打开书籍、不写回进度。",
-            inputSchema = ToolSchema(
-                properties = buildJsonObject {
-                    put("url", stringProp("可选的书本 bookUrl"))
-                },
-                required = emptyList(),
-            ),
-            toolAnnotations = readAnnotations,
-        ) { request ->
-            readToolCall {
-                progressResult(request.arguments.str("url"))
-            }
-        }
-
-        server.addTool(
-            name = "search_books",
-            description = "只读检索本地数据：省略 url 时在书架中按书名或作者匹配；" +
-                "传入 url 时在该书已缓存的章节目录中按标题匹配。不访问在线书源、不写搜索缓存。",
-            inputSchema = ToolSchema(
-                properties = buildJsonObject {
-                    put("key", stringProp("关键词；书架模式匹配书名/作者，章节模式匹配章节标题"))
-                    put("url", stringProp("可选的书本 bookUrl；提供时检索章节目录"))
-                    putJsonObject("limit") {
-                        put("type", "integer")
-                        put("description", "返回条数，默认 50，范围 1..200")
-                    }
-                },
-                required = listOf("key"),
-            ),
-            toolAnnotations = readAnnotations,
-        ) { request ->
-            readToolCall {
-                searchResult(
-                    request.arguments.str("key"),
-                    request.arguments.str("url"),
-                    request.arguments.int("limit"),
-                )
-            }
-        }
-
-        server.addTool(
-            name = "get_book_content",
-            description = "只读返回已持久化的章节缓存正文；缓存未命中时明确报错，不联网抓取。" +
-                "只读取缓存文件本身，不修复 EPUB 缓存、不物化本地书章节、不触发远端恢复下载；" +
-                "不修改书架、进度或书源。",
-            inputSchema = ToolSchema(
-                properties = buildJsonObject {
-                    put("url", stringProp("书本 bookUrl"))
-                    putJsonObject("index") {
-                        put("type", "integer")
-                        put("description", "章节序号；与 title 至少提供一个，同时提供时以 index 为准")
-                    }
-                    put("title", stringProp("章节标题，需与目录中的标题完全一致"))
-                },
-                required = listOf("url"),
-            ),
-            toolAnnotations = readAnnotations,
-        ) { request ->
-            readToolCall {
-                contentResult(
-                    request.arguments.str("url"),
-                    request.arguments.int("index"),
-                    request.arguments.str("title"),
-                )
-            }
-        }
+        register(McpToolRegistry(SdkServerToolHost(server)))
     }
 
     internal suspend fun shelfResult(

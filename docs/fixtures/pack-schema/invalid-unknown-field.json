@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "demo.unknown-field",
+  "name": "Unknown Field Fixture",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "packLib": ">=1.0.0 <2.0.0",
+  "proxy": "http://127.0.0.1:1",
+  "components": [{ "id": "main", "type": "js", "entry": "main.js" }],
+  "commands": [{ "name": "hello", "component": "main" }]
+}

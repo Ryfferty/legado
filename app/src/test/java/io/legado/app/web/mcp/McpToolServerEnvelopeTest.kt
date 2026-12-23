@@ -64,7 +64,7 @@ class McpToolServerEnvelopeTest {
     @Test
     fun `built-in handlers return coded envelopes without touching app storage`() = runBlocking {
         val server = newServer()
-        McpToolServer.registerTools(server)
+        McpToolServer.registerTools(server, builtinPermissions = enabledBuiltinPermissions())
         assertEquals(BUILTIN_TOOL_NAMES, server.tools.keys)
 
         val session = server.createSession(NoopTransport())
@@ -96,6 +96,7 @@ class McpToolServerEnvelopeTest {
                 saves++
                 source
             },
+            builtinPermissions = enabledBuiltinPermissions(),
         )
         val session = server.createSession(NoopTransport())
         val connection = server.clientConnection(session.sessionId)
@@ -204,6 +205,7 @@ class McpToolServerEnvelopeTest {
                 saves++
                 source
             },
+            builtinPermissions = enabledBuiltinPermissions(),
         )
         val session = server.createSession(NoopTransport())
         val connection = server.clientConnection(session.sessionId)
@@ -243,6 +245,7 @@ class McpToolServerEnvelopeTest {
         McpToolServer.registerTools(
             server,
             saveDeclarativeSource = { throw IllegalStateException("database unavailable") },
+            builtinPermissions = enabledBuiltinPermissions(),
         )
         val session = server.createSession(NoopTransport())
         val connection = server.clientConnection(session.sessionId)
@@ -302,6 +305,19 @@ class McpToolServerEnvelopeTest {
             .substringBefore("name = \"list_sources\"")
         assertTrue(handler.contains("debugSourceResult(log, timedOut, timeoutSec)"))
         assertFalse(handler.contains("ok("))
+    }
+
+    private fun enabledBuiltinPermissions(): McpBuiltinPermissionStore {
+        val file = java.io.File(
+            System.getProperty("java.io.tmpdir"),
+            "mcp-builtin-envelope-${System.nanoTime()}.json",
+        )
+        file.deleteOnExit()
+        val store = McpBuiltinPermissionStore(file)
+        McpBuiltinPermissionStore.BUILTIN_TOOLS.forEach { tool ->
+            assertTrue("failed to enable $tool", store.setEnabled(tool, true))
+        }
+        return store
     }
 
     private suspend fun callTool(

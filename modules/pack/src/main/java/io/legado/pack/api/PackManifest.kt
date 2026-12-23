@@ -573,6 +573,17 @@ class PackManifest(
     /** Already immutable; kept as a plain property to match the section pattern. */
     val ui: PackUi = ui
 
+    /**
+     * 批九 F3-03（W3-N）：`network.tlsPolicy` 的可选存储。null＝未声明＝不设档位
+     * ＝现行为零变化。主构造（20 参）与 [copy]（20 参）的 JVM 描述符保持不变，
+     * 新字段只经 [copyWithTlsPolicy]（带默认值的新路径）写入；旧构造路径恒为 null。
+     */
+    private var tlsPolicyValue: TlsPolicy? = null
+
+    /** Optional preset TLS policy from `network.tlsPolicy`; null when undeclared. */
+    val tlsPolicy: TlsPolicy?
+        get() = tlsPolicyValue
+
     init {
         require(schemaVersion >= 1) { "schemaVersion must be >= 1" }
         require(name.isNotBlank() && name.length <= 128) { "invalid manifest name" }
@@ -723,7 +734,56 @@ class PackManifest(
         hooks = hooks,
         tasks = tasks,
         deviceProfile = deviceProfile,
-    )
+    ).also { it.tlsPolicyValue = this.tlsPolicy }
+
+    /**
+     * 批九 F3-03 加法复制路径（带默认值）。旧 20 参 [copy] 的描述符保持不变；
+     * 本方法复制当前实例并可选覆盖 [tlsPolicy]，未给出时沿用当前值。
+     */
+    fun copyWithTlsPolicy(
+        schemaVersion: Int = this.schemaVersion,
+        id: PackId = this.id,
+        name: String = this.name,
+        version: String = this.version,
+        versionCode: Long = this.versionCode,
+        packLib: VersionRange = this.packLib,
+        components: List<ComponentSpec> = this.components,
+        commands: List<CommandSpec> = this.commands,
+        description: String = this.description,
+        author: String = this.author,
+        capabilities: Set<PackCapability> = this.capabilities,
+        network: NetworkPolicy = this.network,
+        mcpTools: List<ToolSpec> = this.mcpTools,
+        apiRoutes: List<RouteSpec> = this.apiRoutes,
+        selfTests: List<SelfTestSpec> = this.selfTests,
+        ttsEngines: List<TtsEngineSpec> = this.ttsEngines,
+        ui: PackUi = this.ui,
+        hooks: List<HookSpec> = this.hooks,
+        tasks: List<TaskSpec> = this.tasks,
+        deviceProfile: PackDeviceProfile? = this.deviceProfile,
+        tlsPolicy: TlsPolicy? = this.tlsPolicy,
+    ): PackManifest = PackManifest(
+        schemaVersion = schemaVersion,
+        id = id,
+        name = name,
+        version = version,
+        versionCode = versionCode,
+        packLib = packLib,
+        components = components,
+        commands = commands,
+        description = description,
+        author = author,
+        capabilities = capabilities,
+        network = network,
+        mcpTools = mcpTools,
+        apiRoutes = apiRoutes,
+        selfTests = selfTests,
+        ttsEngines = ttsEngines,
+        ui = ui,
+        hooks = hooks,
+        tasks = tasks,
+        deviceProfile = deviceProfile,
+    ).also { it.tlsPolicyValue = tlsPolicy }
 
     override fun equals(other: Any?): Boolean =
         other is PackManifest &&
@@ -739,6 +799,7 @@ class PackManifest(
             author == other.author &&
             capabilities == other.capabilities &&
             network == other.network &&
+            tlsPolicy == other.tlsPolicy &&
             mcpTools == other.mcpTools &&
             apiRoutes == other.apiRoutes &&
             selfTests == other.selfTests &&
@@ -761,6 +822,7 @@ class PackManifest(
         result = 31 * result + author.hashCode()
         result = 31 * result + capabilities.hashCode()
         result = 31 * result + network.hashCode()
+        result = 31 * result + (tlsPolicy?.hashCode() ?: 0)
         result = 31 * result + mcpTools.hashCode()
         result = 31 * result + apiRoutes.hashCode()
         result = 31 * result + selfTests.hashCode()

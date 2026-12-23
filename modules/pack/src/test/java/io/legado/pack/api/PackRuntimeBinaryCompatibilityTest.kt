@@ -325,6 +325,63 @@ class PackRuntimeBinaryCompatibilityTest {
         )
     }
 
+    @Test
+    fun packManifestKeepsLegacyConstructorAndCopyDescriptors() {
+        val type = PackManifest::class.java
+        // Batch 9 (W3-N): tlsPolicy is additive through copyWithTlsPolicy; the
+        // legacy 20-argument constructor (id/versionCode/network unboxed as in
+        // the HEAD descriptor) and the 20-argument copy / copy$default must
+        // keep their exact JVM shapes for already-compiled consumers.
+        val legacyParams = listOf<Class<*>>(
+            Integer.TYPE,
+            String::class.java,
+            String::class.java,
+            String::class.java,
+            java.lang.Long.TYPE,
+            VersionRange::class.java,
+            List::class.java,
+            List::class.java,
+            String::class.java,
+            String::class.java,
+            Set::class.java,
+            NetworkPolicy::class.java,
+            List::class.java,
+            List::class.java,
+            List::class.java,
+            List::class.java,
+            PackUi::class.java,
+            List::class.java,
+            List::class.java,
+            PackDeviceProfile::class.java,
+        )
+        assertTrue(
+            "20-argument PackManifest constructor must keep its descriptor",
+            type.declaredConstructors.any { ctor -> ctor.parameterTypes.toList() == legacyParams },
+        )
+        val copy = type.declaredMethods.firstOrNull { method ->
+            method.name.startsWith("copy") && method.parameterCount == 20 &&
+                method.returnType == PackManifest::class.java
+        }
+        assertNotNull("the legacy 20-argument copy must remain", copy)
+        assertEquals(legacyParams, copy!!.parameterTypes.toList())
+        val copyDefault = type.declaredMethods.firstOrNull { method ->
+            method.name.startsWith("copy") && !method.name.startsWith("copyWith") &&
+                method.name.endsWith("\$default") && Modifier.isStatic(method.modifiers)
+        }
+        assertNotNull("copy\$default must remain static and intact", copyDefault)
+        assertEquals(23, copyDefault!!.parameterCount)
+
+        val manifest = TestPacks.parseValid(
+            TestPacks.manifestJson(
+                network = """{"mode":"patterns","patterns":["example.com"],"tlsPolicy":"compatible"}""",
+            ),
+        )
+        assertEquals(TlsPolicy.COMPATIBLE, manifest.tlsPolicy)
+        val getter = type.getMethod("getTlsPolicy")
+        assertEquals(TlsPolicy.COMPATIBLE, getter.invoke(manifest))
+        assertEquals(TlsPolicy.COMPATIBLE, manifest.copy().tlsPolicy)
+    }
+
     // --- fixture plumbing ---------------------------------------------------
 
     private fun descriptor(returnType: Class<*>, parameters: Array<Class<*>>): String =

@@ -131,8 +131,13 @@ class McpApplicationTest {
         tokenRequired: Boolean = true,
     ) {
         configureMcp(
-            tokenRequiredProvider = { tokenRequired },
-            tokenProvider = { "secret" },
+            authSnapshotProvider = {
+                io.legado.app.help.config.McpAuthSnapshot(
+                    required = tokenRequired,
+                    token = "secret",
+                    generation = 1L,
+                )
+            },
             unauthorizedMessage = { "unauthorized" },
             allowedHosts = listOf("localhost"),
             allowedOrigins = listOf("http://localhost"),

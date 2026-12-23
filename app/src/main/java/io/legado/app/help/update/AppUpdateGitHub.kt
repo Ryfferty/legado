@@ -6,11 +6,6 @@ import io.legado.app.R
 import io.legado.app.constant.AppConst
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.coroutine.Coroutine
-import io.legado.app.help.http.newCallResponse
-import io.legado.app.help.http.okHttpClient
-import io.legado.app.help.http.text
-import io.legado.app.utils.GSON
-import io.legado.app.utils.fromJsonArray
 import kotlinx.coroutines.CoroutineScope
 import splitties.init.appCtx
 
@@ -18,92 +13,29 @@ import splitties.init.appCtx
 @Suppress("unused")
 object AppUpdateGitHub : AppUpdate.AppUpdateInterface {
 
-    private val checkVariant: AppVariant
-        get() = AppConst.appInfo.appVariant.takeUnless { it == AppVariant.UNKNOWN }
-            ?: AppVariant.OFFICIAL
-
-    private suspend fun getLatestRelease(): List<AppReleaseInfo> {
-        val lastReleaseUrl =
-            "https://api.github.com/repos/Ryfferty/legado/releases?per_page=30"
-        val res = okHttpClient.newCallResponse {
-            url(lastReleaseUrl)
-        }
-        if (!res.isSuccessful) {
-            throw NoStackTraceException("获取新版本出错(${res.code})")
-        }
-        val body = res.body.text()
-        if (body.isBlank()) {
-            throw NoStackTraceException("获取新版本出错")
-        }
-        val releases = GSON.fromJsonArray<GithubRelease>(body).getOrElse {
-                throw NoStackTraceException("获取新版本出错 " + it.localizedMessage)
-        }
-        return releases
-            .filterNot { it.isPreRelease }
-            .flatMap { it.gitReleaseToAppReleaseInfo() }
-            .sortedByDescending { it.createdAt }
-    }
-
-    private suspend fun getBetaRelease(): List<AppReleaseInfo> {
-        val res = okHttpClient.newCallResponse {
-            url("https://api.github.com/repos/Ryfferty/legado/releases/tags/beta")
-        }
-        if (!res.isSuccessful) {
-            throw NoStackTraceException(
-                "${appCtx.getString(R.string.check_beta_update_failed)}(${res.code})"
-            )
-        }
-        val body = res.body.text()
-        if (body.isBlank()) {
-            throw NoStackTraceException(appCtx.getString(R.string.check_beta_update_failed))
-        }
-        return runCatching {
-            GSON.fromJson(body, GithubRelease::class.java).gitReleaseToAppReleaseInfo()
-        }.getOrElse {
-            throw NoStackTraceException(
-                appCtx.getString(R.string.check_beta_update_failed) + " " + it.localizedMessage
-            )
-        }
-    }
-
     override fun check(
         scope: CoroutineScope,
     ): Coroutine<AppUpdate.UpdateInfo> {
         return Coroutine.async(scope) {
-            selectUpdateRelease(
-                releases = getLatestRelease(),
-                appVariant = checkVariant,
+            val outcome = AppUpdateChecker.checkNow(
                 currentVersionName = AppConst.appInfo.versionName,
+                currentVersionCode = AppConst.appInfo.versionCode,
                 supportedAbis = Build.SUPPORTED_ABIS.toList(),
-                currentVersionCode = AppConst.appInfo.versionCode
+                appVariant = AppConst.appInfo.appVariant
             )
-                ?.let { return@async it.toUpdateInfo() }
-            throw NoStackTraceException("已是最新版本")
-        }.timeout(10000)
-    }
-
-    fun checkBeta(scope: CoroutineScope): Coroutine<AppUpdate.UpdateInfo> {
-        return Coroutine.async(scope) {
-            val variant = AppConst.betaUpdateVariant
-                ?: throw NoStackTraceException(appCtx.getString(R.string.beta_update_unsupported))
-            val releases = getBetaRelease()
-            selectUpdateRelease(
-                releases = releases,
-                appVariant = variant,
-                currentVersionName = AppConst.appInfo.versionName,
-                supportedAbis = Build.SUPPORTED_ABIS.toList(),
-                currentVersionCode = AppConst.appInfo.versionCode
-            )
-                ?.let { return@async it.toUpdateInfo(isBeta = true) }
-            if (releases.any {
-                    it.appVariant == variant && it.isNewerThan(
-                        AppConst.appInfo.versionName,
-                        AppConst.appInfo.versionCode
-                    )
-                }) {
-                throw NoStackTraceException(appCtx.getString(R.string.beta_update_no_compatible_apk))
+            when (outcome) {
+                is UpdateCheckOutcome.Available -> outcome.candidate.toUpdateInfo()
+                is UpdateCheckOutcome.Latest -> throw NoStackTraceException("已是最新版本")
+                is UpdateCheckOutcome.Failed -> throw NoStackTraceException(
+                    when (outcome.code) {
+                        UpdateCheckCode.NO_COMPATIBLE_ABI ->
+                            appCtx.getString(R.string.update_no_compatible_apk)
+                        UpdateCheckCode.TIMEOUT ->
+                            appCtx.getString(R.string.update_check_timeout)
+                        else -> outcome.message
+                    }
+                )
             }
-            throw NoStackTraceException(appCtx.getString(R.string.latest_beta_version))
         }.timeout(10000)
     }
 }

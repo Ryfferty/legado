@@ -17,11 +17,13 @@ import io.legado.pack.api.PackProxyTransport
 import io.legado.pack.api.PackResourceLimits
 import io.legado.pack.api.PackRuntimeNetwork
 import io.legado.pack.api.PackTimeoutException
+import io.legado.pack.api.TlsPolicy
 import io.legado.pack.diagnostics.PackHttpEvent
 import io.legado.pack.diagnostics.PackMetricsTracker
 import io.legado.pack.diagnostics.Redaction
 import okhttp3.Call
 import okhttp3.ConnectionPool
+import okhttp3.ConnectionSpec
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -56,7 +58,22 @@ import java.util.concurrent.atomic.AtomicLong
  * * Redirects are followed manually, so every hop re-checks the domain policy,
  *   cancellation and deadline, and credentials/cookies are stripped when the
  *   host changes.
+ * * Batch 9 (W3-T T1): a redirect received over HTTPS is never followed to a
+ *   plaintext `http` target, same host or cross host, on the Direct and the
+ *   proxy path alike. The hop is refused before any connection is attempted
+ *   with `PERMISSION_DENIED` and `path = http.redirect`. Only a pack's own
+ *   explicit initial `http` request keeps the pre-existing plaintext behavior.
  * * Response bodies are bounded while streaming, not after reading everything.
+ * * Batch 9 (W3-N, F3-03): an optional preset [TlsPolicy] (manifest
+ *   `network.tlsPolicy` or the single-file `@networkTls` header) selects a
+ *   fixed [ConnectionSpec] list on both base builders (Direct and proxy
+ *   base). Named-jar and per-request clients derive through `newBuilder()`
+ *   and inherit it. Undeclared leaves the OkHttp defaults untouched;
+ *   `modern` is the same `[MODERN_TLS, CLEARTEXT]` list; `compatible` is
+ *   `[COMPATIBLE_TLS, MODERN_TLS, CLEARTEXT]`; `restricted` is
+ *   `[RESTRICTED_TLS]` only, so plaintext HTTP is refused at the connection
+ *   layer. No arbitrary cipher list, custom spec or certificate bypass is
+ *   opened by these presets.
  * * Batch 8: the call-level [PackRuntimeNetwork] side-load selects a host
  *   transport per call. Proxy transports are cached per scope by their
  *   host-provided cache key (at most [MaxProxyClients] keys, on top of the
@@ -97,6 +114,103 @@ public class PackHttpClientImpl(
     private class ProxyClientEntry(val base: OkHttpClient) {
         /** (proxy key, jar identity) -> derived client sharing the base pool/dispatcher. */
         val derivedByJar = LinkedHashMap<PackCookieJar, OkHttpClient>()
+    }
+
+    /**
+     * Additive test seam (batch 9, W3-T T1). It is applied to the Direct
+     * builder and to every proxy base builder right before `build()`; the
+     * public constructor leaves it as the identity function, so production
+     * clients are assembled exactly as before. It runs under [lock] and must
+     * stay side-effect free and non-blocking. It never takes part in request
+     * handling, redirect following or any policy check.
+     */
+    private var baseClientCustomizer: (OkHttpClient.Builder) -> OkHttpClient.Builder = { it }
+
+    /**
+     * 批九 F3-03（W3-N）：manifest `network.tlsPolicy` 的预设档位；null＝未声明
+     * ＝不设置 `connectionSpecs`、保持 OkHttp 默认行为零变化。旧 8 参主构造
+     * 路径恒为 null。
+     */
+    private var tlsPolicy: TlsPolicy? = null
+
+    /**
+     * 测试缝（加法副构造；生产不调用）。仅同模块测试用它给回环 TLS mock 注入
+     * 仅信任该 mock 证书的 [OkHttpClient.Builder] 装配；公共主构造及其描述符不变。
+     */
+    internal constructor(
+        policy: NetworkPolicy,
+        openNetworkApproved: Boolean,
+        cookieFile: java.io.File,
+        limits: PackResourceLimits,
+        guard: PackEpochGuard,
+        tracker: PackMetricsTracker,
+        onDiagnostic: (requestId: String?, diagnostic: PackDiagnostic) -> Unit,
+        onHttpEvent: (requestId: String, event: PackHttpEvent) -> Unit,
+        baseClientCustomizer: (OkHttpClient.Builder) -> OkHttpClient.Builder,
+    ) : this(
+        policy = policy,
+        openNetworkApproved = openNetworkApproved,
+        cookieFile = cookieFile,
+        limits = limits,
+        guard = guard,
+        tracker = tracker,
+        onDiagnostic = onDiagnostic,
+        onHttpEvent = onHttpEvent,
+    ) {
+        this.baseClientCustomizer = baseClientCustomizer
+    }
+
+    /**
+     * 批九 F3-03（W3-N）加法副构造：生产由 manager 传入 manifest 的 tlsPolicy。
+     * 公共 8 参主构造及其描述符保持不变，默认不设档位。
+     */
+    internal constructor(
+        policy: NetworkPolicy,
+        openNetworkApproved: Boolean,
+        cookieFile: java.io.File,
+        limits: PackResourceLimits,
+        guard: PackEpochGuard,
+        tracker: PackMetricsTracker,
+        onDiagnostic: (requestId: String?, diagnostic: PackDiagnostic) -> Unit,
+        onHttpEvent: (requestId: String, event: PackHttpEvent) -> Unit,
+        tlsPolicy: TlsPolicy?,
+    ) : this(
+        policy = policy,
+        openNetworkApproved = openNetworkApproved,
+        cookieFile = cookieFile,
+        limits = limits,
+        guard = guard,
+        tracker = tracker,
+        onDiagnostic = onDiagnostic,
+        onHttpEvent = onHttpEvent,
+    ) {
+        this.tlsPolicy = tlsPolicy
+    }
+
+    /** 批九 F3-03：同时带档位与测试缝的加法副构造（仅同模块测试使用）。 */
+    internal constructor(
+        policy: NetworkPolicy,
+        openNetworkApproved: Boolean,
+        cookieFile: java.io.File,
+        limits: PackResourceLimits,
+        guard: PackEpochGuard,
+        tracker: PackMetricsTracker,
+        onDiagnostic: (requestId: String?, diagnostic: PackDiagnostic) -> Unit,
+        onHttpEvent: (requestId: String, event: PackHttpEvent) -> Unit,
+        tlsPolicy: TlsPolicy?,
+        baseClientCustomizer: (OkHttpClient.Builder) -> OkHttpClient.Builder,
+    ) : this(
+        policy = policy,
+        openNetworkApproved = openNetworkApproved,
+        cookieFile = cookieFile,
+        limits = limits,
+        guard = guard,
+        tracker = tracker,
+        onDiagnostic = onDiagnostic,
+        onHttpEvent = onHttpEvent,
+    ) {
+        this.tlsPolicy = tlsPolicy
+        this.baseClientCustomizer = baseClientCustomizer
     }
 
     /** Per-execute mutable state; never stored on a cached transport or client. */
@@ -345,6 +459,43 @@ public class PackHttpClientImpl(
                     )
                     throw invalid("HTTP redirect location is not an acceptable http(s) URL")
                 }
+                val nextMethod = when {
+                    response.code == 303 -> "GET"
+                    (response.code == 301 || response.code == 302) && method == "POST" -> "GET"
+                    else -> method
+                }
+                if (url.isHttps && !next.isHttps) {
+                    // Batch 9 (W3-T T1): a redirect that was received over HTTPS
+                    // must not continue in plaintext, whoever the target host
+                    // is and whichever transport is in use. The hop is refused
+                    // here, before anything of this request - headers, cookies
+                    // or body - can reach the http target. An initial request
+                    // the pack made to http itself is not a redirect and never
+                    // comes through here.
+                    response.close()
+                    cancelHandle.close()
+                    activeCalls.remove(okCall)
+                    val denied = PackDiagnostic(
+                        code = PackErrorCode.PERMISSION_DENIED,
+                        message = "HTTPS to HTTP redirect downgrade is not allowed",
+                        path = "http.redirect",
+                        details = mapOf("host" to next.host),
+                    )
+                    // Same shape as the allowlist denial of a later hop: the
+                    // event names the hop that was refused and its target host.
+                    emitEvent(
+                        call = call,
+                        event = "http.denied",
+                        httpSequence = httpSequence,
+                        hop = hop + 1,
+                        transport = transportLabel,
+                        proxyEndpoint = endpointText,
+                        targetHost = next.host,
+                        method = nextMethod,
+                        outcome = denied.code.wire,
+                    )
+                    throw PackException(denied)
+                }
                 redirects++
                 if (redirects > MaxRedirects) {
                     response.close()
@@ -356,13 +507,11 @@ public class PackHttpClientImpl(
                     )
                     throw invalid("HTTP redirect limit ($MaxRedirects) exceeded")
                 }
-                if (!next.host.equals(url.host, ignoreCase = true) || (url.isHttps && !next.isHttps)) {
+                if (!next.host.equals(url.host, ignoreCase = true)) {
+                    // A same-host https→http hop is refused above, so a host
+                    // change is the only case left: credentials and cookies
+                    // are still stripped for it.
                     headers = stripSensitiveHeaders(headers)
-                }
-                val nextMethod = when {
-                    response.code == 303 -> "GET"
-                    (response.code == 301 || response.code == 302) && method == "POST" -> "GET"
-                    else -> method
                 }
                 if (nextMethod == "GET" && method != "GET") {
                     body = null
@@ -509,13 +658,14 @@ public class PackHttpClientImpl(
     private fun client(): OkHttpClient {
         synchronized(lock) {
             client?.let { return it }
-            val created = OkHttpClient.Builder()
+            val builder = OkHttpClient.Builder()
                 .cookieJar(cookieJar)
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .retryOnConnectionFailure(false)
                 .connectionPool(ConnectionPool(2, 5, TimeUnit.MINUTES))
-                .build()
+            connectionSpecsFor(tlsPolicy)?.let { builder.connectionSpecs(it) }
+            val created = baseClientCustomizer(builder).build()
             client = created
             return created
         }
@@ -567,7 +717,7 @@ public class PackHttpClientImpl(
                 ),
             )
         }
-        val base = newProxyBaseBuilder(transport).build()
+        val base = baseClientCustomizer(newProxyBaseBuilder(transport)).build()
         val entry = ProxyClientEntry(base)
         proxyClients[transport.cacheKey] = entry
         return entry
@@ -591,6 +741,7 @@ public class PackHttpClientImpl(
             .followSslRedirects(false)
             .retryOnConnectionFailure(false)
             .connectionPool(ConnectionPool(2, 5, TimeUnit.MINUTES))
+        connectionSpecsFor(tlsPolicy)?.let { builder.connectionSpecs(it) }
         val socketFactory = transport.socketFactory
         when {
             socketFactory != null -> {
@@ -1168,6 +1319,23 @@ public class PackHttpClientImpl(
          * unbounded number of persisted jar files.
          */
         const val MaxNamedJars = 8
+
+        /**
+         * 批九 F3-03 三档预设：只用 OkHttp 既有 [ConnectionSpec] 常量，不开放任意
+         * cipher、自定义 spec 或证书校验绕过。null＝未声明＝不设置（保持 OkHttp 默认
+         * `[MODERN_TLS, CLEARTEXT]` 不变）。
+         */
+        private fun connectionSpecsFor(tlsPolicy: TlsPolicy?): List<ConnectionSpec>? = when (tlsPolicy) {
+            null -> null
+            TlsPolicy.MODERN -> listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT)
+            TlsPolicy.COMPATIBLE -> listOf(
+                ConnectionSpec.COMPATIBLE_TLS,
+                ConnectionSpec.MODERN_TLS,
+                ConnectionSpec.CLEARTEXT,
+            )
+
+            TlsPolicy.RESTRICTED -> listOf(ConnectionSpec.RESTRICTED_TLS)
+        }
 
         private const val PROXY_AUTHORIZATION = "proxy-authorization"
         private const val MaxUrlChars = 8_192

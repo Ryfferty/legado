@@ -5,14 +5,16 @@
 - 宿主管理工具：`app/src/main/java/io/legado/app/web/mcp/McpPackTools.kt`
 - 包工具投影：`app/src/main/java/io/legado/app/web/mcp/PackMcpBridge.kt`
 - 响应封套：`app/src/main/java/io/legado/app/web/mcp/PackMcpJson.kt`、`app/src/main/java/io/legado/app/help/pack/PackJson.kt`
-- 保留名：`app/src/main/java/io/legado/app/help/pack/HostMcpToolNames.kt`
+- 保留名与统一注册：`app/src/main/java/io/legado/app/help/pack/HostMcpToolNames.kt`、`app/src/main/java/io/legado/app/web/mcp/McpToolDescriptor.kt`、`McpToolRegistry.kt`、`McpLayerPolicy.kt`
+- 批九 24 新工具完整 schema／授权矩阵／边界／示例：`docs/mcp-debug.md`（O8 交付；与本文互引）
 - 自检报告：`modules/pack/src/main/java/io/legado/pack/diagnostics/SelfTestReportStore.kt`、`modules/pack/src/main/java/io/legado/pack/api/PackResults.kt`、`modules/pack/src/main/java/io/legado/pack/diagnostics/SelfTestReportProjector.kt`、`app/src/main/java/io/legado/app/help/pack/PackLogExport.kt`（契约断言：`app/src/test/java/io/legado/app/web/mcp/PackSelfTestJsonContractTest.kt`）
 
 ## 1. 端点与鉴权
 
-- MCP 默认端口 **1236**、路径 `/mcp`、令牌头 `X-Legado-Token`（`AppConfig.kt:572` mcpPort 缺省 1236、`McpService.kt:226`、`McpAccess.kt:8` `TOKEN_HEADER`；路径 `/mcp` 依据工作区 AGENTS.md）。
-- 所有工具（宿主管理工具与包工具）一律要求令牌；**包工具不豁免**（`McpPackTools.kt:27` 注释明确）。
-- `docs` 中的 1234 端口为历史示例，不是本 fork 默认值。
+- MCP 默认端口 **1236**、路径 `/mcp`、令牌头 `X-Legado-Token`（`AppConfig.kt:585-588` mcpPort 缺省 1236、`McpService.kt`、`McpAccess.kt` `TOKEN_HEADER`；路径 `/mcp` 依据 `McpAccess.PATH`）。
+- Web 服务默认端口 **1122**（`AppConfig.kt:579-580` webPort 缺省 1122），与 MCP 服务相互独立；`docs`/`api.md` 中的 **1234** 端口是历史示例/旧文档示例，不是本 fork 默认值。
+- 所有工具（宿主管理工具、批九 24 新工具与动态包工具）一律受全局 `X-Legado-Token` 保护（保护开启时缺/错令牌 HTTP 401，在 JSON-RPC 解析前）；**包工具不豁免**。
+- 新 C/E 工具另有控制层准入，见 §7 与 `docs/mcp-debug.md` §1。
 
 ## 2. 响应封套
 
@@ -22,8 +24,10 @@
 { "code": "OK", "data": { ... }, "message": null, "isError": false }
 ```
 
-- 成功：`code = "OK"`、`isError = false`（`PackJson.kt:41`）。
-- 失败：`code` 为 `PackErrorCode` wire 值（如 `PACK_NOT_FOUND`、`INVALID_REQUEST`）或 `REPORT_NOT_FOUND`，`isError = true`；诊断失败时 `data` 为完整 `PackDiagnostic` 对象（code/message/path/details）。
+- 成功：`code = "OK"`、`isError = false`（`PackJson.kt`）。
+- 旧 26 工具失败：`code` 为 `PackErrorCode` wire 值（如 `PACK_NOT_FOUND`、`INVALID_REQUEST`）或 `REPORT_NOT_FOUND`，`isError = true`；诊断失败时 `data` 为完整 `PackDiagnostic` 对象（code/message/path/details）。
+- 批九 24 新工具失败：`code` 可为新增 MCP 码 `CONTROL_LAYER_LOCKED`、`TOOL_DISABLED`、`DIAGNOSTICS_UNAVAILABLE`、`CURSOR_EXPIRED`、`SUBSCRIPTION_LIMIT`、`SUBSCRIPTION_NOT_FOUND`、`IMPORT_PREVIEW_EXPIRED`、`IMPORT_CONFIRMATION_MISMATCH`、`PRECONDITION_FAILED` 或沿用码；`data` 统一 `{"schemaVersion":1,"reason":"<≤128 字节>","guidance":"<string|null>"}`，`message` 非空。完整枚举见 `docs/mcp-debug.md` §2.2。
+- `pack_call`（E）经包运行时得到的成功/失败结果沿用 `PackJson.result` 六键 `{code,data,message,isError,requestId,elapsedMs}`；准入前失败使用上面的新失败封套（不伪造 `requestId`）。
 - 超时/取消映射为 `TIMEOUT`/`CANCELLED`，不会伪装成成功。
 - 宿主内置工具也使用同一封套：`McpToolServer` 的 13 个书源/调试工具和 `McpReadTools` 的 4 个阅读工具。
   内置工具另有 `NOT_FOUND`、`BUSY`、`SERVICE_UNAVAILABLE`、`SCRIPT_ERROR` 错误码。
@@ -87,6 +91,21 @@
 - **生命周期**：计数属于当前进程内 record，不持久化、无时序采样；reimport 换代时 generation 自增并归零计数，disable/enable 保留当前 record 计数。快照各子项在各自锁/文件系统下读取，非全局原子；读取期间换代以 `CANCELLED` 失败，不把两代数据拼在一起。
 - **范围**：只覆盖框架中介路径。可信 DEX/native 自开 socket/线程可绕过计数；`caches.js`/`caches.dex` 是宿主共享 provider 状态，不是本包独占占用；HTTP 缓存用量是客户端条目数，不是连接池字节。
 - **版本边界**：`pack_metrics` 自宿主 `3.26121801`（versionCode `38551`）起提供。更早的宿主没有该工具（`tools/list` 不出现，按未知工具失败）；既有 `pack_selftest`/`pack_selftest_report` 报告 schema 不因本工具改变，X3 计量字段只出现在 `pack_metrics` 的 `data` 中。
+
+### 3.2 静态 50 工具总表（26 旧 + 24 新）与动态包工具
+
+宿主静态工具共 **50** 个（全部由 `McpToolRegistry` 的 `McpToolDescriptor` 派生，无第二份硬编码名单；动态包工具另计）：
+
+| 组 | 数量 | 工具名 | 授权层 | 默认门 / 说明 |
+| --- | --- | --- | --- | --- |
+| 旧内置（`McpToolServer` 13 + `McpReadTools` 4） | 17 | `save_source` `debug_source` `list_sources` `get_source` `delete_sources` `get_http_logs` `get_http_log` `set_http_log_recording` `get_cookies` `set_cookie` `clear_cookies` `eval_js` `check_source` `get_bookshelf` `get_reading_progress` `search_books` `get_book_content` | 四数据写 `save_source`/`delete_sources`/`set_cookie`/`clear_cookies` 为 `LEGACY_O7`；其余 13 为 `LEGACY` | 仅四件默认关（`TOOL_DISABLED`）；其余保持既有全局令牌语义，不套新控制锁 |
+| 旧包管理（`McpPackTools`） | 9 | `pack_list` `pack_info` `pack_selftest` `pack_selftest_report` `pack_tool_permissions` `pack_set_write_tool` `pack_set_enabled` `pack_uninstall` `pack_metrics` | 全部 `LEGACY` | 不套 O7/控制锁；`pack_metrics` 为批八只读计量快照 |
+| 批九 R 只读内省/观测 | 13 | `get_app_state` `get_database_stats` `get_storage_stats` `get_app_settings` `get_update_state` `get_app_logs` `get_crash_logs` `get_pack_events` `get_read_aloud_state` `get_mcp_permissions` `subscribe_app_events` `unsubscribe_app_events` `get_app_events` | 全部 `READ_DIAGNOSTIC` | 无逐工具授权门、不检查控制锁；仍继承全局令牌与 Host/Origin；`annotations.readOnlyHint=true, openWorldHint=false` |
+| 批九 C 控制 | 10 | `pack_import_prepare` `pack_import_commit` `pack_import_discard` `check_app_update` `navigate_app` `set_app_setting` `control_app_service` `control_read_aloud` `set_reading_progress` `set_mcp_tool_enabled` | 全部 `CONTROL` | 保护开启 + 非空令牌 + 请求级认证证明（代次匹配）才放行；否则 `CONTROL_LAYER_LOCKED`；`pack_import_prepare` 的 `openWorldHint=true`，其余 `false` |
+| 批九 E 执行 | 1 | `pack_call` | `EXECUTION` | 同控制层门 + 宿主命令授权/包门；`readOnlyHint=false, openWorldHint=true` |
+| 动态包工具 | 另计 | manifest `mcpTools` 声明的裸名工具（如 `demo_add`）经 `PackMcpBridge` 安装，`owner=PACK` + `packRef` | 全部 `LEGACY` | 不得命中 50 个保留名（大小写不敏感）；`write:true` 默认不授权；禁用/卸载/升级即时撤销注册 |
+
+**50 静态工具合计**：17 + 9 + 13 + 10 + 1 = **50**（= 旧 26 + 新 24）。批九 24 新工具的完整 input/output JSON Schema、授权矩阵、错误枚举、SSE 契约与示例见 **`docs/mcp-debug.md`**；旧 26 工具的详细信息见 `api.md`（17 内置）与本文 §3（9 包管理）。
 
 ## 4. 自检报告结构（MCP data / 磁盘 JSON / logs.zip 投影）
 
@@ -343,9 +362,13 @@ MCP `pack_selftest` 返回的完整封套（`structuredContent`）：
 ## 5. 包声明工具的注册（`PackMcpBridge.kt`）
 
 - 包 manifest 的 `mcpTools` 由 bridge 投影到**全局共享**的一个 MCP Server，注册名就是 manifest 里的**裸工具名**（如 `demo_add`），不加前缀（`PackMcpBridge.kt:150` `desired[spec.name]`、`installLocked` `Tool(name = name…)`）。
-- **保留名**（大小写不敏感）不得使用，manifest 校验即报 `TOOL_CONFLICT`（`HostMcpToolNames.RESERVED`）：
-  - BUILTIN：`save_source`、`debug_source`、`list_sources`、`get_source`、`delete_sources`、`get_http_logs`、`get_http_log`、`set_http_log_recording`、`get_cookies`、`set_cookie`、`clear_cookies`、`eval_js`、`check_source`、`get_bookshelf`、`get_reading_progress`、`search_books`、`get_book_content`
-  - PACK_MANAGEMENT：上表 9 个 `pack_*` 工具（含只读 `pack_metrics`）
+- **保留名**（大小写不敏感）不得使用，manifest 校验即报 `TOOL_CONFLICT`（`HostMcpToolNames.RESERVED`，共 50 个静态宿主名；`tools/pack-check.html` 的 `HOST_RESERVED_TOOLS` 镜像由 `tools/pack-check.test.mjs` 逐项核对）：
+  - BUILTIN（17）：`save_source`、`debug_source`、`list_sources`、`get_source`、`delete_sources`、`get_http_logs`、`get_http_log`、`set_http_log_recording`、`get_cookies`、`set_cookie`、`clear_cookies`、`eval_js`、`check_source`、`get_bookshelf`、`get_reading_progress`、`search_books`、`get_book_content`
+  - PACK_MANAGEMENT（9）：上表 9 个 `pack_*` 工具（含只读 `pack_metrics`）
+  - READ_DIAGNOSTIC（13）：`get_app_state`、`get_database_stats`、`get_storage_stats`、`get_app_settings`、`get_update_state`、`get_app_logs`、`get_crash_logs`、`get_pack_events`、`get_read_aloud_state`、`get_mcp_permissions`、`subscribe_app_events`、`unsubscribe_app_events`、`get_app_events`
+  - CONTROL（10）：`pack_import_prepare`、`pack_import_commit`、`pack_import_discard`、`check_app_update`、`navigate_app`、`set_app_setting`、`control_app_service`、`control_read_aloud`、`set_reading_progress`、`set_mcp_tool_enabled`
+  - EXECUTION（1）：`pack_call`
+- 统一注册器（M-01）对动态工具做 `owner=PACK` + `packRef` 管理：保留名与大小写冲突拒绝；`removePackTool` 只删除同包条目，`remove/retry` 不误删宿主工具；动态桥仍消费 `PackRegistry` 快照并复验 manager；同一注册器驱动 `tools/list` 与 `notifications/tools/list_changed`。
 - 同名冲突在注册表阶段报 `REGISTRATION_CONFLICT`/`TOOL_CONFLICT`；注册失败的包会得到告警（可通过 `pack_list`/`pack_info` 的 `mcpWarnings` 读取），不静默丢弃。
 - 注册的 `Tool` 带注解：读工具 `readOnlyHint=true`；写工具 `destructiveHint=true`；并带元数据：
   ```json
@@ -410,9 +433,18 @@ MCP `pack_selftest` 返回的完整封套（`structuredContent`）：
 - JS 命令运行在 Rhino 沙箱（详见 `docs/pack-api.md` §2）；DEX/native 命令是进程内可信代码，协议上不宣称同等沙箱隔离。
 - 工具级写授权、`network=open` 导入确认、权限摘要绑定 revision/hash 的确认流在宿主 UI 与 `PackGrant` 中落实。
 
+**批九分层授权（与 `docs/mcp-debug.md` §1 一致）**：
+
+- **旧 26 / 动态包工具 = `LEGACY`**：原全局令牌与 Host/Origin 语义不变，不套新控制锁；动态包工具保持 `PackMcpBridge` isWrite 检查与包授权。
+- **O7 四数据写工具默认关**：仅 `save_source`、`delete_sources`、`set_cookie`、`clear_cookies` 为 `LEGACY_O7`，四键初始 `false`；关闭时返回 `TOOL_DISABLED`（权限存储不可读时 `reason=PERMISSION_STORE_UNAVAILABLE`，fail-closed）。可通过设置页或受保护管理入口 `set_mcp_tool_enabled` 启停。全局保护关闭但 UI 已启用四件时，旧四件仍按既有 LEGACY 规则可调用；`set_mcp_tool_enabled` 自身为 `CONTROL`，保护关闭时返回 `CONTROL_LAYER_LOCKED`（需 UI 管理）。
+- **新 R（13）**：`READ_DIAGNOSTIC`，无逐工具授权、不检查控制锁；保护关闭时保留可信局域网只读面；仍继承全局令牌与 Host/Origin，返回脱敏数据。
+- **新 C/E（11）**：`CONTROL`/`EXECUTION`，要求令牌保护开启且令牌非空，并以请求级认证证明（`_meta["io.legado.mcp/requestAuth"]` 由宿主注入、代次与当前认证快照一致）为准；保护关闭时即使携带 token 头也返回 `CONTROL_LAYER_LOCKED`（`reason=TOKEN_PROTECTION_REQUIRED`）；客户端自填标记被剥离；`pack_call` 另过宿主命令授权与包门。
+- **注解只是提示**：R `readOnlyHint=true`，C/E `readOnlyHint=false`，`pack_call` `openWorldHint=true`；不能据客户端自报或 annotations 降低权限；不因 `readOnlyHint=false` 机械封禁旧调试/服务工具。
+- 新工具失败封套统一 `data={schemaVersion:1,reason,guidance}`；HTTP 层 401/403 不改成工具成功封套。
+
 ## 8. 未实现 / 未验证
 
-- 本轮**未运行** MCP 服务器或任何 tools/list / tools/call 实测；第 6 节示例中 tools/list 条目为按 `PackMcpBridge.installLocked` 的构造逻辑推导的形态（描述文案会被 bridge 附加包名后缀），封套结构直接来自 `PackJson`/`PackMcpJson` 源码。
+- 本轮（W3-D 文档波次）**未运行** Gradle/JVM/设备/模拟器/联网或真实 MCP 服务器 tools/list / tools/call 实测；50 静态工具与 24 新工具 schema 按统一注册器 descriptor 源码逐字段转录，`docs/mcp-debug.md` 与 `docs/pack.schema.json` 同步交付；本会话仅运行 `node --test tools/pack-check.test.mjs`、`node --test tools/pack-schema.test.mjs` 等纯 Node 检查。第 6 节示例中 tools/list 条目仍为按 `PackMcpBridge.installLocked` 构造逻辑推导的形态（描述文案会被 bridge 附加包名后缀），封套结构直接来自 `PackJson`/`PackMcpJson` 源码。
 - 第 4 节的自检报告字段与示例已用 JVM 定向测试 `./gradlew :app:testAppDebugUnitTest --tests 'io.legado.app.web.mcp.*'`（`PackSelfTestJsonContractTest`）对真实 `SelfTestReportStore` codec 与 `PackJson.report` 投影做 key 集合/派生字段/null/severity 断言；示例 JSON 由该测试输出生成（证据见 `.zcode/batch7-selftest-schema/`）。仍**未**通过真实 MCP 服务器调用或设备自检验证同一形状。
 - 依赖 app 与 `modules:pack` 的编译接线（`settings.gradle:70`、`app/build.gradle:307` 已 grep 核实存在），MCP 依赖的 Kotlin SDK 链路未实机验证。
 - `pack_metrics` 的 JVM 契约（11 条 `PackMetricsToolTest`、15 条 `PackQuotaCountersContractTest`、10 条 `PackLiveMetricsContractTest`）已在批八执行并通过（见批八实现报告）；**真实 MCP 服务器/设备调用、API 36 上 `Debug.threadCpuTimeNanos()` 的有效性与真实 loader/缓存计数仍归第二段 fullconn/packconn 验证**，本文件不宣称设备通过。

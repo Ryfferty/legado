@@ -19,6 +19,57 @@ internal class PackWorkerRejectedException(
 }
 
 /**
+ * Clock / wait / interrupt seam of [PackWorker] (batch 9, W3-T T3 and T4).
+ *
+ * Production always uses [REAL]: `System.nanoTime()`, `Object.wait(millis, nanos)`
+ * and `Thread.interrupt()`. Tests inject a controllable implementation so that the
+ * nanosecond deadline / remainder wait (T3) and the linearization of the interrupt
+ * point against job completion (T4) can be proven with deterministic interleavings
+ * instead of sleeping against the wall clock. The seam only replaces these three
+ * primitives; it is not a second wait mechanism.
+ */
+internal interface PackWorkerTiming {
+    /** Monotonic clock with the same contract as `System.nanoTime()` (relative, may be negative). */
+    fun nanoTime(): Long
+
+    /**
+     * One bounded wait on a monitor the caller already holds. The arguments are the
+     * `Object.wait` split (whole milliseconds and the nanosecond remainder); the
+     * caller guarantees they are never both zero, which would mean "wait forever".
+     */
+    fun waitNanos(monitor: Any, timeoutMillis: Long, timeoutNanos: Int)
+
+    /** Interrupts [thread]. Called while holding the worker lock; [thread] is the thread bound to the target job. */
+    fun interrupt(thread: Thread)
+
+    object REAL : PackWorkerTiming {
+        override fun nanoTime(): Long = System.nanoTime()
+
+        @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+        override fun waitNanos(monitor: Any, timeoutMillis: Long, timeoutNanos: Int) {
+            (monitor as Object).wait(timeoutMillis, timeoutNanos)
+        }
+
+        override fun interrupt(thread: Thread) = thread.interrupt()
+    }
+}
+
+/** Overflow-safe arithmetic for nanosecond deadlines; visible to this file only. */
+private object NanoDeadline {
+    /** `now + nanos` for `nanos >= 0`, pinned to [Long.MAX_VALUE] instead of wrapping. */
+    fun add(now: Long, nanos: Long): Long {
+        val sum = now + nanos
+        return if (now > 0L && sum < 0L) Long.MAX_VALUE else sum
+    }
+
+    /** `deadline - now` for `deadline >= now`, pinned to [Long.MAX_VALUE] when the true difference overflows. */
+    fun remaining(deadline: Long, now: Long): Long {
+        val value = deadline - now
+        return if (deadline > 0L && now < 0L && value < 0L) Long.MAX_VALUE else value
+    }
+}
+
+/**
  * Exactly one daemon worker per pack with a bounded queue.
  *
  * Unlike FutureTask cancellation, this worker distinguishes "still queued" from
@@ -26,11 +77,29 @@ internal class PackWorkerRejectedException(
  * pending count, while a running call is only declared stopped when its
  * invocation actually returned. That distinction decides between TIMEOUT and
  * the NEEDS_RESTART quarantine.
+ *
+ * T4: the job that is currently running and the thread that runs it are bound
+ * inside the worker lock. The binding is established when the job is taken off
+ * the queue, released when its completion is recorded, and consulted by every
+ * interrupt ([JobHandle.interruptWorker], [JobHandle.cancel]) while holding the
+ * same lock. An interrupt therefore only ever reaches the thread that is bound
+ * to the target job at that instant: it can neither slip past the completion of
+ * that job onto the next one nor land on a replacement thread.
  */
 internal class PackWorker(
     private val packId: PackId,
     private val policy: PackExecutionPolicy,
 ) : AutoCloseable {
+
+    /** Clock / wait / interrupt seam. The primary constructor always uses [PackWorkerTiming.REAL]. */
+    @Volatile
+    private var timing: PackWorkerTiming = PackWorkerTiming.REAL
+
+    /** Additive seam-injecting constructor for tests; the primary constructor descriptor is unchanged. */
+    internal constructor(packId: PackId, policy: PackExecutionPolicy, timing: PackWorkerTiming) :
+        this(packId, policy) {
+        this.timing = timing
+    }
 
     private val lock = Object()
     private val queue = java.util.ArrayDeque<Job>()
@@ -38,7 +107,15 @@ internal class PackWorker(
     private var closed = false
     private val threadRef = AtomicReference<Thread?>()
     private val threadName = "pack-worker-${packId.value}"
-    private var lastActivityNanos = System.nanoTime()
+    private var lastActivityNanos = 0L
+
+    /**
+     * T4 binding guarded by [lock]: the job taken off the queue and the worker
+     * thread that is executing it. Set in [takeJob], cleared in [runLoop] right
+     * before the completion is recorded, read by [interruptBoundLocked].
+     */
+    private var boundJob: Job? = null
+    private var boundThread: Thread? = null
 
     fun <T> submit(task: () -> T): JobHandle<T> {
         val handle = JobHandle<T>(task)
@@ -76,12 +153,12 @@ internal class PackWorker(
     internal class QueueSnapshot(val queueDepth: Int, val running: Boolean)
 
     fun awaitIdle(timeoutMs: Long): Boolean {
-        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        val deadline = NanoDeadline.add(timing.nanoTime(), TimeUnit.MILLISECONDS.toNanos(timeoutMs))
         synchronized(lock) {
             while (pending > 0) {
-                val remaining = deadline - System.nanoTime()
+                val remaining = NanoDeadline.remaining(deadline, timing.nanoTime())
                 if (remaining <= 0L) return pending == 0
-                lock.wait(remaining / 1_000_000L, (remaining % 1_000_000L).toInt())
+                timing.waitNanos(lock, remaining / 1_000_000L, (remaining % 1_000_000L).toInt())
             }
             return true
         }
@@ -105,8 +182,9 @@ internal class PackWorker(
                 lock.notifyAll()
             }
         }
-        thread?.interrupt()
-        val workerThread = thread ?: return true
+        val workerThread = thread
+        if (workerThread != null) timing.interrupt(workerThread)
+        if (workerThread == null) return true
         return try {
             workerThread.join(timeoutMs)
             !workerThread.isAlive
@@ -127,7 +205,7 @@ internal class PackWorker(
             isDaemon = true
             threadRef.set(this)
         }
-        lastActivityNanos = System.nanoTime()
+        lastActivityNanos = timing.nanoTime()
         thread.start()
     }
 
@@ -137,10 +215,14 @@ internal class PackWorker(
                 val next = queue.pollFirst()
                 if (next != null) {
                     next.started = true
-                    lastActivityNanos = System.nanoTime()
+                    // T4: the binding is established under the same lock that took the job
+                    // off the queue, before this thread starts executing it.
+                    boundJob = next
+                    boundThread = Thread.currentThread()
+                    lastActivityNanos = timing.nanoTime()
                     return next
                 }
-                val idleNanos = System.nanoTime() - lastActivityNanos
+                val idleNanos = timing.nanoTime() - lastActivityNanos
                 val keepAliveNanos = TimeUnit.SECONDS.toNanos(IdleKeepAliveSeconds)
                 if (closed || idleNanos >= keepAliveNanos) {
                     threadRef.compareAndSet(Thread.currentThread(), null)
@@ -148,7 +230,7 @@ internal class PackWorker(
                 }
                 val waitNanos = keepAliveNanos - idleNanos
                 try {
-                    lock.wait(waitNanos / 1_000_000L, (waitNanos % 1_000_000L).toInt())
+                    timing.waitNanos(lock, waitNanos / 1_000_000L, (waitNanos % 1_000_000L).toInt())
                 } catch (_: InterruptedException) {
                     Thread.interrupted()
                     if (closed) {
@@ -166,20 +248,28 @@ internal class PackWorker(
             try {
                 val value = running.execute()
                 synchronized(lock) {
+                    // T4: release the binding before the completion becomes visible.
+                    // Every interrupt consults the binding under this same lock, so an
+                    // interrupt aimed at this job is issued strictly before this point
+                    // and is cleared below before the next job can be taken.
+                    unbindLocked(running)
                     running.complete(value)
                     pending--
-                    lastActivityNanos = System.nanoTime()
+                    lastActivityNanos = timing.nanoTime()
                     lock.notifyAll()
                 }
             } catch (t: Throwable) {
                 synchronized(lock) {
+                    unbindLocked(running)
                     running.fail(t)
                     pending--
-                    lastActivityNanos = System.nanoTime()
+                    lastActivityNanos = timing.nanoTime()
                     lock.notifyAll()
                 }
             }
             if (Thread.interrupted()) {
+                // An interrupt delivered to this job's task may have gone unobserved by
+                // the task; consume it here so the next job starts without a stale status.
                 synchronized(lock) {
                     if (closed && queue.isEmpty()) {
                         threadRef.compareAndSet(Thread.currentThread(), null)
@@ -188,6 +278,27 @@ internal class PackWorker(
                 }
             }
         }
+    }
+
+    /** Must be called while holding [lock]. */
+    private fun unbindLocked(job: Job) {
+        if (boundJob === job) {
+            boundJob = null
+            boundThread = null
+        }
+    }
+
+    /**
+     * Must be called while holding [lock]. Interrupts the thread only when [job] is
+     * the job currently bound to this worker (i.e. it was taken off the queue and its
+     * completion has not been recorded yet); queued, completed and foreign jobs are a
+     * no-op. Lock order stays worker `lock` -> job `monitor`: this path never takes
+     * the job monitor.
+     */
+    private fun interruptBoundLocked(job: Job) {
+        if (boundJob !== job) return
+        val thread = boundThread ?: return
+        timing.interrupt(thread)
     }
 
     internal class Job(val task: () -> Any?) {
@@ -231,13 +342,25 @@ internal class PackWorker(
 
         fun isDone(): Boolean = synchronized(monitor) { done }
 
-        fun awaitDone(timeoutMs: Long): Boolean {
-            val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        /** Old public shape (descriptor kept): millisecond budget on the real clock. */
+        fun awaitDone(timeoutMs: Long): Boolean =
+            awaitDoneNanos(TimeUnit.MILLISECONDS.toNanos(timeoutMs), PackWorkerTiming.REAL)
+
+        /**
+         * T3: waits against a nanosecond deadline, spending the budget as whole
+         * milliseconds plus the nanosecond remainder instead of truncating it to whole
+         * milliseconds. A budget `<= 0` never waits; a budget that overflows saturates
+         * at [Long.MAX_VALUE] nanoseconds instead of wrapping into an immediate timeout.
+         * Returns `true` once the job is done.
+         */
+        fun awaitDoneNanos(timeoutNanos: Long, timing: PackWorkerTiming): Boolean {
             synchronized(monitor) {
+                if (done || timeoutNanos <= 0L) return done
+                val deadline = NanoDeadline.add(timing.nanoTime(), timeoutNanos)
                 while (!done) {
-                    val remaining = deadline - System.nanoTime()
+                    val remaining = NanoDeadline.remaining(deadline, timing.nanoTime())
                     if (remaining <= 0L) return done
-                    monitor.wait(remaining / 1_000_000L, (remaining % 1_000_000L).toInt())
+                    timing.waitNanos(monitor, remaining / 1_000_000L, (remaining % 1_000_000L).toInt())
                 }
                 return true
             }
@@ -259,14 +382,14 @@ internal class PackWorker(
         override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
             var removed: Job? = null
             synchronized(lock) {
-                if (job.isStarted()) {
-                    if (mayInterruptIfRunning) threadRef.get()?.interrupt()
-                    return false
-                }
                 if (queue.remove(job)) {
                     pending--
                     lock.notifyAll()
                     removed = job
+                } else if (mayInterruptIfRunning) {
+                    // The job was taken off the queue (it is running): only the thread
+                    // bound to this very job may be interrupted (T4).
+                    interruptBoundLocked(job)
                 }
             }
             val queued = removed
@@ -286,7 +409,10 @@ internal class PackWorker(
         override fun get(): T = getResultTyped()
 
         override fun get(timeout: Long, unit: TimeUnit): T {
-            if (!job.awaitDone(unit.toMillis(timeout))) {
+            // T3: wait the nanosecond budget (TimeUnit.toNanos saturates a positive
+            // overflow at Long.MAX_VALUE) instead of truncating it with toMillis, so a
+            // sub-millisecond budget is a real bounded wait and not an immediate timeout.
+            if (!job.awaitDoneNanos(unit.toNanos(timeout), timing)) {
                 throw TimeoutException("pack job did not finish in time")
             }
             return getResultTyped()
@@ -301,10 +427,21 @@ internal class PackWorker(
          */
         fun cancelIfQueued(): Boolean = cancel(false)
 
-        fun awaitStopped(timeoutMs: Long): Boolean = job.awaitDone(timeoutMs)
+        /** Old public shape (descriptor kept): millisecond budget. */
+        fun awaitStopped(timeoutMs: Long): Boolean =
+            awaitStoppedNanos(TimeUnit.MILLISECONDS.toNanos(timeoutMs))
 
+        /** Bounded wait (nanosecond budget) for this job to actually finish. */
+        fun awaitStoppedNanos(timeoutNanos: Long): Boolean = job.awaitDoneNanos(timeoutNanos, timing)
+
+        /**
+         * T4: interrupts the worker thread only if this job is the one currently
+         * running, decided under the worker lock and ordered against the job's
+         * completion and against taking the next job. A queued, completed or foreign
+         * job is a no-op.
+         */
         fun interruptWorker() {
-            if (job.isStarted() && !job.isDone()) threadRef.get()?.interrupt()
+            synchronized(lock) { interruptBoundLocked(job) }
         }
     }
 

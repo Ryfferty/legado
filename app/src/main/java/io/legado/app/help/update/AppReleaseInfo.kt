@@ -37,6 +37,8 @@ data class GithubRelease(
     val isPreRelease: Boolean,
     @SerializedName("tag_name")
     val tagName: String = "",
+    @SerializedName("draft")
+    val draft: Boolean = false,
 ) {
     fun gitReleaseToAppReleaseInfo(): List<AppReleaseInfo> {
         assets ?: throw NoStackTraceException("获取新版本出错")
@@ -62,7 +64,9 @@ data class Asset(
     val size: Long = 0L
 ) {
     val isValid: Boolean
-        get() = (contentType == "application/vnd.android.package-archive") && (state == "uploaded")
+        get() = contentType == "application/vnd.android.package-archive" &&
+            state == "uploaded" &&
+            isRecognizableApkFileName(name)
 
     fun assetToAppReleaseInfo(
         preRelease: Boolean,
@@ -111,6 +115,10 @@ internal fun parseReleaseVersionName(
         ?: versionPattern.find(assetName)?.value
         ?: return ""
     return normalizeLegadoVersionName(versionName)
+}
+
+internal fun isRecognizableApkFileName(fileName: String): Boolean {
+    return fileName.length > 4 && fileName.endsWith(".apk", ignoreCase = true)
 }
 
 internal fun parseAssetVersionCode(assetName: String): Long {

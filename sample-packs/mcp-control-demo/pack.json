@@ -1,0 +1,94 @@
+{
+    "schemaVersion": 1,
+    "id": "mcp-control-demo",
+    "name": "MCP 控制面演示包",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "packLib": ">=1.0.0 <2.0.0",
+    "description": "批九 MCP 调试控制面离线演示包：source-only 命令、source=false 内部声明命令、mcpTools 读/写别名、有限退出慢命令、mock TTS 短 WAV 与自检；不访问网络、不读写包外文件、不使用用户数据。",
+    "author": "Legado Pack Samples",
+    "capabilities": ["SOURCE_COMMANDS", "MCP_TOOLS", "SELF_TEST", "TTS"],
+    "components": [
+        { "id": "main", "type": "js", "entry": "main.js" }
+    ],
+    "commands": [
+        {
+            "name": "source_echo",
+            "component": "main",
+            "description": "source-only 命令（source:true）：返回含 packId/command/arg/route 的确定性 JSON，供书源 engineCall 与 pack:// 离线演示。",
+            "source": true
+        },
+        {
+            "name": "internal_echo",
+            "component": "main",
+            "description": "内部声明命令（source:false，不导出给书源）：只能经 pack_call（宿主命令授权）或宿主直调，返回含 packId/command/arg 的确定性 JSON。",
+            "source": false
+        },
+        {
+            "name": "alias_read",
+            "component": "main",
+            "description": "读别名目标命令：mcpTools 工具 mcpctl_read（write:false）映射到本命令；返回确定性 JSON，无副作用。"
+        },
+        {
+            "name": "alias_write",
+            "component": "main",
+            "description": "写别名目标命令：mcpTools 工具 mcpctl_write（write:true）映射到本命令；声明为写效果但离线无副作用（不写 KV/文件/用户数据），只返回确定性确认 JSON。"
+        },
+        {
+            "name": "slow_bounded",
+            "component": "main",
+            "description": "有限退出慢命令（超时/取消/排队演示）：参数 {durationMs?:0..2000 默认1000, iterations?:1..2000000 默认2000000}，双上限有界 CPU 循环，绝不无限循环；Rhino 指令观察者按调用 deadline/取消协作中止，worker 随后可继续服务下一次调用。"
+        },
+        {
+            "name": "tts_say",
+            "component": "main",
+            "description": "mock TTS 合成命令（ttsEngines mock-wav）：忽略 text/speechRate 内容，固定返回包内短 WAV（mock-tts.wav，8kHz/16-bit/mono，0.2 秒）的 audioBase64 与 format=wav；不联网、不读外部文件。"
+        },
+        {
+            "name": "selfcheck",
+            "component": "main",
+            "description": "自检/冒烟命令：返回命令列表、别名映射与内置 WAV 元数据（bytes/base64 长度），并校验内嵌 base64 长度一致。"
+        }
+    ],
+    "mcpTools": [
+        {
+            "name": "mcpctl_read",
+            "command": "alias_read",
+            "description": "MCP 读别名（write:false）：与命令 alias_read 映射；get_mcp_permissions 对该命令报告 effect=unknown、requiredToolGrants=[mcpctl_read]。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "value": { "type": "string", "description": "可选回显值" }
+                }
+            },
+            "write": false
+        },
+        {
+            "name": "mcpctl_write",
+            "command": "alias_write",
+            "description": "MCP 写别名（write:true）：与命令 alias_write 映射；get_mcp_permissions 对该命令报告 effect=write、requiredToolGrants=[mcpctl_write]；pack_call 需命令授权且该写别名动态授权成立。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "value": { "type": "string", "description": "可选写入演示值（不持久化）" }
+                }
+            },
+            "write": true
+        }
+    ],
+    "selfTests": [
+        { "name": "source-echo-default", "command": "source_echo", "timeoutMs": 5000 },
+        { "name": "internal-echo-default", "command": "internal_echo", "timeoutMs": 5000 },
+        { "name": "alias-read-default", "command": "alias_read", "timeoutMs": 5000 },
+        { "name": "alias-write-default", "command": "alias_write", "timeoutMs": 5000 },
+        { "name": "tts-say-default", "command": "tts_say", "timeoutMs": 5000 },
+        { "name": "selfcheck-default", "command": "selfcheck", "timeoutMs": 5000 }
+    ],
+    "ttsEngines": [
+        {
+            "name": "mock-wav",
+            "command": "tts_say",
+            "description": "离线短 WAV 朗读引擎：固定返回包内 mock-tts.wav（8kHz/16-bit/mono，0.2 秒，3244 字节）的 audioBase64，format=wav；选择值为 pack:mcp-control-demo:mock-wav。"
+        }
+    ]
+}

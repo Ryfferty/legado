@@ -1027,7 +1027,8 @@ function toJsonManifest(manifest) {
         network: manifest.network ? {
             mode: manifest.network.mode,
             patterns: Array.from(manifest.network.patterns || []),
-            reason: manifest.network.reason || ''
+            reason: manifest.network.reason || '',
+            tlsPolicy: manifest.network.tlsPolicy == null ? null : manifest.network.tlsPolicy
         } : null,
         components: Array.from(manifest.components || [], component => {
             const out = { id: component.id, type: component.type };
@@ -1255,13 +1256,16 @@ function statusLabel(status) {
 
 function networkLabel(network) {
     if (!network) return 'none';
+    let label;
     if (network.mode === 'patterns') {
-        return 'patterns（' + (network.patterns ? network.patterns.length : 0) + ' 个域名模式）';
+        label = 'patterns（' + (network.patterns ? network.patterns.length : 0) + ' 个域名模式）';
+    } else if (network.mode === 'open') {
+        label = 'open' + (network.reason ? '（导入需确认）' : '');
+    } else {
+        label = 'none';
     }
-    if (network.mode === 'open') {
-        return 'open' + (network.reason ? '（导入需确认）' : '');
-    }
-    return 'none';
+    if (network.tlsPolicy) label += '（TLS 档位：' + network.tlsPolicy + '）';
+    return label;
 }
 
 function boundarySummary(report) {

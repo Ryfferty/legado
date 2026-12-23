@@ -62,147 +62,165 @@ internal class McpPackTools(
         openWorldHint = false,
     )
 
+    fun register(registry: McpToolRegistry) {
+        registry.registerHostAll(
+            listOf(
+                McpToolDescriptor(
+                    name = "pack_list",
+                    description = "列出已安装扩展包、启用状态、声明的工具/路由/自检和写入授权状态。",
+                    inputSchema = ToolSchema(),
+                    toolAnnotations = readAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) {
+                    listResult()
+                },
+                McpToolDescriptor(
+                    name = "pack_info",
+                    description = "读取单个扩展包的 manifest 元数据、工具、路由、自检和 MCP 注册告警；不执行包代码。",
+                    inputSchema = ToolSchema(
+                        properties = buildJsonObject {
+                            put("id", stringProp("扩展包 id"))
+                        },
+                        required = listOf("id"),
+                    ),
+                    toolAnnotations = readAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) { request ->
+                    infoResult(request.arguments.string("id"))
+                },
+                McpToolDescriptor(
+                    name = "pack_selftest",
+                    description = "执行扩展包声明的自检并返回完整报告；报告会绑定 runId，可在之后单独查询。",
+                    inputSchema = ToolSchema(
+                        properties = buildJsonObject {
+                            put("id", stringProp("扩展包 id"))
+                        },
+                        required = listOf("id"),
+                    ),
+                    toolAnnotations = testAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) { request ->
+                    selftestResult(request.arguments.string("id"))
+                },
+                McpToolDescriptor(
+                    name = "pack_selftest_report",
+                    description = "只读查询已产生的自检报告，不执行包代码；runId 省略时返回该包最新报告。",
+                    inputSchema = ToolSchema(
+                        properties = buildJsonObject {
+                            put("id", stringProp("扩展包 id"))
+                            put("runId", stringProp("可选的自检 runId"))
+                        },
+                        required = listOf("id"),
+                    ),
+                    toolAnnotations = readAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) { request ->
+                    reportResult(
+                        request.arguments.string("id"),
+                        request.arguments.string("runId"),
+                    )
+                },
+                McpToolDescriptor(
+                    name = "pack_tool_permissions",
+                    description = "列出扩展包声明的工具及当前宿主写入授权状态；不修改状态、不执行包代码。",
+                    inputSchema = ToolSchema(
+                        properties = buildJsonObject {
+                            put("id", stringProp("扩展包 id"))
+                        },
+                        required = listOf("id"),
+                    ),
+                    toolAnnotations = readAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) { request ->
+                    permissionsResult(request.arguments.string("id"))
+                },
+                McpToolDescriptor(
+                    name = "pack_set_write_tool",
+                    description = "显式启用或关闭扩展包声明的写入工具；只有 manifest 标记 isWrite 的工具可被授权。",
+                    inputSchema = ToolSchema(
+                        properties = buildJsonObject {
+                            put("id", stringProp("扩展包 id"))
+                            put("tool", stringProp("工具名"))
+                            putJsonObject("enabled") {
+                                put("type", "boolean")
+                                put("description", "true 授权写入，false 撤销授权")
+                            }
+                        },
+                        required = listOf("id", "tool", "enabled"),
+                    ),
+                    toolAnnotations = authorizationAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) { request ->
+                    setWriteToolResult(
+                        request.arguments.string("id"),
+                        request.arguments.string("tool"),
+                        request.arguments.boolean("enabled"),
+                    )
+                },
+                McpToolDescriptor(
+                    name = "pack_set_enabled",
+                    description = "启用或禁用扩展包。禁用会立即撤销 MCP 工具注册；已登记的回调仍带 epoch 校验。",
+                    inputSchema = ToolSchema(
+                        properties = buildJsonObject {
+                            put("id", stringProp("扩展包 id"))
+                            putJsonObject("enabled") {
+                                put("type", "boolean")
+                                put("description", "true 启用，false 禁用")
+                            }
+                        },
+                        required = listOf("id", "enabled"),
+                    ),
+                    toolAnnotations = writeAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) { request ->
+                    setEnabledResult(
+                        request.arguments.string("id"),
+                        request.arguments.boolean("enabled"),
+                    )
+                },
+                McpToolDescriptor(
+                    name = "pack_uninstall",
+                    description = "卸载扩展包并撤销注册，返回残留文件和需重启状态；该操作删除包目录。",
+                    inputSchema = ToolSchema(
+                        properties = buildJsonObject {
+                            put("id", stringProp("扩展包 id"))
+                        },
+                        required = listOf("id"),
+                    ),
+                    toolAnnotations = testAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) { request ->
+                    uninstallResult(request.arguments.string("id"))
+                },
+                McpToolDescriptor(
+                    name = "pack_metrics",
+                    description = "只读查询扩展包的进程内计量快照（计数、KV 已提交字节、worker/缓存状态）；不执行包代码、不触发加载或自检。",
+                    inputSchema = ToolSchema(
+                        properties = buildJsonObject {
+                            put("id", stringProp("扩展包 id"))
+                        },
+                        required = listOf("id"),
+                    ),
+                    toolAnnotations = readAnnotations,
+                    owner = McpToolOwner.HOST,
+                    policy = McpLayerPolicy.LEGACY,
+                ) { request ->
+                    metricsResult(request.arguments)
+                },
+            )
+        )
+    }
+
     fun register(server: Server) {
-        server.addTool(
-            name = "pack_list",
-            description = "列出已安装扩展包、启用状态、声明的工具/路由/自检和写入授权状态。",
-            inputSchema = ToolSchema(),
-            toolAnnotations = readAnnotations,
-        ) {
-            listResult()
-        }
-
-        server.addTool(
-            name = "pack_info",
-            description = "读取单个扩展包的 manifest 元数据、工具、路由、自检和 MCP 注册告警；不执行包代码。",
-            inputSchema = ToolSchema(
-                properties = buildJsonObject {
-                    put("id", stringProp("扩展包 id"))
-                },
-                required = listOf("id"),
-            ),
-            toolAnnotations = readAnnotations,
-        ) { request ->
-            infoResult(request.arguments.string("id"))
-        }
-
-        server.addTool(
-            name = "pack_selftest",
-            description = "执行扩展包声明的自检并返回完整报告；报告会绑定 runId，可在之后单独查询。",
-            inputSchema = ToolSchema(
-                properties = buildJsonObject {
-                    put("id", stringProp("扩展包 id"))
-                },
-                required = listOf("id"),
-            ),
-            toolAnnotations = testAnnotations,
-        ) { request ->
-            selftestResult(request.arguments.string("id"))
-        }
-
-        server.addTool(
-            name = "pack_selftest_report",
-            description = "只读查询已产生的自检报告，不执行包代码；runId 省略时返回该包最新报告。",
-            inputSchema = ToolSchema(
-                properties = buildJsonObject {
-                    put("id", stringProp("扩展包 id"))
-                    put("runId", stringProp("可选的自检 runId"))
-                },
-                required = listOf("id"),
-            ),
-            toolAnnotations = readAnnotations,
-        ) { request ->
-            reportResult(
-                request.arguments.string("id"),
-                request.arguments.string("runId"),
-            )
-        }
-
-        server.addTool(
-            name = "pack_tool_permissions",
-            description = "列出扩展包声明的工具及当前宿主写入授权状态；不修改状态、不执行包代码。",
-            inputSchema = ToolSchema(
-                properties = buildJsonObject {
-                    put("id", stringProp("扩展包 id"))
-                },
-                required = listOf("id"),
-            ),
-            toolAnnotations = readAnnotations,
-        ) { request ->
-            permissionsResult(request.arguments.string("id"))
-        }
-
-        server.addTool(
-            name = "pack_set_write_tool",
-            description = "显式启用或关闭扩展包声明的写入工具；只有 manifest 标记 isWrite 的工具可被授权。",
-            inputSchema = ToolSchema(
-                properties = buildJsonObject {
-                    put("id", stringProp("扩展包 id"))
-                    put("tool", stringProp("工具名"))
-                    putJsonObject("enabled") {
-                        put("type", "boolean")
-                        put("description", "true 授权写入，false 撤销授权")
-                    }
-                },
-                required = listOf("id", "tool", "enabled"),
-            ),
-            toolAnnotations = authorizationAnnotations,
-        ) { request ->
-            setWriteToolResult(
-                request.arguments.string("id"),
-                request.arguments.string("tool"),
-                request.arguments.boolean("enabled"),
-            )
-        }
-
-        server.addTool(
-            name = "pack_set_enabled",
-            description = "启用或禁用扩展包。禁用会立即撤销 MCP 工具注册；已登记的回调仍带 epoch 校验。",
-            inputSchema = ToolSchema(
-                properties = buildJsonObject {
-                    put("id", stringProp("扩展包 id"))
-                    putJsonObject("enabled") {
-                        put("type", "boolean")
-                        put("description", "true 启用，false 禁用")
-                    }
-                },
-                required = listOf("id", "enabled"),
-            ),
-            toolAnnotations = writeAnnotations,
-        ) { request ->
-            setEnabledResult(
-                request.arguments.string("id"),
-                request.arguments.boolean("enabled"),
-            )
-        }
-
-        server.addTool(
-            name = "pack_uninstall",
-            description = "卸载扩展包并撤销注册，返回残留文件和需重启状态；该操作删除包目录。",
-            inputSchema = ToolSchema(
-                properties = buildJsonObject {
-                    put("id", stringProp("扩展包 id"))
-                },
-                required = listOf("id"),
-            ),
-            toolAnnotations = testAnnotations,
-        ) { request ->
-            uninstallResult(request.arguments.string("id"))
-        }
-
-        server.addTool(
-            name = "pack_metrics",
-            description = "只读查询扩展包的进程内计量快照（计数、KV 已提交字节、worker/缓存状态）；不执行包代码、不触发加载或自检。",
-            inputSchema = ToolSchema(
-                properties = buildJsonObject {
-                    put("id", stringProp("扩展包 id"))
-                },
-                required = listOf("id"),
-            ),
-            toolAnnotations = readAnnotations,
-        ) { request ->
-            metricsResult(request.arguments)
-        }
+        register(McpToolRegistry(SdkServerToolHost(server)))
     }
 
     internal fun listResult(): CallToolResult = syncToolCall {

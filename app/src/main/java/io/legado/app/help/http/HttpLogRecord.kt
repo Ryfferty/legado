@@ -65,21 +65,78 @@ data class HttpLogRecord(
     }
 }
 
+/**
+ * Optional observer of newly recorded global OkHttp log entries. Invoked
+ * outside the HttpLogStore monitor after the legacy in-memory ring update;
+ * implementations must copy/bound values themselves and must never throw
+ * into the logging path.
+ */
+fun interface HttpLogRecordListener {
+    fun onHttpRecord(record: HttpLogRecord)
+}
+
+/**
+ * Extracts only the host part of an HTTP URL for the observation payload.
+ * Userinfo, path, query and fragment are always dropped; unparsable input
+ * yields the non-empty placeholder `unknown` rather than leaking the raw URL.
+ */
+internal fun httpHostFromUrl(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return "unknown"
+    val schemeIndex = trimmed.indexOf("://")
+    val start = if (schemeIndex >= 0) schemeIndex + 3 else 0
+    if (start >= trimmed.length) return "unknown"
+    var end = trimmed.length
+    for (index in start until trimmed.length) {
+        val ch = trimmed[index]
+        if (ch == '/' || ch == '?' || ch == '#') {
+            end = index
+            break
+        }
+    }
+    var authority = if (end > start) trimmed.substring(start, end) else ""
+    val at = authority.lastIndexOf('@')
+    if (at >= 0) authority = authority.substring(at + 1)
+    if (authority.startsWith("[")) {
+        val close = authority.indexOf(']')
+        authority = if (close > 0) authority.substring(0, close + 1) else ""
+    } else {
+        val colon = authority.indexOf(':')
+        if (colon >= 0) authority = authority.substring(0, colon)
+    }
+    val host = authority.trim().filter { it.code in 0x21..0x7e }
+    if (host.isEmpty()) return "unknown"
+    return host.take(253)
+}
+
 object HttpLogStore {
 
     internal const val MAX_RECORDS = 50
     private val idGenerator = AtomicLong()
     private val records = ArrayDeque<HttpLogRecord>(MAX_RECORDS)
 
+    /**
+     * Observer used by the MCP event broker while at least one subscription
+     * is active. Null means no subscription work is attached.
+     */
+    @Volatile
+    var recordListener: HttpLogRecordListener? = null
+
     fun nextId(): Long = idGenerator.incrementAndGet()
 
-    @Synchronized
     fun add(record: HttpLogRecord) {
-        records.addFirst(record)
-        while (records.size > MAX_RECORDS) {
-            records.removeLast()
+        val listener: HttpLogRecordListener?
+        synchronized(this) {
+            records.addFirst(record)
+            while (records.size > MAX_RECORDS) {
+                records.removeLast()
+            }
+            AppLog.put(record.summary)
+            listener = recordListener
         }
-        AppLog.put(record.summary)
+        if (listener != null) {
+            runCatching { listener.onHttpRecord(record) }
+        }
     }
 
     @Synchronized

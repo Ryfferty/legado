@@ -44,9 +44,6 @@ class UpdateDialog() : BaseDialogFragment(R.layout.dialog_update) {
 
     val binding by viewBinding(DialogUpdateBinding::bind)
 
-    private val isBetaUpdate: Boolean
-        get() = arguments?.getBoolean("isBeta") == true
-
     override fun onStart() {
         super.onStart()
         setLayout(0.9f, 0.8f)
@@ -84,48 +81,32 @@ class UpdateDialog() : BaseDialogFragment(R.layout.dialog_update) {
             startDownload(arguments?.getString("url"))
         }
         binding.toolBar.inflateMenu(R.menu.app_update)
-        if (!isBetaUpdate) {
-            binding.toolBar.menu.findItem(R.id.menu_download).isVisible = false
-            binding.toolBar.menu.findItem(R.id.menu_download_backup).isVisible =
-                !arguments?.getString("backupUrl").isNullOrBlank()
-            binding.toolBar.menu.findItem(R.id.menu_download_mirror).isVisible =
-                !arguments?.getString("mirrorUrl").isNullOrBlank()
-            binding.toolBar.menu.findItem(R.id.menu_download_alternate_mirror).isVisible =
-                !arguments?.getString("alternateMirrorUrl").isNullOrBlank()
-            binding.toolBar.setOnMenuItemClickListener {
-                when (it.itemId) {
-                    R.id.menu_download -> startDownload(arguments?.getString("url"))
-                    R.id.menu_download_backup -> startDownload(arguments?.getString("backupUrl"))
-                    R.id.menu_download_mirror -> startDownload(arguments?.getString("mirrorUrl"))
-                    R.id.menu_download_alternate_mirror ->
-                        startDownload(arguments?.getString("alternateMirrorUrl"))
-                    R.id.menu_open_in_browser -> arguments?.getString("backupUrl").orEmpty()
-                        .ifBlank { arguments?.getString("url").orEmpty() }
-                        .takeIf(String::isNotBlank)
-                        ?.let { url -> requireContext().openUrl(url) }
-                    R.id.menu_ignore_version -> {
-                        LocalConfig.ignoreUpdateVersion = arguments?.getString("newVersion")
-                        toastOnUi(R.string.ignore_this_version)
-                        dismiss()
-                    }
+        binding.toolBar.menu.findItem(R.id.menu_download).isVisible = false
+        binding.toolBar.menu.findItem(R.id.menu_download_backup).isVisible =
+            !arguments?.getString("backupUrl").isNullOrBlank()
+        binding.toolBar.menu.findItem(R.id.menu_download_mirror).isVisible =
+            !arguments?.getString("mirrorUrl").isNullOrBlank()
+        binding.toolBar.menu.findItem(R.id.menu_download_alternate_mirror).isVisible =
+            !arguments?.getString("alternateMirrorUrl").isNullOrBlank()
+        binding.toolBar.menu.findItem(R.id.menu_open_in_browser).isVisible = true
+        binding.toolBar.setOnMenuItemClickListener {
+            when (it.itemId) {
+                R.id.menu_download -> startDownload(arguments?.getString("url"))
+                R.id.menu_download_backup -> startDownload(arguments?.getString("backupUrl"))
+                R.id.menu_download_mirror -> startDownload(arguments?.getString("mirrorUrl"))
+                R.id.menu_download_alternate_mirror ->
+                    startDownload(arguments?.getString("alternateMirrorUrl"))
+                R.id.menu_open_in_browser -> arguments?.getString("backupUrl").orEmpty()
+                    .ifBlank { arguments?.getString("url").orEmpty() }
+                    .takeIf(String::isNotBlank)
+                    ?.let { url -> requireContext().openUrl(url) }
+                R.id.menu_ignore_version -> {
+                    LocalConfig.ignoreUpdateVersion = arguments?.getString("newVersion")
+                    toastOnUi(R.string.ignore_this_version)
+                    dismiss()
                 }
-                return@setOnMenuItemClickListener true
             }
-        } else {
-            binding.toolBar.menu.findItem(R.id.menu_download).isVisible = false
-            binding.toolBar.menu.findItem(R.id.menu_download_backup).isVisible = false
-            binding.toolBar.menu.findItem(R.id.menu_download_mirror).isVisible = false
-            binding.toolBar.menu.findItem(R.id.menu_download_alternate_mirror).isVisible = false
-            binding.toolBar.menu.findItem(R.id.menu_open_in_browser).isVisible = true
-            binding.toolBar.menu.findItem(R.id.menu_ignore_version).isVisible = false
-            binding.toolBar.setOnMenuItemClickListener {
-                if (it.itemId == R.id.menu_open_in_browser) {
-                    arguments?.getString("url").orEmpty()
-                        .takeIf(String::isNotBlank)
-                        ?.let { url -> requireContext().openUrl(url) }
-                }
-                true
-            }
+            return@setOnMenuItemClickListener true
         }
     }
 

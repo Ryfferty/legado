@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "tls.uppercase-fixture",
+  "name": "TLS Uppercase Fixture",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "packLib": ">=1.0.0 <2.0.0",
+  "capabilities": ["HTTP"],
+  "network": { "mode": "patterns", "patterns": ["example.com"], "tlsPolicy": "Modern" },
+  "components": [{ "id": "main", "type": "js", "entry": "main.js" }],
+  "commands": [{ "name": "hello", "component": "main" }]
+}

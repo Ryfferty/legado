@@ -46,7 +46,7 @@ class MyPageCustomizationTest {
     private val savedLocal = LocalConfig.all
     private var scenario: ActivityScenario<MainActivity>? = null
     private var moreActivity: ConfigActivity? = null
-    private val defaults = setOf("check_update", "check_beta_update")
+    private val defaults = setOf("check_update")
 
     @Before fun setUp() {
         prefs.edit().remove(PreferKey.myMoreItems)
@@ -77,13 +77,14 @@ class MyPageCustomizationTest {
 
         openPicker()
         for (key in listOf("autoTaskManage", PreferKey.autoTaskService, PreferKey.webService,
-            PreferKey.mcpService, "txtTocRuleManage", "replaceManage", "dictRuleManage", "check_update")) choose(key)
+            PreferKey.mcpService, "txtTocRuleManage", "replaceManage", "dictRuleManage",
+            "about", "check_update")) choose(key)
         screenshot("my-customization-picker")
         scenario!!.recreate()
         // The real native dialog must retain its unsaved checked items across recreation.
         onView(withText(android.R.string.ok)).inRoot(isDialog()).perform(click())
         val selected = setOf("autoTaskManage", PreferKey.autoTaskService, PreferKey.webService,
-            PreferKey.mcpService, "txtTocRuleManage", "replaceManage", "dictRuleManage", "check_beta_update")
+            PreferKey.mcpService, "txtTocRuleManage", "replaceManage", "dictRuleManage", "about")
         assertEquals(selected, prefs.getStringSet(PreferKey.myMoreItems, emptySet()))
         awaitMain { !it.findPreference<Preference>("autoTaskManage")!!.isVisible &&
             it.findPreference<Preference>("check_update")!!.isVisible }
@@ -128,12 +129,12 @@ class MyPageCustomizationTest {
             }
             runBlocking(Dispatchers.IO) { Restore.restoreLocked(directory.absolutePath) }
             awaitMain { !it.findPreference<Preference>("autoTaskManage")!!.isVisible &&
-                it.findPreference<Preference>("check_beta_update")!!.isVisible }
+                it.findPreference<Preference>("check_update")!!.isVisible }
             assertEquals(selected, prefs.getStringSet(PreferKey.myMoreItems, emptySet()))
             writePreferenceSnapshot(context, directory.absolutePath, "config") { putBoolean("enableReadRecord", true) }
             runBlocking(Dispatchers.IO) { Restore.restoreLocked(directory.absolutePath) }
             awaitMain { it.findPreference<Preference>("autoTaskManage")!!.isVisible &&
-                !it.findPreference<Preference>("check_beta_update")!!.isVisible }
+                !it.findPreference<Preference>("check_update")!!.isVisible }
             scenario!!.recreate()
             awaitMain { it.findPreference<Preference>("autoTaskManage")!!.isVisible }
         } finally { directory.deleteRecursively() }

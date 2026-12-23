@@ -9,6 +9,9 @@ import io.legado.app.data.appDb
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourcePart
 import io.legado.app.help.IntentData
+import io.legado.app.help.config.AppConfig
+import io.legado.app.help.config.McpAuthSnapshot
+import io.legado.app.help.pack.PackCommandBridge
 import io.legado.app.help.pack.PackHost
 import io.legado.app.help.http.CookieManager
 import io.legado.app.help.http.CookieStore
@@ -23,9 +26,11 @@ import io.legado.app.utils.GSON
 import io.legado.app.utils.NetworkUtils
 import io.legado.app.utils.printOnDebug
 import io.legado.pack.api.PackErrorCode
+import io.legado.pack.api.PackManager
 import io.modelcontextprotocol.kotlin.sdk.server.ClientConnection
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.ServerOptions
+import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.LoggingLevel
@@ -87,6 +92,8 @@ object McpToolServer {
     private var sharedServer: Server? = null
     @Volatile
     private var sharedBridge: PackMcpBridge? = null
+    @Volatile
+    private var sharedLifecycle: McpRuntimeLifecycle? = null
     private val localReadToolAnnotations = ToolAnnotations(
         readOnlyHint = true,
         openWorldHint = false,
@@ -114,24 +121,72 @@ object McpToolServer {
     fun create(): Server = synchronized(serverLock) {
         sharedServer ?: buildServer().also { server ->
             val permissions = PackHost.toolPermissions
+            val builtinPermissions = McpBuiltinPermissionStore.default()
+            val authSnapshotProvider: () -> McpAuthSnapshot = { AppConfig.mcpAuthSnapshot() }
+            val eventBroker = McpEventBroker(
+                sender = McpServerEventSender(server),
+                sessionPresent = { server.sessions.containsKey(it) },
+                // Batch 9 O4 (W3-I): live `pack` events come from the host's
+                // non-constructing pack event tap registry; the broker
+                // registers there only while a subscription includes `pack`.
+                packTapRegistrar = McpHostPackTapRegistrar,
+            )
+            val importTools = McpPackImportTools(
+                sessionPresent = { server.sessions.containsKey(it) },
+            )
+            val lifecycle = McpRuntimeLifecycle(
+                server = server,
+                broker = eventBroker,
+                importTools = importTools,
+            )
+            val diagnosticsSource = McpWaveNineWiring.createProductionDiagnosticsSource(
+                legacyWriteEnabledProvider = { tool ->
+                    McpBuiltinPermissionStore.default().isEnabled(tool)
+                },
+            )
+            val registry = McpToolRegistry(
+                host = SessionTrackingToolHost(SdkServerToolHost(server), lifecycle),
+                authSnapshotProvider = authSnapshotProvider,
+                builtinPermissionsProvider = { builtinPermissions },
+            )
+            registerTools(registry)
+            McpReadTools().register(registry)
+            McpPermissionTools(
+                authSnapshotProvider = authSnapshotProvider,
+                builtinPermissions = builtinPermissions,
+                managerProvider = { PackHost.diagnosticsReader() as? PackManager },
+            ).register(registry)
             val bridge = PackMcpBridge(
                 server = server,
                 managerProvider = { PackHost.manager },
                 permissions = permissions,
+                registry = registry,
             )
             McpPackTools(
                 managerProvider = { PackHost.manager },
                 permissions = permissions,
                 bridge = bridge,
                 metricsReaderProvider = { PackHost.metricsReader() },
-            ).register(server)
+            ).register(registry)
+            val diagnosticsTools = McpDiagnosticsTools(diagnosticsSource)
+            val eventTools = McpEventTools(eventBroker, diagnosticsSource)
+            McpWaveNineWiring.registerDiagnosticAndEventTools(
+                registry,
+                diagnosticsTools,
+                eventTools,
+            )
+            McpControlTools().register(registry)
+            importTools.register(registry)
+            PackCommandBridge().register(registry)
             bridge.attach(PackHost.registry)
+            server.onClose { lifecycle.closeAll() }
             // Force only metadata admission so already-installed packs appear
             // in this session's tool list. This must not execute package code;
             // first invocation remains the only load trigger.
             runCatching { PackHost.manager.list() }
                 .onFailure { it.printOnDebug() }
             sharedBridge = bridge
+            sharedLifecycle = lifecycle
             sharedServer = server
         }
     }
@@ -150,18 +205,44 @@ object McpToolServer {
                 ),
             ),
         ).also {
-            registerTools(it)
-            McpReadTools().register(it)
             registerResources(it)
         }
     }
 
     internal fun resetForTest() {
         synchronized(serverLock) {
+            sharedLifecycle?.closeAll()
+            sharedLifecycle = null
             sharedBridge?.close()
             sharedBridge = null
             sharedServer = null
         }
+    }
+
+    /**
+     * Service stop/restart/destroy hook (called from `McpService.stopEngine`):
+     * releases every event subscription, attached listener and pending import
+     * preview owned by this process's shared MCP runtime. Session liveness
+     * checks never refresh `McpIdleTracker`.
+     */
+    internal fun onServiceStopped() {
+        sharedLifecycle?.closeAll()
+    }
+
+    /** Session termination hook (client `DELETE /mcp`): releases that session's resources. */
+    internal fun onSessionTerminated(sessionId: String) {
+        sharedLifecycle?.closeSession(sessionId)
+    }
+
+    /**
+     * Event-stream end hook (`GET /mcp` SSE ended without a `DELETE /mcp`):
+     * releases that session's event subscriptions, attached listeners / pack
+     * tap and pending import previews. The session id is the `Mcp-Session-Id`
+     * header value; the shared lifecycle maps it to the SDK session id. The
+     * session itself stays alive, so a later tool call simply re-registers it.
+     */
+    internal fun onSseSessionEnded(sessionId: String) {
+        sharedLifecycle?.onSseSessionEnded(sessionId)
     }
 
     private fun registerResources(server: Server) {
@@ -381,8 +462,34 @@ object McpToolServer {
         loadBookSource: (String) -> BookSource? = { url ->
             appDb.bookSourceDao.getBookSource(url)
         },
+        builtinPermissions: McpBuiltinPermissionStore? = null,
     ) {
-        server.addTool(
+        registerTools(
+            registry = McpToolRegistry(
+                host = SdkServerToolHost(server),
+                builtinPermissionsProvider = {
+                    builtinPermissions ?: McpBuiltinPermissionStore.default()
+                },
+            ),
+            saveDeclarativeSource = saveDeclarativeSource,
+            loadBookSourcePart = loadBookSourcePart,
+            loadBookSource = loadBookSource,
+        )
+    }
+
+    internal fun registerTools(
+        registry: McpToolRegistry,
+        saveDeclarativeSource: suspend (BookSource) -> BookSource = { source ->
+            McpSourceStore.saveDeclarative(source)
+        },
+        loadBookSourcePart: (String) -> BookSourcePart? = { url ->
+            appDb.bookSourceDao.getBookSourcePart(url)
+        },
+        loadBookSource: (String) -> BookSource? = { url ->
+            appDb.bookSourceDao.getBookSource(url)
+        },
+    ) {
+        registry.addTool(
             name = "save_source",
             description = "保存单个书源。纯 JavaScript 单文件源传脚本原文；声明式源传 BookSource JSON 对象。" +
                 "同 bookSourceUrl 重复保存时保留启用、排序和权重；传入分组为空时保留已有分组。",
@@ -394,6 +501,7 @@ object McpToolServer {
                 required = listOf("source"),
             ),
             toolAnnotations = openWorldWriteToolAnnotations,
+            policy = McpLayerPolicy.LEGACY_O7,
         ) { request ->
             try {
                 val source = request.arguments.str("source")
@@ -433,7 +541,7 @@ object McpToolServer {
             }
         }
 
-        server.addTool(
+        registry.addTool(
             name = "debug_source",
             description = "运行应用内书源调试并返回逐步日志。key 可为关键词、绝对 URL、::URL、++URL 或 --URL。" +
                 "不同 MCP 会话可并发调试，包括同一书源（完成与失败信号只送达各自的会话）；" +
@@ -451,6 +559,7 @@ object McpToolServer {
                 required = listOf("url", "key"),
             ),
             toolAnnotations = openWorldWriteToolAnnotations,
+            policy = McpLayerPolicy.LEGACY,
         ) { request ->
             try {
                 val url = request.arguments.str("url")
@@ -505,7 +614,7 @@ object McpToolServer {
             }
         }
 
-        server.addTool(
+        registry.addTool(
             name = "list_sources",
             description = "列出书源摘要，可按名称或 URL 子串过滤。",
             inputSchema = ToolSchema(
@@ -515,6 +624,7 @@ object McpToolServer {
                 required = emptyList(),
             ),
             toolAnnotations = localReadToolAnnotations,
+            policy = McpLayerPolicy.LEGACY,
         ) { request ->
             try {
                 // Unpack arguments before touching the database so a wrong
@@ -534,7 +644,7 @@ object McpToolServer {
             }
         }
 
-        server.addTool(
+        registry.addTool(
             name = "get_source",
             description = "按 bookSourceUrl 读取书源 JSON，超长内容最多返回 200000 字符。",
             inputSchema = ToolSchema(
@@ -544,6 +654,7 @@ object McpToolServer {
                 required = listOf("url"),
             ),
             toolAnnotations = localReadToolAnnotations,
+            policy = McpLayerPolicy.LEGACY,
         ) { request ->
             try {
                 val url = request.arguments.str("url")
@@ -560,7 +671,7 @@ object McpToolServer {
             }
         }
 
-        server.addTool(
+        registry.addTool(
             name = "delete_sources",
             description = "按 bookSourceUrl 删除一个或多个书源。",
             inputSchema = ToolSchema(
@@ -574,6 +685,7 @@ object McpToolServer {
                 required = listOf("urls"),
             ),
             toolAnnotations = localWriteToolAnnotations,
+            policy = McpLayerPolicy.LEGACY_O7,
         ) { request ->
             try {
                 val urls = (request.arguments?.get("urls") as? JsonArray)
@@ -601,7 +713,7 @@ object McpToolServer {
             }
         }
 
-        server.addTool(
+        registry.addTool(
             name = "get_http_logs",
             description = "读取最新的已脱敏 HTTP 请求日志摘要；内存最多保留 50 条。",
             inputSchema = ToolSchema(
@@ -614,6 +726,7 @@ object McpToolServer {
                 required = emptyList(),
             ),
             toolAnnotations = localReadToolAnnotations,
+            policy = McpLayerPolicy.LEGACY,
         ) { request ->
             try {
                 val limit = request.arguments.int("limit") ?: 50
@@ -643,7 +756,7 @@ object McpToolServer {
             }
         }
 
-        server.addTool(
+        registry.addTool(
             name = "get_http_log",
             description = "按 id 读取单条已脱敏 HTTP 请求详情；请求和响应正文记录上限各为 8 KiB。",
             inputSchema = ToolSchema(
@@ -656,6 +769,7 @@ object McpToolServer {
                 required = listOf("id"),
             ),
             toolAnnotations = localReadToolAnnotations,
+            policy = McpLayerPolicy.LEGACY,
         ) { request ->
             try {
                 val id = request.arguments.int("id")
@@ -675,7 +789,7 @@ object McpToolServer {
             }
         }
 
-        server.addTool(
+        registry.addTool(
             name = "set_http_log_recording",
             description = "开启或关闭应用内 HTTP 日志记录；设置会持久化，切换不会清空已有记录。",
             inputSchema = ToolSchema(
@@ -688,6 +802,7 @@ object McpToolServer {
                 required = listOf("enabled"),
             ),
             toolAnnotations = localWriteToolAnnotations,
+            policy = McpLayerPolicy.LEGACY,
         ) { request ->
             try {
                 val enabled = request.arguments.bool("enabled")
@@ -703,7 +818,7 @@ object McpToolServer {
             }
         }
 
-        server.addTool(
+        registry.addTool(
             name = "get_cookies",
             description = "非破坏性读取指定 URL 所属二级域名的 Cookie，返回持久层与会话层合并结果。",
             inputSchema = ToolSchema(
@@ -713,6 +828,7 @@ object McpToolServer {
                 required = listOf("url"),
             ),
             toolAnnotations = localReadToolAnnotations,
+            policy = McpLayerPolicy.LEGACY,
         ) { request ->
             try {
                 val url = request.arguments.str("url")
@@ -734,7 +850,7 @@ object McpToolServer {
             }
         }
 
-        server.addTool(
+        registry.addTool(
             name = "set_cookie",
             description = "合并写入指定 URL 所属二级域名的持久层 Cookie，不删除其他持久键；" +
                 "同名会话 Cookie 在当前会话中仍优先。",
@@ -746,6 +862,7 @@ object McpToolServer {
                 required = listOf("url", "cookie"),
             ),
             toolAnnotations = localWriteToolAnnotations,
+            policy = McpLayerPolicy.LEGACY_O7,
         ) { request ->
             try {
                 val url = request.arguments.str("url")
@@ -774,7 +891,7 @@ object McpToolServer {
             }
         }
 
-        server.addTool(
+        registry.addTool(
             name = "clear_cookies",
             description = "清除指定 URL 所属二级域名的持久、会话和 WebView Cookie。",
             inputSchema = ToolSchema(
@@ -784,6 +901,7 @@ object McpToolServer {
                 required = listOf("url"),
             ),
             toolAnnotations = localWriteToolAnnotations,
+            policy = McpLayerPolicy.LEGACY_O7,
         ) { request ->
             try {
                 val url = request.arguments.str("url")
@@ -801,7 +919,7 @@ object McpToolServer {
             }
         }
 
-        server.addTool(
+        registry.addTool(
             name = "eval_js",
             description = "在应用内书源 JavaScript 环境执行脚本，返回求值结果和 java.log 输出。" +
                 "可按 bookSourceUrl 绑定已保存书源的运行时身份，但不自动执行其 mainJs；" +
@@ -818,6 +936,7 @@ object McpToolServer {
                 required = listOf("js"),
             ),
             toolAnnotations = openWorldWriteToolAnnotations,
+            policy = McpLayerPolicy.LEGACY,
         ) { request ->
             try {
                 val js = request.arguments.str("js")
@@ -909,7 +1028,7 @@ object McpToolServer {
             }
         }
 
-        server.addTool(
+        registry.addTool(
             name = "check_source",
             description = "按应用当前校验配置批量校验书源，独立保存本地检验状态、错误详情和响应时间，不修改书源分组或备注。" +
                 "单批最多 50 个；应用校验服务同一时刻只运行一批校验，可与 MCP 会话的书源调试并存，" +
@@ -925,6 +1044,7 @@ object McpToolServer {
                 required = listOf("urls"),
             ),
             toolAnnotations = openWorldWriteToolAnnotations,
+            policy = McpLayerPolicy.LEGACY,
         ) { request ->
             val urls = (request.arguments?.get("urls") as? JsonArray)
                 ?.mapNotNull { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
@@ -1027,5 +1147,26 @@ object McpToolServer {
                 lease?.close()
             }
         }
+    }
+
+    private fun McpToolRegistry.addTool(
+        name: String,
+        description: String,
+        inputSchema: ToolSchema,
+        toolAnnotations: ToolAnnotations?,
+        policy: McpLayerPolicy,
+        handler: suspend ClientConnection.(CallToolRequest) -> CallToolResult,
+    ) {
+        registerHost(
+            McpToolDescriptor(
+                name = name,
+                description = description,
+                inputSchema = inputSchema,
+                toolAnnotations = toolAnnotations,
+                owner = McpToolOwner.HOST,
+                policy = policy,
+                handler = handler,
+            )
+        )
     }
 }

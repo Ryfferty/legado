@@ -67,6 +67,32 @@ value class DomainPattern private constructor(val value: String) {
 }
 
 /**
+ * Optional preset TLS policy for the pack HTTP client (batch 9, F3-03).
+ *
+ * Declared as the optional `network.tlsPolicy` manifest field or the
+ * single-file `// @networkTls <value>` header line. Wire values are strictly
+ * lowercase and case-sensitive; a missing declaration means "no preset" and
+ * leaves the host client behavior unchanged. The presets only select a fixed
+ * list of OkHttp [okhttp3.ConnectionSpec] constants: no arbitrary cipher
+ * list, custom spec or certificate-validation bypass is opened by them.
+ */
+enum class TlsPolicy(val wire: String) {
+    /** `[MODERN_TLS, CLEARTEXT]` — identical to OkHttp's default connection specs. */
+    MODERN("modern"),
+
+    /** `[COMPATIBLE_TLS, MODERN_TLS, CLEARTEXT]` — also allows older TLS servers; plaintext stays allowed. */
+    COMPATIBLE("compatible"),
+
+    /** `[RESTRICTED_TLS]` — strong TLS only; plaintext HTTP is refused at the connection layer. */
+    RESTRICTED("restricted");
+
+    companion object {
+        /** Exact, case-sensitive parse; returns null for anything else (including uppercase variants). */
+        fun parse(raw: String): TlsPolicy? = entries.firstOrNull { it.wire == raw }
+    }
+}
+
+/**
  * Three explicit network modes. A missing manifest field is always [None].
  */
 sealed interface NetworkPolicy {

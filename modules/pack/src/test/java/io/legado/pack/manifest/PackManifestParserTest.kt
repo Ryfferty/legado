@@ -11,8 +11,11 @@ import io.legado.pack.api.PackCapability
 import io.legado.pack.api.PackErrorCode
 import io.legado.pack.api.PackId
 import io.legado.pack.api.PackUiKind
+import io.legado.pack.api.TlsPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -742,5 +745,118 @@ class PackManifestParserTest {
         )
 
         assertTrue(diagnostics.any { it.path == "$.ui" && it.message.contains("ui must be an object") })
+    }
+
+    @Test
+    fun tlsPolicyPresetsAreParsedCaseSensitivelyFromJson() {
+        val cases = listOf(
+            "modern" to TlsPolicy.MODERN,
+            "compatible" to TlsPolicy.COMPATIBLE,
+            "restricted" to TlsPolicy.RESTRICTED,
+        )
+        for ((wire, expected) in cases) {
+            val manifest = TestPacks.parseValid(
+                TestPacks.manifestJson(
+                    network = """{"mode":"patterns","patterns":["example.com"],"tlsPolicy":"$wire"}""",
+                ),
+            )
+            assertEquals(wire, expected, manifest.tlsPolicy)
+            val policy = manifest.network as NetworkPolicy.Allowlist
+            assertTrue(policy.permits("example.com"))
+            assertFalse(policy.permits("other.example"))
+        }
+    }
+
+    @Test
+    fun tlsPolicyIsOptionalAndKeepsLegacyManifestsUnchanged() {
+        val noNetwork = TestPacks.parseValid(TestPacks.manifestJson())
+        assertNull(noNetwork.tlsPolicy)
+        assertTrue(noNetwork.network is NetworkPolicy.None)
+
+        val networkWithoutTls = TestPacks.parseValid(
+            TestPacks.manifestJson(network = """{"mode":"patterns","patterns":["example.com"]}"""),
+        )
+        assertNull(networkWithoutTls.tlsPolicy)
+
+        val withTls = TestPacks.parseValid(
+            TestPacks.manifestJson(
+                network = """{"mode":"patterns","patterns":["example.com"],"tlsPolicy":"modern"}""",
+            ),
+        )
+        assertEquals(TlsPolicy.MODERN, withTls.tlsPolicy)
+        assertNotEquals(noNetwork, withTls)
+        assertEquals(withTls, withTls.copy())
+        assertEquals(TlsPolicy.MODERN, withTls.copy().tlsPolicy)
+    }
+
+    @Test
+    fun invalidUppercaseAndNonStringTlsPolicyValuesAreRejected() {
+        val badLiterals = listOf(
+            "\"Modern\"",
+            "\"MODERN\"",
+            "\"Compatible\"",
+            "\"strict\"",
+            "\"\"",
+            "1",
+            "true",
+            "null",
+        )
+        for (raw in badLiterals) {
+            val diagnostics = TestPacks.parseInvalid(
+                TestPacks.manifestJson(
+                    network = """{"mode":"patterns","patterns":["example.com"],"tlsPolicy":$raw}""",
+                ),
+            )
+            val diagnostic = diagnostics.single { it.path == "$.network.tlsPolicy" }
+            assertEquals("tlsPolicy literal $raw", PackErrorCode.MANIFEST_INVALID, diagnostic.code)
+            assertTrue("tlsPolicy literal $raw must be a red card", diagnostic.isRedCard)
+        }
+        val noneDiagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(network = """{"mode":"none","tlsPolicy":"RESTRICTED"}"""),
+        )
+        assertTrue(
+            noneDiagnostics.any {
+                it.code == PackErrorCode.MANIFEST_INVALID && it.path == "$.network.tlsPolicy"
+            },
+        )
+    }
+
+    @Test
+    fun duplicateTlsPolicyJsonFieldIsRejected() {
+        val diagnostics = TestPacks.parseInvalid(
+            TestPacks.manifestJson(
+                network = """{"mode":"patterns","patterns":["example.com"],""" +
+                    """"tlsPolicy":"modern","tlsPolicy":"restricted"}""",
+            ),
+        )
+        val diagnostic = diagnostics.single { it.path == "$.network.tlsPolicy" }
+        assertEquals(PackErrorCode.MANIFEST_INVALID, diagnostic.code)
+        assertTrue(diagnostic.message.contains("duplicate"))
+    }
+
+    @Test
+    fun tlsPolicyIsAllowedWithEveryNetworkModeIncludingNone() {
+        val none = TestPacks.parseValid(
+            TestPacks.manifestJson(network = """{"mode":"none","tlsPolicy":"restricted"}"""),
+        )
+        assertTrue(none.network is NetworkPolicy.None)
+        assertFalse(none.network.permits("example.com"))
+        assertEquals(TlsPolicy.RESTRICTED, none.tlsPolicy)
+        assertFalse(none.permissions.requiresOpenNetworkApproval)
+
+        val patterns = TestPacks.parseValid(
+            TestPacks.manifestJson(
+                network = """{"mode":"patterns","patterns":["example.com"],"tlsPolicy":"compatible"}""",
+            ),
+        )
+        assertTrue(patterns.network is NetworkPolicy.Allowlist)
+        assertEquals(TlsPolicy.COMPATIBLE, patterns.tlsPolicy)
+
+        val open = TestPacks.parseValid(
+            TestPacks.manifestJson(network = """{"mode":"open","reason":"test","tlsPolicy":"modern"}"""),
+        )
+        assertTrue(open.network is NetworkPolicy.Open)
+        assertEquals(TlsPolicy.MODERN, open.tlsPolicy)
+        assertTrue(open.permissions.requiresOpenNetworkApproval)
     }
 }

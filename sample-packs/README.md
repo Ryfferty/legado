@@ -13,7 +13,7 @@ MCP 协议见 `docs/pack-mcp.md`，从零写包的全流程教程见 **`docs/pac
 | `hello-native/` | native | `pack.json` + `jni/` C 源 + 已有 `hello-native.zip` | 是（zip 已随仓库提供；重构建见目录 README） |
 | `demo-source-tools/` | JS + 书源联动 | `pack.json` + `main.js` + `demo-source-tools.zip` | 是（zip 已随仓库提供） |
 | `demo-sources/` | 书源/订阅示范 | JS 书源、规则书源、RSS 源各一个 | 是（需先安装并启用 `demo-source-tools`） |
-| `demo-account-pool/` | JS + 命名 Cookie 罐 | `pack.json` + `main.js` + `demo-account-pool.zip` | 是（zip 已随仓库提供；只访问 127.0.0.1 mock） |
+| `demo-account-pool/` | JS + 命名 Cookie 罐 + UI | `pack.json` + `main.js` + `page/accounts.html` + `demo-account-pool.zip` | 是（zip 已随仓库提供；只访问 127.0.0.1 mock） |
 | `demo-device-profile/` | JS + deviceProfile | `pack.json` + `main.js` + `demo-device-profile.zip` | 是（zip 已随仓库提供） |
 | `demo-task-tick/` | JS + SCHEDULER 任务 | `pack.json` + `main.js` + `demo-task-tick.zip` | 是（zip 已随仓库提供） |
 
@@ -40,7 +40,10 @@ MCP 协议见 `docs/pack-mcp.md`，从零写包的全流程教程见 **`docs/pac
 使用顺序：扩展包管理导入 `demo-source-tools.zip` → 启用 →（规则书源/订阅源再开 pack:// 开关）→
 书源管理/订阅源管理本地导入对应文件。详见 `demo-sources/README.md`。
 
-本批样例**不包含** TTS/UI/hooks 示例：演示包没有声明 `ttsEngines`、`ui` 或 `hooks`。这三类契约见
+本批样例**不包含** TTS 与 hooks 示例：演示包没有声明 `ttsEngines` 或 `hooks`。UI 示例已由
+`demo-account-pool` 补齐（F6-01 能力核实：`pack.json` 声明能力 `UI` 与 `ui.pages`，演示包自建的
+账号表单页命令 `accounts` 与静态 WebView 页 `page/accounts.html`；框架只提供 UI 声明/快照/页面模板，
+不预置账号模型，结论见 `.zcode/批九-F6-01-能力核实-2026-12-19.md`）。这三类契约见
 `docs/pack-spec.md` §11–§13 与 `docs/pack-api.md` §6/§11/§12；hooks 会对启用期间所有书籍的阅读正文
 生效，演示包刻意不启用。
 
@@ -80,7 +83,7 @@ cd legado && ./gradlew :app:assembleAppDebug   # 本批未运行，构建由统�
   `json.load`；Node 模拟 `java.engineCall` 跑通 JS 书源的全部函数与规则书源/RSS 的 `@js:` 表达式。
 - **批四三项示范包（2026-12-05）**：三个 zip 均由同一 Python 列表按固定时间戳构建，根条目仅
   `pack.json`、`main.js`；`node --check` 与 Python `json.load` 通过：
-  - `demo-account-pool.zip` SHA-256 `829391544910911b0e30b274dc2a1546888b82e0be1d3e2ddaf98f9d7d5a97ea`
+  - `demo-account-pool.zip` SHA-256 `2128b43841b72f81d13a3b14272c2699e6d24cdf1811a2b366326ac424b2855e`（3 条目：`pack.json`、`main.js`、`page/accounts.html`；F6-01 补 UI 声明后重建）
   - `demo-device-profile.zip` SHA-256 `c04181959d37a8d94d2a8a3b0f7f0ef9ffb79c821c9013400b36ab6187d1df4b`
   - `demo-task-tick.zip` SHA-256 `8109620ba405655edaf6be914bd0be4186f743509e6c589e577b5c33f0fc7a85`
 - 设备实测（emulator-5554，Android 16 / API 36）：

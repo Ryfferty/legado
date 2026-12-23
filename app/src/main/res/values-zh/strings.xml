@@ -246,11 +246,8 @@
     <string name="paste_source">粘贴源</string>
     <string name="source_rule_s">源规则说明</string>
     <string name="check_update">检查更新</string>
-    <string name="check_beta_update">检查测试版更新</string>
-    <string name="check_beta_update_failed">检查测试版更新失败</string>
-    <string name="beta_update_unsupported">当前安装包不能直接升级测试版，仅支持 beta 签名的 release 或 releaseA 安装包</string>
-    <string name="beta_update_no_compatible_apk">发现新版测试版，但没有适用于当前设备的安装包</string>
-    <string name="latest_beta_version">已是最新测试版</string>
+    <string name="update_no_compatible_apk">发现新版本，但没有适用于当前设备的安装包</string>
+    <string name="update_check_timeout">检查更新超时</string>
     <string name="beta_update_now">立即更新</string>
     <string name="app_update_install">安装</string>
     <string name="app_update_same_version_title">重新安装相同版本</string>
@@ -750,6 +747,14 @@
     <string name="js_source_api_token_title">Web 与 MCP 访问令牌</string>
     <string name="js_source_api_token_summary">开启访问令牌保护时使用</string>
     <string name="js_source_api_token_configured">已配置</string>
+    <string name="mcp_builtin_save_source_title">允许 MCP save_source</string>
+    <string name="mcp_builtin_save_source_summary">默认关闭。开启后允许 MCP save_source 工具写入书源。</string>
+    <string name="mcp_builtin_delete_sources_title">允许 MCP delete_sources</string>
+    <string name="mcp_builtin_delete_sources_summary">默认关闭。开启后允许 MCP delete_sources 工具删除书源。</string>
+    <string name="mcp_builtin_set_cookie_title">允许 MCP set_cookie</string>
+    <string name="mcp_builtin_set_cookie_summary">默认关闭。开启后允许 MCP set_cookie 工具持久化写入 Cookie。</string>
+    <string name="mcp_builtin_clear_cookies_title">允许 MCP clear_cookies</string>
+    <string name="mcp_builtin_clear_cookies_summary">默认关闭。开启后允许 MCP clear_cookies 工具清除 Cookie。</string>
     <string name="qr_share">二维码分享</string>
     <string name="str_share">字符串分享</string>
     <string name="wifi_share">WiFi 分享</string>
@@ -1773,4 +1778,14 @@
     <string name="content_search_scope_up">向上</string>
     <string name="content_search_anchor_unavailable">正文处理后无法可靠定位当前阅读位置。请返回阅读页重试，或切换为全局搜索。</string>
     <string name="content_search_result_unavailable">无法在阅读正文中可靠定位此结果。请检查替换净化和标题设置后重新搜索。</string>
+    <string name="native_load_mode_title">原生扩展加载模式</string>
+    <string name="native_load_mode_summary">决定原生（C/C++）扩展库以何种方式映射进应用。修改后对下一次加载的扩展包生效；已加载的扩展包保持当前模式，直到重新加载或重启应用。</string>
+    <string name="native_load_mode_auto">自动（按扩展包声明）</string>
+    <string name="native_load_mode_force_file">始终从文件加载</string>
+    <string name="native_load_mode_force_memfd">始终从内存加载（Android 11 及以上）</string>
+    <string-array name="native_load_mode_entries">
+        <item>@string/native_load_mode_auto</item>
+        <item>@string/native_load_mode_force_file</item>
+        <item>@string/native_load_mode_force_memfd</item>
+    </string-array>
 </resources>

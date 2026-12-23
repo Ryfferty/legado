@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "demo.minimal",
+  "name": "Minimal Pack",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "packLib": ">=1.0.0 <2.0.0",
+  "components": [
+    { "id": "main", "type": "js", "entry": "main.js" }
+  ],
+  "commands": [
+    { "name": "hello", "component": "main" }
+  ]
+}

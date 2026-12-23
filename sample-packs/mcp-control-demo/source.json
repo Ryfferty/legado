@@ -1,0 +1,37 @@
+{
+    "bookSourceUrl": "https://demo.invalid/mcp-control-demo-rule-source",
+    "bookSourceName": "离线示范·MCP 控制面 demo 规则源",
+    "bookSourceGroup": "扩展包示例",
+    "bookSourceType": 0,
+    "bookSourceComment": "纯离线示范：依赖 mcp-control-demo 演示包（仅用 source:true 的 source_echo 命令）。搜索/详情/目录走 pack:// 路由（需开启「设置 → 其它设置 → pack:// 路由」），正文加工走 java.engineCall；不访问任何真实站点。",
+    "enabled": true,
+    "enabledExplore": false,
+    "requiredPacks": ["mcp-control-demo"],
+    "searchUrl": "@js:'pack://mcp-control-demo/source_echo?arg=' + encodeURIComponent(JSON.stringify({keyword:key,page:page,source:'rule'}))",
+    "ruleSearch": {
+        "bookList": "$",
+        "name": "$.keyword",
+        "author": "$.packId",
+        "intro": "$.summary",
+        "kind": "$.command",
+        "lastChapter": "$.command",
+        "bookUrl": "$.route",
+        "tocUrl": "$.route"
+    },
+    "ruleBookInfo": {
+        "name": "$.keyword",
+        "author": "$.packId",
+        "intro": "$.summary",
+        "kind": "$.command",
+        "lastChapter": "$.command",
+        "tocUrl": "$.route"
+    },
+    "ruleToc": {
+        "chapterList": "$",
+        "chapterName": "$.summary",
+        "chapterUrl": "$.route"
+    },
+    "ruleContent": {
+        "content": "<js>var raw=JSON.parse(result); var echo=JSON.parse(java.engineCall('mcp-control-demo','source_echo',JSON.stringify({keyword:raw.keyword,page:raw.page,chapter:1}))); '<p>' + String(echo.summary).replace(/</g,'&lt;') + '</p>'</js>"
+    }
+}

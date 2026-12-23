@@ -94,6 +94,10 @@ demo-source-tools/
 - 能力只是声明：使用 `mcpTools`/`apiRoutes`/`selfTests`/`ttsEngines`/`ui`/`hooks`/`tasks`/`source:true` 命令时，
   必须同时声明对应能力（`tasks` 对应 `SCHEDULER`），否则 manifest 校验直接拒绝；
 - 不声明 `network` 就是“无网络”，包内 HTTP 原语会拒绝一切请求。
+- **网络 TLS 预设档位（F3-03，可选）**：`network` 段可加 `"tlsPolicy": "modern" | "compatible" | "restricted"`（严格小写、大小写敏感；缺省不设档位；`mode=none` 时允许声明但无效果）。`restricted` 只允许强 TLS，包内明文 HTTP（含回环/局域网 mock）会在连接层被拒，排障见 §9。可抄例：
+  ```json
+  "network": { "mode": "patterns", "patterns": ["example.com"], "tlsPolicy": "modern" }
+  ```
 - **manifest 没有代理字段**：`proxy`、`proxyMode` 等未知字段会被 `MANIFEST_INVALID` 拒绝；包不能声明、指定或探测代理。宿主只在书源入口（`java.engineCall`/`pack://`）按该书源请求头规则里的 `proxy` 键选择代理；自检、MCP、Web、UI、hooks、定时任务等入口始终直连（见 §6、§7.1）。
 
 ### 2.2 JS 命令协议
@@ -171,6 +175,11 @@ globalThis.__packExports = {
 ```
 
 - 该形态不能声明 DEX/native、`ui`、`deviceProfile`（头键按未知键拒绝）；需要它们时用 ZIP 包；
+- 网络 TLS 预设档位在单文件头用独立头行 `// @networkTls <modern|compatible|restricted>`（严格小写；重复头行红牌；既有 `@network` 语法不变；不写 `@network` 也可单独声明，等效 `mode=none` 且无效果）。可抄例：
+  ```js
+  // @network patterns:example.com
+  // @networkTls modern
+  ```
 - 单文件不需要 §4 的 ZIP 构建：文件本身就是交付物，可直接交给 §3.5 的
   `node tools/pack-check.mjs <文件>` 校验，并按 §5 的 `.js` 入口导入；
 - 完整样例：`sample-packs/hello-js/hello-js.pack.js`。
@@ -309,7 +318,8 @@ manifest structural check OK: demo-source-tools 8 commands, 2 self-tests
 仓库提供两个入口，共用同一套静态检查逻辑：`tools/pack-check.html`（单文件页面）与
 `tools/pack-check.mjs`（Node CLI）。CLI 在运行时从 HTML 中提取 ZIP 阅读器、严格 manifest 校验、
 单文件头解析与 JS 沙箱源码，因此两者对 manifest/组件文件的判定一致。它们都是**作者侧参考检查**，
-最终仍以 App 导入器为准。
+最终仍以 App 导入器为准。另有 `docs/pack.schema.json` 作为 `pack.json` 的编辑器 JSON Schema
+（正反 fixture 在 `docs/fixtures/pack-schema/`，与 pack-check 对表测试在 `tools/pack-schema.test.mjs`）。
 
 对 manifest 解析成功的 ZIP，两个入口都会把**全部普通条目**（包括未被 manifest 引用的
 资源）真实解压一遍，按声明大小做流式限额并校验实际输出长度与 CRC32；损坏的未引用资源或
@@ -657,6 +667,8 @@ manifest：
   以红牌文本呈现，图标不显示。
 
 完整命令协议见 `docs/pack-api.md` §11。
+
+样例：`sample-packs/demo-account-pool/` 按 F6-01 能力核实补声明了 `ui.pages`（`accounts-page` 表单页命令 `accounts`，数据存包自身 KV 键 `accounts`；`accounts-guide` 静态 WebView 页 `page/accounts.html`），演示"框架提供能力、扩展包自建账号实体与管理页"，不要求框架预置账号模型；核实结论与五项能力证据见 `.zcode/批九-F6-01-能力核实-2026-12-19.md`。
 
 ### 7.5 `ttsEngines`（朗读引擎）
 
@@ -1062,6 +1074,10 @@ var plainBase64 = decipher(spec, keyBase64, ivBase64OrNull, cipherBase64);
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
 | `MANIFEST_INVALID`，指向未知字段 | manifest 写了当前版本不支持的字段（如拼错的 `hook`/`ui` 子字段） | 对照 `docs/pack-spec.md` 字段表；未知字段一律删除 |
+| `MANIFEST_INVALID`，`$.network.tlsPolicy` | `tlsPolicy` 大写（如 `Modern`）、拼写错误或非字符串；或 JSON 重复键 | 只写小写 `modern` / `compatible` / `restricted` 且每键一次；`docs/pack.schema.json` 可辅助编辑器检查 |
+| `MANIFEST_INVALID`，`header.line*` 含 `networkTls` | `@networkTls` 值大写/非法、为空或重复头行 | 独立写一行 `// @networkTls modern`（或 `compatible`/`restricted`），只写一次，不要塞进 `@network` |
+| `IO_FAILED`（`path=http`、`http.failed`），仅 `restricted` 档 | `network.tlsPolicy=restricted` 拒绝包内明文 HTTP（含回环/局域网） | 改用 HTTPS；确需明文改 `modern`/`compatible` 或不设档位（`restricted` 是有意收紧） |
+| `[PERMISSION_DENIED]` + 诊断 `http.redirect` | HTTPS 响应重定向到 `http` 目标（逐跳拒绝，回环/局域网无例外） | 把入口与重定向目标都改为 HTTPS；确需明文时只能由包自己显式发起初始 `http` 请求，不能依靠 HTTPS 站点重定向回明文 |
 | `MANIFEST_INVALID`，能力门 | 用了 `source:true`/`selfTests`/`ttsEngines`/`ui`/`hooks`/`tasks` 但没声明对应能力 | 补 `SOURCE_COMMANDS`/`SELF_TEST`/`TTS`/`UI`/`CONTENT_HOOK`/`SCHEDULER` |
 | `PACKLIB_INCOMPATIBLE` | `packLib` 与宿主框架版本不匹配 | 改为 `">=1.0.0 <2.0.0"` 或按宿主版本调整 |
 | `PACK_NOT_FOUND` | 包未安装，或 id 写错 | 安装包；书源可加 `requiredPacks` 获得安装指引 |
@@ -1083,7 +1099,7 @@ var plainBase64 = decipher(spec, keyBase64, ivBase64OrNull, cipherBase64);
 - [ ] 每个命令引用已声明组件；JS 入口定义了对应 `__packExports`；
 - [ ] 需要书源调用的命令有 `source:true` 且声明 `SOURCE_COMMANDS`；
 - [ ] 每个可选段都有对应能力声明（`MCP_TOOLS`/`API_ROUTES`/`SELF_TEST`/`TTS`/`UI`/`CONTENT_HOOK`/`SCHEDULER`）；
-- [ ] 未声明 `network` 时包内没有任何网络调用；声明 `open` 时有 `reason` 并准备导入告知；
+- [ ] 未声明 `network` 时包内没有任何网络调用；声明 `open` 时有 `reason` 并准备导入告知；若声明 `tlsPolicy`/`@networkTls`，值为小写三值之一且未与其余网络调用冲突（`restricted` 会拒绝明文）；
 - [ ] 所有包内路径是 `RelativePath`，不越出包目录；
 - [ ] 自检覆盖最小路径，且能处理空参数；
 - [ ] ZIP 根条目是 `pack.json`，没有多包一层目录；

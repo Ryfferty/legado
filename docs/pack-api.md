@@ -94,9 +94,22 @@ globalThis.__packExports = {
 - `cookieJar`：可选字符串，选择**独立命名 Cookie 罐**（落盘 `cookies/<name>.json`）；省略/null＝默认罐（`cookies.json`），行为与旧版逐字节兼容。名称规则与 `RelativePath` 单段同款边界再收紧：非空、1..64 字符、字符集 `[A-Za-z0-9._-]`、禁首尾点/空白、禁路径分隔符与盘符形态、保留名 `cookies`（大小写不敏感，避免与默认罐文件 `cookies.json` 冲突）拒绝；命名罐每包上限 8 个（超出＝`IMPORT_LIMIT_EXCEEDED` 红牌；每罐沿用 256 条/512 KB 限额，先例＝`PackCookieJar` 限额）。不同罐串行/并发请求互不可读，手动重定向逐跳全程留在所属罐；`cookieClear` 只清指名罐。客户端关闭/修订失活后 execute 与 cookieClear 均 fail-closed。
 - 响应对象：`statusCode`(100–599)、`headers`、`finalUrl`、`contentLength`（可 null）、`bodyBase64`（可为空串）。
 - **非 2xx 仍是正常响应对象**；传输/策略/尺寸/取消失败抛类型化 `PackException`，绝不伪造 HTTP 状态。
-- 上限：HTTP JSON ≤24,000,000 字符；请求体 ≤1 MiB；响应体 ≤16 MiB；`maxResponseBytes` 不得超宿主上限。重定向逐跳按网络策略校验。
+- 上限：HTTP JSON ≤24,000,000 字符；请求体 ≤1 MiB；响应体 ≤16 MiB；`maxResponseBytes` 不得超宿主上限。重定向逐跳按网络策略校验，且拒绝 HTTPS→HTTP 降级（见下）。
 - DEX 组件经 `PackContext.http` 直调：`PackHttpRequest.cookieJar` 字段同名同规则（实现在 `PackHttpClientImpl` 内自校验，不依赖 JSON 编解码），`PackHttpClient.cookieClear(jar)` 与 JS 侧语义一致。
 - 配套样例：`sample-packs/demo-account-pool/`（`demo-account-pool.zip`）用 `acct-a`/`acct-b` 两个命名罐做 A→B→A 轮换；设备测试 `Batch4SamplePackTriadDeviceTest` 通过 mock 服务逐请求证明罐间互不污染、默认罐独立、clear/卸载无残留。
+
+**HTTPS→HTTP 降级拒绝（T1，对既有行为的收紧）**：在 HTTPS 响应上收到的重定向（任何 3xx）若指向 `http` 目标，不论同主机还是跨主机，客户端在连接下一跳之前即拒绝，抛 `PackException`：`code=PERMISSION_DENIED`（`RED_CARD`）、诊断 `path=http.redirect`、`message="HTTPS to HTTP redirect downgrade is not allowed"`、`details.host=<被拒明文目标主机>`，并发一条 `http.denied` 事件（见 §3.1）；该跳不发出任何请求，请求头、Cookie 与请求体都不会到达明文目标。判定按每一跳进行：一次调用内链路经过 HTTPS 之后，后续任何明文跳都被拒绝（包括 `http → https → http`）。包自己显式发起的初始 `http` 请求、明文→明文重定向与明文→HTTPS 升级不受影响；`followRedirects=false` 时 3xx 作为普通响应返回。**回环／局域网目标没有例外**；Direct 与代理传输规则相同。判定顺序：`Location` 可接受性（`INVALID_REQUEST`）→ 降级拒绝（`http.redirect`，先于重定向上限与下一跳白名单）→ 重定向上限（`INVALID_REQUEST`）→ 下一跳白名单。
+
+**网络 TLS 预设档位（F3-03，`network.tlsPolicy` / `@networkTls`）**：仅在包 manifest `network` 段可选字段 `tlsPolicy`（或单文件头 `// @networkTls`）声明时生效；两处基础 builder（Direct `client()` 与代理 base `newProxyBaseBuilder`）按档位调用 `connectionSpecs`，命名罐派生客户端（`.newBuilder()`）继承基础规格；Direct 与代理同规则。缺失＝不设置（与 OkHttp 默认一致）；不开放任意 cipher 列表、自定义 ConnectionSpec 或证书校验绕过，不新增请求字段（`REQUEST_FIELDS` 零新增），不进入权限哈希。
+
+| 档位 | ConnectionSpecs（精确） | 行为 |
+| --- | --- | --- |
+| 未声明 | 不调用 `connectionSpecs`（OkHttp 默认 `[MODERN_TLS, CLEARTEXT]`） | 与先前行为逐字节一致；初始明确 HTTP 保留 |
+| `modern` | `[MODERN_TLS, CLEARTEXT]` | 与未声明同默认；初始明确 HTTP 保留 |
+| `compatible` | `[COMPATIBLE_TLS, MODERN_TLS, CLEARTEXT]` | 兼容旧 TLS 服务器；明文仍允许 |
+| `restricted` | `[RESTRICTED_TLS]` | 仅强 TLS；包内明文 HTTP 在连接层被拒，投影为既有 `IO_FAILED`、诊断 `path=http`、`http.failed` 事件（不新增错误码；Direct/代理均 0 请求、0 completed）；回环/局域网明文同样不可用 |
+
+`network.mode=none` + `tlsPolicy` 允许声明但无效果（none 不建客户端）。`restricted` 与 T1 降级拒绝相互独立：前者在连接层拒绝包**初始/显式**明文请求，后者在构造下一跳前以 `http.redirect` 拒绝 HTTPS→HTTP 重定向。档位最低宿主版号由主线在最终发布件实读后回填。
 
 ### 3.1 调用级网络传输与代理（宿主书源运行时选择）
 
@@ -127,6 +140,12 @@ globalThis.__packExports = {
 | `PROXY_CONNECT_FAILED` | 代理连接、SOCKS 方法协商或 CONNECT 隧道建立失败（非认证原因） | `http.proxy.connect` |
 | `PROXY_CLIENT_LIMIT` | 同一包 epoch 的代理客户端键超过 32 | `http.proxy.cache` |
 
+| 错误码 | 触发 | 诊断 path |
+| --- | --- | --- |
+| `PERMISSION_DENIED` | HTTPS 响应的重定向指向 `http` 目标（T1，逐跳判定、无环回例外） | `http.redirect` |
+
+`restricted` 档明文请求被拒不走新错误码：沿用 `IO_FAILED`、诊断 `path=http`、事件 `http.failed`。
+
 失败分类优先级：取消 → 超时 → 类型化认证失败 → 类型化连接失败 → 本次请求认证被拒 → 其余传输失败 `IO_FAILED`；目标站自身的 401/5xx 仍是正常响应对象（除非是代理 407）。
 
 **HTTP 诊断事件**（`diagnostics/PackHttpEvent.kt`，纯值）：
@@ -141,15 +160,16 @@ globalThis.__packExports = {
 | `proxyEndpoint` | string，仅 proxy | 规范 `scheme://host:port`；Direct 时无该键 |
 | `targetHost` | string | 目标主机名（不是完整 URL） |
 | `method` | string | HTTP 方法 |
-| `outcome` | string | `selected` / `ok` / `error code wire`（拒绝时为网络策略的错误码） |
+| `outcome` | string | `selected` / `ok` / `error code wire`（拒绝时为网络策略或 HTTPS→HTTP 降级拒绝的错误码） |
 | `status` | int，可选 | 仅 `http.completed` |
 | `elapsedMs` | long，可选 | `completed`/`failed` 的耗时 |
 
-- `http.transport.selected` 在每跳实际连接前发出（策略拒绝不会发）；`http.completed` 在响应体 read/close 完成时发出（`outcome="ok"` + status + elapsedMs）；`http.failed` 是失败终态（outcome＝错误码 wire）；`http.denied` 用于网络策略拒绝或 `Unavailable`（后者 endpoint 键缺省）。
+- `http.transport.selected` 在每跳实际连接前发出（策略拒绝不会发）；`http.completed` 在响应体 read/close 完成时发出（`outcome="ok"` + status + elapsedMs）；`http.failed` 是失败终态（outcome＝错误码 wire，`restricted` 明文拒绝为 `IO_FAILED`）；`http.denied` 用于网络策略拒绝、HTTPS→HTTP 降级拒绝（`outcome="PERMISSION_DENIED"`）或 `Unavailable`（后者 endpoint 键缺省）。
+- **`http.denied` 形状**：与其它 HTTP 事件同一结构 `{requestId, httpSequence, hop, transport, proxyEndpoint?(仅 proxy), targetHost, method, outcome}`；无 `status`/`elapsedMs`。HTTPS→HTTP 降级拒绝时 `hop` 为被拒跳的序号（当前跳 +1）、`targetHost` 为明文目标主机、`method` 为该跳本将使用的方法、`outcome="PERMISSION_DENIED"`、`transport`/`proxyEndpoint` 与该调用其余事件一致；被拒跳不经过 `checkNetwork`、不产生 `http.transport.selected`、不建立连接。
 - 每个响应最多**恰好一个**终态事件（`completed` 或 `failed`）；流式超限等路径先发 `failed`，随后 close 不会重复。
 - 事件写入现有**本地结构化诊断环形**，以 `code=null`（INFO）记录，details 含上表字段；失败调用另在结果投递时以同一 `requestId` 记录 `RED_CARD` 诊断。不新增逐请求磁盘 trace、不承诺公网出口探测，也不新增遥测。Redaction 只是末道防线：事件在构造时就不含凭证明文。
 
-**版本边界**：宿主书源代理的调用级旁载（`java.engineCall`/`pack://`）自宿主 `3.26121801`（versionCode `38551`）起提供。更早的宿主没有这条注入通道，可能按旧行为直连，**无法由未修改的旧宿主自动报 `PROXY_UNAVAILABLE`**；该码只承诺新宿主已接到非 `Direct` 旁载、但适配器/manager 缺少所需工件时显式失败。依赖代理的包/规则必须提示用户升级到上述精确最低宿主版本，并以 `http.transport.selected`/`http.completed` 的 `transport=proxy` 验收；不能把旧宿主的直连成功当代理成功。本批不提供包 JS 可用的 transport 能力探测字段，`packLib` 保持 `1.0.0`，manifest 版本门不变。
+**版本边界**：宿主书源代理的调用级旁载（`java.engineCall`/`pack://`）自宿主 `3.26121801`（versionCode `38551`）起提供。更早的宿主没有这条注入通道，可能按旧行为直连，**无法由未修改的旧宿主自动报 `PROXY_UNAVAILABLE`**；该码只承诺新宿主已接到非 `Direct` 旁载、但适配器/manager 缺少所需工件时显式失败。依赖代理的包/规则必须提示用户升级到上述精确最低宿主版本，并以 `http.transport.selected`/`http.completed` 的 `transport=proxy` 验收；不能把旧宿主的直连成功当代理成功。本批不提供包 JS 可用的 transport 能力探测字段，`packLib` 保持 `1.0.0`，manifest 版本门不变。T1 HTTPS→HTTP 降级拒绝与 F3-03 `network.tlsPolicy` 档位自最终发布件起提供，最低宿主版号由主线在最终 APK 实读后回填，未回填前不宣称旧宿主具备这两项行为。
 
 ## 4. DEX 组件入口
 

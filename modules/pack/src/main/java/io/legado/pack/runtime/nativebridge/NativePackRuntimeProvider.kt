@@ -13,31 +13,68 @@ class NativePackRuntimeProvider(
      * immediate bogus "resident" result.
      */
     private val closeTimeoutMs: Long = 2_000L,
-) : PackRuntimeProvider {
+) : PackRuntimeProvider, NativeLoadPolicyAwareProvider {
 
     init {
         require(closeTimeoutMs > 0L) { "closeTimeoutMs must be positive" }
     }
 
+    /**
+     * Same-module test seam only (F2-02). Invoked right after a load session
+     * resolved its mode through [NativeLoadPolicyResolver] and before any
+     * file is staged, with the policy snapshot and the mode that will be
+     * handed to the bridge. Null in production; never consulted by the
+     * resolver and never able to change the resolved mode.
+     */
+    internal var resolvedModeObserver: ((policy: NativeLoadPolicy, mode: NativeLoadMode) -> Unit)? = null
+
     override val kind = ComponentKind.NATIVE
     override val trust = RuntimeTrust.TRUSTED_IN_PROCESS
     override val capabilities = RuntimeCapabilities(false, false, IsolationLevel.NONE, IsolationLevel.NONE, IsolationLevel.NONE)
 
+    /** Original signature, kept for existing callers: equivalent to [NativeLoadPolicy.AUTO]. */
     override fun probe(component: ComponentSpec, platform: PackPlatform): RuntimeAvailability =
-        if (component is ComponentSpec.Native) NativeLoadPreflight.check(component, platform, defaultMode)
-        else RuntimeAvailability.Unavailable(PackDiagnostic(PackErrorCode.UNSUPPORTED, "native provider received ${component.kind.wire}"))
+        probe(component, platform, NativeLoadPolicy.AUTO)
 
-    override fun load(ref: PackRef, component: ComponentSpec, context: PackContext, call: PackCallContext): PackInstance {
+    override fun probe(
+        component: ComponentSpec,
+        platform: PackPlatform,
+        policy: NativeLoadPolicy,
+    ): RuntimeAvailability =
+        if (component is ComponentSpec.Native) {
+            NativeLoadPreflight.check(component, platform, policy, defaultMode)
+        } else {
+            RuntimeAvailability.Unavailable(PackDiagnostic(PackErrorCode.UNSUPPORTED, "native provider received ${component.kind.wire}"))
+        }
+
+    /** Original signature, kept for existing callers: equivalent to [NativeLoadPolicy.AUTO]. */
+    override fun load(ref: PackRef, component: ComponentSpec, context: PackContext, call: PackCallContext): PackInstance =
+        load(ref, component, context, call, NativeLoadPolicy.AUTO)
+
+    /**
+     * Loads one native component under an immutable load-session policy
+     * snapshot. The mode comes from [NativeLoadPolicyResolver], the same
+     * function [probe] used for the preflight, so a probe and the load it
+     * preceded can never disagree.
+     */
+    override fun load(
+        ref: PackRef,
+        component: ComponentSpec,
+        context: PackContext,
+        call: PackCallContext,
+        policy: NativeLoadPolicy,
+    ): PackInstance {
         if (component !is ComponentSpec.Native) runtimeFailure(PackErrorCode.UNSUPPORTED, "not a native component")
         verifyBinding(ref, component, context, call)
-        val availability = probe(component, context.platform)
+        val availability = probe(component, context.platform, policy)
         if (availability is RuntimeAvailability.Unavailable) throw PackException(availability.failure)
-        val mode = component.requestedMode ?: defaultMode
-        // MEMFD gate from the injected platform (never a direct Build read:
-        // the framework module does not read android.os.Build).
-        if (mode == NativeLoadMode.MEMFD && context.platform.sdkInt < 30) {
-            runtimeFailure(PackErrorCode.NATIVE_PLATFORM, "MEMFD requires actual Android API 30+; no fallback")
-        }
+        // The gate is evaluated once more on the load path itself: a caller
+        // that reaches load without the preflight result still gets the same
+        // explicit rejection (never a silent fallback to FILE).
+        val resolved = NativeLoadPolicyResolver.resolve(component, context.platform, policy, defaultMode)
+        resolved.failure?.let { throw PackException(it) }
+        val mode = resolved.mode
+        resolvedModeObserver?.invoke(policy, mode)
         val file = ReadOnlyCode.stage(context, component.path, "so", call)
         NativeBridge.ensureLoaded()
         call.checkActive()
@@ -47,7 +84,7 @@ class NativePackRuntimeProvider(
         } catch (e: NativeBridgeFailure) {
             throw platformFailure(component, context.platform, mode, e)
         }
-        val instance = NativeInstance(ref, component.id, context, handle, closeTimeoutMs)
+        val instance = NativeInstance(ref, component.id, context, handle, mode, closeTimeoutMs)
         return try {
             call.checkActive()
             instance
@@ -76,8 +113,14 @@ class NativePackRuntimeProvider(
         override val componentId: String,
         private val context: PackContext,
         private val handle: Long,
+        /**
+         * The mode this handle was opened with (F2-02). It is fixed for the
+         * lifetime of the instance: a later policy change never re-opens the
+         * library, it only makes a *new* load session pick another mode.
+         */
+        override val loadedNativeLoadMode: NativeLoadMode,
         private val closeTimeoutMs: Long,
-    ) : PackInstance {
+    ) : PackInstance, NativeLoadModeAware {
         private val gate = Any()
         @Volatile private var closeRequested = false
         override val closed get() = closeRequested

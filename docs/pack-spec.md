@@ -72,15 +72,35 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 
 ## 5. network
 
-`network` 对象字段：`mode`（必填）、`patterns`、`reason`。
+`network` 对象字段：`mode`（必填）、`patterns`、`reason`、可选 `tlsPolicy`。
 
 | mode | 字段 | 语义 |
 | --- | --- | --- |
-| `none` | 无（出现 patterns/reason 报错） | 一切网络禁用（缺省行为） |
-| `patterns` | `patterns`: 非空字符串数组 | 域名白名单；`reason` 不允许 |
-| `open` | 可选 `reason` ≤512 | 任意主机；导入 UI 必须显式确认，manifest 解析会附带 `NETWORK_OPEN_REQUIRES_CONSENT` 警告 |
+| `none` | 无 `patterns`/`reason`（出现即报错）；可带 `tlsPolicy`（允许声明但无效果） | 一切网络禁用（缺省行为） |
+| `patterns` | `patterns`: 非空字符串数组；可带 `tlsPolicy`；`reason` 不允许 | 域名白名单 |
+| `open` | 可选 `reason` ≤512；可带 `tlsPolicy` | 任意主机；导入 UI 必须显式确认，manifest 解析会附带 `NETWORK_OPEN_REQUIRES_CONSENT` 警告 |
 
-域名模式（`NetworkPolicy.kt`）：精确主机名匹配一个 host；`*.example.com` 仅匹配子域（不匹配 `example.com` 本身）；通配符后必须至少两个标签（拒绝 `*.com`）；不接受端口、scheme、路径与 IPv6 字面量。**重定向逐跳重新校验**。
+**TLS 预设档位（F3-03，可选 `tlsPolicy`）**：
+
+| 值 | ConnectionSpecs（精确） | 语义 |
+| --- | --- | --- |
+| 缺失（不设档位） | OkHttp 默认 `[MODERN_TLS, CLEARTEXT]` | 现行为零变化 |
+| `modern` | `[MODERN_TLS, CLEARTEXT]` | 与本地 OkHttp 默认逐项一致；初始明确 HTTP 保留 |
+| `compatible` | `[COMPATIBLE_TLS, MODERN_TLS, CLEARTEXT]` | 兼容旧服务器 TLS 版本；明文仍允许 |
+| `restricted` | `[RESTRICTED_TLS]` | 仅强 TLS；包内明文 HTTP 在连接层被拒（显式收紧，loopback/局域网明文同样不可用） |
+
+- `tlsPolicy` 值严格小写、**大小写敏感**，仅允许 `modern` | `compatible` | `restricted`；缺失＝不设档位；大写变体、未知值与非字符串在解析阶段以 `MANIFEST_INVALID`（path `$.network.tlsPolicy`）拒绝；JSON 重复键由严格解析器拒绝。
+- 与 `none`/`patterns`/`open` 任意模式均可共现；`mode=none` + `tlsPolicy` **允许声明但无效果**（none 不建网络客户端）。
+- 不进入权限哈希（`PackPermissionSet.digest()` 不变），不新增版本门；不开放任意 cipher、自定义 ConnectionSpec 或证书校验绕过。
+- 可抄例（JSON manifest，mode 取既有字面值 `patterns`）：
+
+```json
+"network": { "mode": "patterns", "patterns": ["example.com"], "tlsPolicy": "modern" }
+```
+
+- `restricted` 档下包内明文 HTTP 失败投影为 `IO_FAILED`、诊断 `path=http` 与 `http.failed` 事件（Direct/代理同规则，命名罐派生客户端继承基础规格），详见 `docs/pack-api.md` §3；文档明示该档属显式收紧。
+
+域名模式（`NetworkPolicy.kt`）：精确主机名匹配一个 host；`*.example.com` 仅匹配子域（不匹配 `example.com` 本身）；通配符后必须至少两个标签（拒绝 `*.com`）；不接受端口、scheme、路径与 IPv6 字面量。**重定向逐跳重新校验，且拒绝 HTTPS→HTTP 降级**（`PERMISSION_DENIED` / 诊断 `path=http.redirect`，逐跳判定、无环回或局域网例外，详见 `docs/pack-api.md` §3）。
 
 `network` 只描述包自己能发起的目标访问；代理不是包能力，也没有任何 manifest 配置位（见 §2「manifest 没有代理位」）。宿主为书源调用选择的代理只是传输端点，目标 host 仍须通过本节的 `network` 策略。
 
@@ -191,7 +211,7 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 - `PackUiRegistry.snapshot()` 为宿主唯一只读查询入口：按包（`byPack`）、按类（`byKind`）、按 (packId, uiId)（`find`）查询；条目携带注册时的 `PackRef`，界面侧发起点击必须用带该 ref 的调用（如 `PackEntryPoint.DirectCommand` + `PackCaller.Host`），陈旧引用（已禁用/升级/卸载）在准入阶段失败，绝不重定向到新 revision。
 - 派生过程只读 manifest 元数据：不执行包代码、不读文件、不做网络 I/O；图标/页面文件只在宿主真正渲染时才按声明路径解析。
 - 持久化：导入暂存与 `current.json` 里的 canonical manifest JSON（`ManifestJsonCodec`）包含 `ui` 段；无 `ui` 的包编码不变（字节兼容）。
-- 样例现状：`demo-source-tools` 演示包**未声明** `ui`；它只演示书源侧联动，不附带界面挂载命令。
+- 样例现状：`demo-source-tools` 演示包**未声明** `ui`；它只演示书源侧联动，不附带界面挂载命令。`demo-account-pool` 已按 F6-01 能力核实补声明 `ui.pages`（`accounts-page` 表单命令 `accounts` + `accounts-guide` 静态页 `page/accounts.html`），演示"框架提供能力、扩展包自建账号实体/管理页"，核实结论见 `.zcode/批九-F6-01-能力核实-2026-12-19.md`。
 
 ## 13. hooks（内容 hook）
 
@@ -272,7 +292,16 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 
 ## 14. 单文件 JS 包头
 
-头键（`// @key value`，未知键拒绝）：`id`、`name`、`version`、`versionCode`、`packLib`、`description`、`author`、`capability`（可重复）、`network`（`none` | `patterns:<逗号列表>` | `open` | `open:<reason>`）、`command`（可重复：`<name> [source]`，自动绑定组件 `main`）、`mcpTool`（可重复：`<name> <command> [write|read] [schema-json]`）、`apiRoute`（可重复：`<name> <GET|POST> <command> [write]`）、`selfTest`（可重复：`<name> <command> [timeoutMs]`）、`ttsEngine`（可重复：`<name> <command> [description]`）、`contentHook`（可重复：`<name> <command> [description]`，语义同 §13 的 `hooks` 条目）、`task`（可重复：`<name> <command> <cron>`，cron 为五段且不能带描述，语义同 §13.1）。
+头键（`// @key value`，未知键拒绝）：`id`、`name`、`version`、`versionCode`、`packLib`、`description`、`author`、`capability`（可重复）、`network`（`none` | `patterns:<逗号列表>` | `open` | `open:<reason>`）、`networkTls`（`modern` | `compatible` | `restricted`，独立头行、严格小写敏感；重复头行＝manifest 校验红牌；既有 `@network` 语法不变；未写 `@network` 也可单独声明，等效 `mode=none` + `tlsPolicy` 无效果）、`command`（可重复：`<name> [source]`，自动绑定组件 `main`）、`mcpTool`（可重复：`<name> <command> [write|read] [schema-json]`）、`apiRoute`（可重复：`<name> <GET|POST> <command> [write]`）、`selfTest`（可重复：`<name> <command> [timeoutMs]`）、`ttsEngine`（可重复：`<name> <command> [description]`）、`contentHook`（可重复：`<name> <command> [description]`，语义同 §13 的 `hooks` 条目）、`task`（可重复：`<name> <command> <cron>`，cron 为五段且不能带描述，语义同 §13.1）。
+
+单文件头 `@networkTls` 可抄例（两行独立头键）：
+
+```js
+// @network patterns:example.com
+// @networkTls modern
+```
+
+`@networkTls` 的取值、大小写敏感、重复红牌与 `mode=none` 组合语义与 §5 的 JSON `network.tlsPolicy` 完全相同；两形态同规则。
 
 **不支持 `ui`**：单文件包没有可引用的图标/页面文件，`@ui` 头键会被当作未知键拒绝（与 DEX/native 同样不可表示）；需要 UI 挂载请使用 ZIP 包格式。同样**不支持 `deviceProfile`**（`@deviceProfile` 头键按未知键拒绝；需要设备档案请用 ZIP 包，见 §13.2）。
 
@@ -318,4 +347,5 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
   证据（XML + logcat）见 `.zcode/b4-item19-device-xml/`。本文件未重新跑全量 connected/JVM/Lint/APK。
 - `modules/pack` 的 Rhino/OkHttp/JNI/NDK 构建依赖按交接文档仍未统一核对；`hello-dex`/`hello-native` 的 zip 已随仓库提供，本批未重新编译或设备复验。
 - `sample-packs/demo-source-tools/` 与 `sample-packs/demo-sources/` 本批只做了本机 Node 语法/命令冒烟、JSON 解析与 ZIP 条目校验，**未在 App 内导入、搜索或阅读验收**；书源规则/评论协议字段的最终行为以构建后的宿主为准。教程 `docs/pack-authoring.md` 记录了实际执行的命令与输出。
+- 2026-12-19（批九 W3-N / W3-F / W3-D 同步）：F3-03 `network.tlsPolicy` 与单文件 `@networkTls` 已落码（parser→`PackManifest`→manager 传参→两处 builder 装配、`ManifestJsonCodec` 往返、`tools/pack-check.html` 校验、`docs/pack.schema.json` 与 fixture）；T1 HTTPS→HTTP 降级拒绝已落码（`PERMISSION_DENIED`/`http.redirect`）；`demo-account-pool` 补齐 UI 声明与管理页示例。本文件同步未运行 Gradle/JVM/设备测试，验证由脚本层门禁与后续设备波次执行；F3-03 与 T1 的最低宿主版号由主线在最终发布件实读后回填。
 - 网络配额、worker 数、日志 100MB 落盘上限等执行层机制的实现细节在 `manager/`、`primitives/`、`diagnostics/`，本文未逐一复核，规范只固化 manifest 层契约。

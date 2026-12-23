@@ -246,6 +246,17 @@
             android:title="@string/pack_url_route_title"
             app:iconSpaceReserved="false" />
 
+        <io.legado.app.lib.prefs.NameListPreference
+            android:defaultValue="auto"
+            android:key="nativeLoadMode"
+            android:summary="@string/native_load_mode_summary"
+            android:title="@string/native_load_mode_title"
+            app:allowDividerAbove="false"
+            app:allowDividerBelow="false"
+            app:entries="@array/native_load_mode_entries"
+            app:entryValues="@array/native_load_mode_values"
+            app:iconSpaceReserved="false" />
+
         <io.legado.app.lib.prefs.SwitchPreference
             android:defaultValue="true"
             android:key="jsSourceApiTokenRequired"
@@ -257,6 +268,34 @@
             android:key="jsSourceApiToken"
             android:summary="@string/js_source_api_token_summary"
             android:title="@string/js_source_api_token_title"
+            app:iconSpaceReserved="false" />
+
+        <io.legado.app.web.mcp.McpBuiltinToolSwitchPreference
+            android:defaultValue="false"
+            android:key="mcp_builtin_save_source"
+            android:summary="@string/mcp_builtin_save_source_summary"
+            android:title="@string/mcp_builtin_save_source_title"
+            app:iconSpaceReserved="false" />
+
+        <io.legado.app.web.mcp.McpBuiltinToolSwitchPreference
+            android:defaultValue="false"
+            android:key="mcp_builtin_delete_sources"
+            android:summary="@string/mcp_builtin_delete_sources_summary"
+            android:title="@string/mcp_builtin_delete_sources_title"
+            app:iconSpaceReserved="false" />
+
+        <io.legado.app.web.mcp.McpBuiltinToolSwitchPreference
+            android:defaultValue="false"
+            android:key="mcp_builtin_set_cookie"
+            android:summary="@string/mcp_builtin_set_cookie_summary"
+            android:title="@string/mcp_builtin_set_cookie_title"
+            app:iconSpaceReserved="false" />
+
+        <io.legado.app.web.mcp.McpBuiltinToolSwitchPreference
+            android:defaultValue="false"
+            android:key="mcp_builtin_clear_cookies"
+            android:summary="@string/mcp_builtin_clear_cookies_summary"
+            android:title="@string/mcp_builtin_clear_cookies_title"
             app:iconSpaceReserved="false" />
 
         <io.legado.app.lib.prefs.Preference

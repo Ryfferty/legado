@@ -9,9 +9,6 @@ object AppUpdate {
         AppUpdateGitHub
     }
 
-    fun checkBeta(scope: CoroutineScope): Coroutine<UpdateInfo> =
-        AppUpdateGitHub.checkBeta(scope)
-
     data class UpdateInfo(
         val tagName: String,
         val updateLog: String,

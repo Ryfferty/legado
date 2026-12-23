@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "demo.none-patterns",
+  "name": "None With Patterns Fixture",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "packLib": ">=1.0.0 <2.0.0",
+  "network": { "mode": "none", "patterns": ["example.com"] },
+  "components": [{ "id": "main", "type": "js", "entry": "main.js" }],
+  "commands": [{ "name": "hello", "component": "main" }]
+}

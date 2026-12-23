@@ -130,7 +130,7 @@ class MyFragment() : BaseFragment(R.layout.fragment_my_config), MainFragmentInte
                 dialogTitle = getString(R.string.my_more_items)
                 entries = available.map { it.title }.toTypedArray()
                 entryValues = available.map { it.key }.toTypedArray()
-                setDefaultValue(setOf("check_update", "check_beta_update"))
+                setDefaultValue(setOf("check_update"))
                 isVisible = false
             }
             preferenceScreen.addPreference(customization)
@@ -197,7 +197,7 @@ class MyFragment() : BaseFragment(R.layout.fragment_my_config), MainFragmentInte
             super.onResume()
             preferenceManager.sharedPreferences?.registerOnSharedPreferenceChangeListener(this)
             customization.values = preferenceManager.sharedPreferences?.getStringSet(PreferKey.myMoreItems,
-                setOf("check_update", "check_beta_update")).orEmpty()
+                setOf("check_update")).orEmpty()
             applyVisibility()
         }
 
@@ -213,7 +213,7 @@ class MyFragment() : BaseFragment(R.layout.fragment_my_config), MainFragmentInte
             when (key) {
                 PreferKey.myMoreItems -> {
                     customization.values = sharedPreferences?.getStringSet(key,
-                        setOf("check_update", "check_beta_update")).orEmpty()
+                        setOf("check_update")).orEmpty()
                     applyVisibility()
                 }
                 PreferKey.webService -> {
@@ -249,7 +249,6 @@ class MyFragment() : BaseFragment(R.layout.fragment_my_config), MainFragmentInte
             when (preference.key) {
                 "myMore" -> startActivity<ConfigActivity> { putExtra("configTag", ConfigTag.MY_MORE) }
                 "check_update" -> checkAppUpdate()
-                "check_beta_update" -> checkAppUpdate(beta = true)
                 "bookSourceManage" -> startActivity<BookSourceActivity>()
                 "autoTaskManage" -> startActivity<AutoTaskActivity>()
                 "replaceManage" -> startActivity<ReplaceRuleActivity>()

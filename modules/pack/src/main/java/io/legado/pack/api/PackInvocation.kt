@@ -33,6 +33,17 @@ sealed interface PackEntryPoint {
             require(CommandSpec.isValidName(name)) { "invalid direct command name: '$name'" }
         }
     }
+
+    /**
+     * Declared pack command invoked through the real MCP entry (G2 `pack_call`).
+     * Independent from [DirectCommand]: it requires [PackCaller.Mcp] and the
+     * host's command authorization instead of the Host direct-command path.
+     */
+    data class McpCommand(override val name: String) : PackEntryPoint {
+        init {
+            require(CommandSpec.isValidName(name)) { "invalid MCP command name: '$name'" }
+        }
+    }
 }
 
 /**
@@ -70,6 +81,10 @@ data class PackInvocation(
 
             is PackEntryPoint.DirectCommand -> require(caller is PackCaller.Host) {
                 "direct command invocation requires PackCaller.Host"
+            }
+
+            is PackEntryPoint.McpCommand -> require(caller is PackCaller.Mcp) {
+                "MCP command invocation requires PackCaller.Mcp"
             }
         }
     }

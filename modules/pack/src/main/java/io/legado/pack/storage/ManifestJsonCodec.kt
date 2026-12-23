@@ -4,6 +4,7 @@ import io.legado.pack.api.ComponentSpec
 import io.legado.pack.api.NetworkPolicy
 import io.legado.pack.api.PackException
 import io.legado.pack.api.PackManifest
+import io.legado.pack.api.TlsPolicy
 import io.legado.pack.manifest.ManifestParseResult
 import io.legado.pack.manifest.ManifestValidationContext
 import io.legado.pack.manifest.PackManifestParser
@@ -29,7 +30,7 @@ internal object ManifestJsonCodec {
         append(",\"capabilities\":")
         appendArray(manifest.capabilities.sortedBy { it.name }.map { PackJsonText.quote(it.name) })
         append(",\"network\":")
-        append(networkJson(manifest.network))
+        append(networkJson(manifest.network, manifest.tlsPolicy))
         append(",\"components\":[")
         manifest.components.forEachIndexed { index, component ->
             if (index > 0) append(',')
@@ -237,22 +238,26 @@ internal object ManifestJsonCodec {
         }
     }
 
-    private fun networkJson(policy: NetworkPolicy): String = when (policy) {
-        NetworkPolicy.None -> "{\"mode\":\"none\"}"
-        is NetworkPolicy.Allowlist -> buildString {
-            append("{\"mode\":\"patterns\",\"patterns\":[")
-            policy.patterns.forEachIndexed { index, pattern ->
-                if (index > 0) append(',')
-                append(PackJsonText.quote(pattern.value))
+    private fun networkJson(policy: NetworkPolicy, tlsPolicy: TlsPolicy?): String {
+        val base = when (policy) {
+            NetworkPolicy.None -> "{\"mode\":\"none\"}"
+            is NetworkPolicy.Allowlist -> buildString {
+                append("{\"mode\":\"patterns\",\"patterns\":[")
+                policy.patterns.forEachIndexed { index, pattern ->
+                    if (index > 0) append(',')
+                    append(PackJsonText.quote(pattern.value))
+                }
+                append("]}")
             }
-            append("]}")
-        }
 
-        is NetworkPolicy.Open -> buildString {
-            append("{\"mode\":\"open\",\"reason\":")
-            append(PackJsonText.quote(policy.reason))
-            append('}')
+            is NetworkPolicy.Open -> buildString {
+                append("{\"mode\":\"open\",\"reason\":")
+                append(PackJsonText.quote(policy.reason))
+                append('}')
+            }
         }
+        if (tlsPolicy == null) return base
+        return base.dropLast(1) + ",\"tlsPolicy\":\"" + tlsPolicy.wire + "\"}"
     }
 
     private fun componentJson(component: ComponentSpec): String = when (component) {

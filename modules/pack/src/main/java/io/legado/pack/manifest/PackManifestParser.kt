@@ -24,6 +24,7 @@ import io.legado.pack.api.RelativePath
 import io.legado.pack.api.RouteSpec
 import io.legado.pack.api.SelfTestSpec
 import io.legado.pack.api.TaskSpec
+import io.legado.pack.api.TlsPolicy
 import io.legado.pack.api.ToolSpec
 import io.legado.pack.api.TtsEngineSpec
 import io.legado.pack.api.VersionRange
@@ -148,6 +149,8 @@ class PackManifestParser(
         var versionCode: Long? = null
         var networkSeen = false
         var network: JsonValue.Obj? = null
+        var networkTlsSeen = false
+        var networkTls: String? = null
         val capabilities = mutableListOf<String>()
         val commands = mutableListOf<JsonValue.Obj>()
         val tools = mutableListOf<JsonValue.Obj>()
@@ -263,6 +266,24 @@ class PackManifestParser(
                     }
                 }
 
+                "networkTls" -> {
+                    if (networkTlsSeen) {
+                        errors += headerDiagnostic(lineNumber, "duplicate @networkTls")
+                    } else {
+                        networkTlsSeen = true
+                        if (value.isBlank()) {
+                            errors += headerDiagnostic(lineNumber, "@networkTls value must not be blank")
+                        } else if (TlsPolicy.parse(value) == null) {
+                            errors += headerDiagnostic(
+                                lineNumber,
+                                "@networkTls must be 'modern', 'compatible' or 'restricted'",
+                            )
+                        } else {
+                            networkTls = value
+                        }
+                    }
+                }
+
                 "command" -> {
                     val parsed = parseHeaderCommand(value, lineNumber, errors)
                     if (parsed != null) commands += parsed
@@ -328,7 +349,25 @@ class PackManifestParser(
         description?.let { root["description"] = JsonValue.Str(it) }
         author?.let { root["author"] = JsonValue.Str(it) }
         root["capabilities"] = JsonValue.Arr(capabilities.map { JsonValue.Str(it) })
-        network?.let { root["network"] = it }
+        val tlsWire = networkTls
+        val networkValue: JsonValue.Obj? = when {
+            network != null && tlsWire != null -> {
+                val entries = LinkedHashMap<String, JsonValue>(network.entries)
+                entries["tlsPolicy"] = JsonValue.Str(tlsWire)
+                JsonValue.Obj(entries)
+            }
+
+            network != null -> network
+            tlsWire != null -> JsonValue.Obj(
+                linkedMapOf(
+                    "mode" to JsonValue.Str("none"),
+                    "tlsPolicy" to JsonValue.Str(tlsWire),
+                ),
+            )
+
+            else -> null
+        }
+        networkValue?.let { root["network"] = it }
         root["components"] = JsonValue.Arr(
             listOf(
                 JsonValue.Obj(
@@ -414,7 +453,9 @@ class PackManifestParser(
         }
 
         val capabilities = parseCapabilities(root.entries["capabilities"], errors)
-        val network = parseNetwork(root.entries["network"], errors)
+        val parsedNetwork = parseNetwork(root.entries["network"], errors)
+        val network = parsedNetwork.policy
+        val tlsPolicy = parsedNetwork.tlsPolicy
         if (network is NetworkPolicy.Open) {
             warnings += diagnostic(
                 PackErrorCode.NETWORK_OPEN_REQUIRES_CONSENT,
@@ -568,7 +609,11 @@ class PackManifestParser(
             hooks = parsedHooks.map { it.spec },
             tasks = parsedTasks.map { it.spec },
             deviceProfile = parsedDeviceProfile,
-        )
+        ).let { base ->
+            // 批九 F3-03：只有声明了 tlsPolicy 才走带默认值的加法复制路径；
+            // 未声明的旧 manifest 保持原构造结果（tlsPolicy = null）。
+            if (tlsPolicy == null) base else base.copyWithTlsPolicy(tlsPolicy = tlsPolicy)
+        }
         return ManifestParseResult.Valid(manifest, warnings)
     }
 
@@ -595,15 +640,27 @@ class PackManifestParser(
         return result
     }
 
-    private fun parseNetwork(value: JsonValue?, errors: Errors): NetworkPolicy {
-        if (value == null) return NetworkPolicy.None
+    private data class ParsedNetwork(
+        val policy: NetworkPolicy,
+        val tlsPolicy: TlsPolicy? = null,
+    )
+
+    /**
+     * Batch 9 (W3-N, F3-03): optional `tlsPolicy` alongside the network mode.
+     * Values are strictly lowercase `modern`/`compatible`/`restricted`
+     * (case-sensitive). It is allowed with every mode, including `none`, where
+     * the declaration is stored but has no effect (no HTTP client is created).
+     */
+    private fun parseNetwork(value: JsonValue?, errors: Errors): ParsedNetwork {
+        if (value == null) return ParsedNetwork(NetworkPolicy.None)
         val obj = value as? JsonValue.Obj ?: run {
             errors.invalid("$.network", "network must be an object")
-            return NetworkPolicy.None
+            return ParsedNetwork(NetworkPolicy.None)
         }
         checkAllowed(obj, NETWORK_FIELDS, "$.network", errors)
+        val tlsPolicy = parseTlsPolicy(obj.entries["tlsPolicy"], errors)
         val mode = readString(obj, "mode", "$.network", errors, required = true, maxLength = 16)
-        return when (mode?.lowercase(Locale.ROOT)) {
+        val policy = when (mode?.lowercase(Locale.ROOT)) {
             null -> NetworkPolicy.None
             "none" -> {
                 if (obj.entries.containsKey("patterns")) {
@@ -622,11 +679,11 @@ class PackManifestParser(
                 val patternsValue = obj.entries["patterns"]
                 if (patternsValue == null) {
                     errors.invalid("$.network.patterns", "patterns mode requires a patterns array")
-                    return NetworkPolicy.None
+                    return ParsedNetwork(NetworkPolicy.None, tlsPolicy)
                 }
                 val array = patternsValue as? JsonValue.Arr ?: run {
                     errors.invalid("$.network.patterns", "patterns must be an array")
-                    return NetworkPolicy.None
+                    return ParsedNetwork(NetworkPolicy.None, tlsPolicy)
                 }
                 if (array.items.isEmpty()) {
                     errors.invalid("$.network.patterns", "patterns must not be empty")
@@ -668,6 +725,25 @@ class PackManifestParser(
                 NetworkPolicy.None
             }
         }
+        return ParsedNetwork(policy, tlsPolicy)
+    }
+
+    private fun parseTlsPolicy(value: JsonValue?, errors: Errors): TlsPolicy? {
+        if (value == null) return null
+        val raw = (value as? JsonValue.Str)?.value
+        if (raw == null) {
+            errors.invalid("$.network.tlsPolicy", "must be a string")
+            return null
+        }
+        val policy = TlsPolicy.parse(raw)
+        if (policy == null) {
+            errors.invalid(
+                "$.network.tlsPolicy",
+                "tlsPolicy must be 'modern', 'compatible' or 'restricted'",
+            )
+            return null
+        }
+        return policy
     }
 
     private fun parseComponents(value: JsonValue?, errors: Errors): List<ComponentSpec> {
@@ -1932,7 +2008,7 @@ class PackManifestParser(
             "tasks",
             "deviceProfile",
         )
-        private val NETWORK_FIELDS = setOf("mode", "patterns", "reason")
+        private val NETWORK_FIELDS = setOf("mode", "patterns", "reason", "tlsPolicy")
         private val COMMAND_FIELDS = setOf("name", "component", "description", "source")
         private val TOOL_FIELDS = setOf("name", "description", "command", "inputSchema", "write")
         private val ROUTE_FIELDS = setOf("name", "method", "command", "write")

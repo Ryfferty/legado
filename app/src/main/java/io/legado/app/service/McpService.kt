@@ -32,6 +32,8 @@ import io.legado.app.web.mcp.McpIdleTracker
 import io.legado.app.web.mcp.McpToolServer
 import io.legado.app.web.mcp.configureMcp
 import io.legado.app.web.mcp.trackMcpActivity
+import io.legado.app.web.mcp.trackMcpSessionTermination
+import io.legado.app.web.mcp.trackMcpSseSessionEnd
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -190,8 +192,7 @@ class McpService : BaseService() {
         try {
             val nextEngine = embeddedServer(CIO, port = port, host = "0.0.0.0") {
                 configureMcp(
-                    tokenRequiredProvider = { AppConfig.jsSourceApiTokenRequired },
-                    tokenProvider = { AppConfig.jsSourceApiToken },
+                    authSnapshotProvider = { AppConfig.mcpAuthSnapshot() },
                     unauthorizedMessage = {
                         this@McpService.getString(R.string.mcp_service_token_invalid)
                     },
@@ -201,6 +202,13 @@ class McpService : BaseService() {
                     McpToolServer.create()
                 }
                 trackMcpActivity()
+                trackMcpSessionTermination { sessionId ->
+                    McpToolServer.onSessionTerminated(sessionId)
+                }
+                // SSE 断开但不发 DELETE /mcp 时同样释放该会话的事件订阅与导入预览。
+                trackMcpSseSessionEnd { sessionId ->
+                    McpToolServer.onSseSessionEnded(sessionId)
+                }
             }
             nextEngine.start(wait = false)
             engine = nextEngine
@@ -217,6 +225,9 @@ class McpService : BaseService() {
     private fun stopEngine() {
         engine?.stop(500, 1_000)
         engine = null
+        // Service stop / restart / destroy releases every event subscription
+        // and pending import preview held by the shared MCP runtime.
+        McpToolServer.onServiceStopped()
     }
 
     private fun startIdleWatchdog() {

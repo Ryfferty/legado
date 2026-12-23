@@ -8,6 +8,28 @@ import io.legado.app.base.BaseService
 import io.legado.app.utils.LogUtils
 import java.lang.ref.WeakReference
 
+/** Pure value snapshot of one tracked activity (no Activity reference). */
+data class LifecycleActivitySnapshot(
+    val name: String,
+    val state: String,
+)
+
+/** Pure value snapshot of one tracked service (no service reference). */
+data class LifecycleServiceSnapshot(
+    val name: String,
+    val running: Boolean,
+)
+
+/** Pure value lifecycle snapshot exposed to read-only diagnostics. */
+data class LifecycleSnapshot(
+    val foreground: Boolean,
+    val topActivity: String?,
+    val activities: List<LifecycleActivitySnapshot>,
+    val services: List<LifecycleServiceSnapshot>,
+    val activitiesTruncated: Boolean,
+    val servicesTruncated: Boolean,
+)
+
 /**
  * Activity管理器,管理项目中Activity的状态
  */
@@ -20,6 +42,13 @@ object LifecycleHelp : Application.ActivityLifecycleCallbacks {
     private val resumedActivities: MutableList<WeakReference<Activity>> = arrayListOf()
     private val services: MutableList<WeakReference<BaseService>> = arrayListOf()
     private var appFinishedListener: (() -> Unit)? = null
+
+    private class ActivityStateEntry(
+        val activity: WeakReference<Activity>,
+        var state: String,
+    )
+
+    private val activityStates = ArrayList<ActivityStateEntry>()
 
     fun activitySize(): Int {
         return activities.size
@@ -79,6 +108,7 @@ object LifecycleHelp : Application.ActivityLifecycleCallbacks {
     override fun onActivityPaused(activity: Activity) {
         LogUtils.d(TAG, "${activity::class.simpleName} onPause")
         resumedActivities.removeAll { it.get() == null || it.get() === activity }
+        setActivityStateLocked(activity, "paused")
     }
 
     @Synchronized
@@ -86,16 +116,19 @@ object LifecycleHelp : Application.ActivityLifecycleCallbacks {
         LogUtils.d(TAG, "${activity::class.simpleName} onResume")
         resumedActivities.removeAll { it.get() == null || it.get() === activity }
         resumedActivities.add(WeakReference(activity))
+        setActivityStateLocked(activity, "resumed")
     }
 
     override fun onActivityStarted(activity: Activity) {
         LogUtils.d(TAG, "${activity::class.simpleName} onStart")
+        synchronized(this) { setActivityStateLocked(activity, "started") }
     }
 
     @Synchronized
     override fun onActivityDestroyed(activity: Activity) {
         LogUtils.d(TAG, "${activity::class.simpleName} onDestroy")
         resumedActivities.removeAll { it.get() == null || it.get() === activity }
+        removeActivityStateLocked(activity)
         for (temp in activities) {
             if (temp.get() != null && temp.get() === activity) {
                 activities.remove(temp)
@@ -113,11 +146,15 @@ object LifecycleHelp : Application.ActivityLifecycleCallbacks {
 
     override fun onActivityStopped(activity: Activity) {
         LogUtils.d(TAG, "${activity::class.simpleName} onStop")
+        synchronized(this) { setActivityStateLocked(activity, "stopped") }
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
         LogUtils.d(TAG, "${activity::class.simpleName} onCreate")
-        activities.add(WeakReference(activity))
+        synchronized(this) {
+            activities.add(WeakReference(activity))
+            setActivityStateLocked(activity, "created")
+        }
     }
 
     @Synchronized
@@ -136,6 +173,79 @@ object LifecycleHelp : Application.ActivityLifecycleCallbacks {
                     onAppFinished()
                 }
                 break
+            }
+        }
+    }
+
+    /**
+     * Pure-value snapshot of process-known activities and services for
+     * read-only diagnostics. Only class names, lifecycle states and running
+     * flags are returned; no Activity/Service reference escapes. Dead weak
+     * references are dropped. Lists are capped by the caller-provided bounds
+     * and report whether older entries were omitted.
+     */
+    @Synchronized
+    fun snapshot(maxActivities: Int = 128, maxServices: Int = 64): LifecycleSnapshot {
+        val top = getTopActivity()
+        val topName = top?.let { safeComponentName(it) }
+        val activityItems = ArrayList<LifecycleActivitySnapshot>()
+        val iterator = activityStates.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val activity = entry.activity.get()
+            if (activity == null) {
+                iterator.remove()
+                continue
+            }
+            if (activity.isFinishing || activity.isDestroyed) continue
+            activityItems.add(LifecycleActivitySnapshot(safeComponentName(activity), entry.state))
+        }
+        val activitiesTruncated = activityItems.size > maxActivities
+        val shownActivities = if (activitiesTruncated) {
+            activityItems.subList(0, maxActivities.coerceAtLeast(0)).toList()
+        } else {
+            activityItems
+        }
+        services.removeAll { it.get() == null }
+        val serviceItems = services.mapNotNull { reference ->
+            reference.get()?.let { service ->
+                LifecycleServiceSnapshot(safeComponentName(service), true)
+            }
+        }
+        val servicesTruncated = serviceItems.size > maxServices
+        val shownServices = if (servicesTruncated) {
+            serviceItems.subList(0, maxServices.coerceAtLeast(0)).toList()
+        } else {
+            serviceItems
+        }
+        return LifecycleSnapshot(
+            foreground = topName != null,
+            topActivity = topName,
+            activities = shownActivities,
+            services = shownServices,
+            activitiesTruncated = activitiesTruncated,
+            servicesTruncated = servicesTruncated,
+        )
+    }
+
+    private fun safeComponentName(component: Any): String = component.javaClass.name.take(256)
+
+    private fun setActivityStateLocked(activity: Activity, state: String) {
+        val existing = activityStates.firstOrNull { it.activity.get() === activity }
+        if (existing != null) {
+            existing.state = state
+        } else {
+            activityStates.add(ActivityStateEntry(WeakReference(activity), state))
+        }
+    }
+
+    private fun removeActivityStateLocked(activity: Activity) {
+        val iterator = activityStates.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val current = entry.activity.get()
+            if (current == null || current === activity) {
+                iterator.remove()
             }
         }
     }

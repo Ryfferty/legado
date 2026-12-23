@@ -11,54 +11,84 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * Optional best-effort observer of new in-memory app log entries. It is
+ * invoked after the in-memory log lock is released, so listeners may redact
+ * and bound the copied values (never the stored entries) without holding the
+ * AppLog monitor. Listener failures are swallowed and never affect logging.
+ */
+fun interface AppLogEventListener {
+    fun onAppLog(atEpochMs: Long, message: String, throwable: Throwable?)
+}
+
 object AppLog {
 
     private val mLogs = arrayListOf<Triple<Long, String, Throwable?>>()
 
+    /**
+     * Observer used by the MCP event broker while at least one subscription
+     * is active. Null means no subscription work is attached.
+     */
+    @Volatile
+    var eventListener: AppLogEventListener? = null
+
     val logs
         @Synchronized get() = mLogs.toList()
 
-    @Synchronized
     fun put(message: String?, throwable: Throwable? = null, toast: Boolean = false) {
         message ?: return
         if (toast) {
             appCtx.toastOnUi(message)
         }
-        if (mLogs.size >= 100) {
-            mLogs.removeLastOrNull()
-        }
-        if (throwable == null) {
-            LogUtils.d("AppLog", message)
-        } else {
-            LogUtils.d("AppLog", "$message\n${throwable.stackTraceToString()}")
-        }
-        mLogs.add(0, Triple(System.currentTimeMillis(), message, throwable))
-        runCatching { postEvent(EventBus.APP_LOG_UPDATED, true) }
-        if (BuildConfig.DEBUG) {
-            runCatching {
-                val stackTrace = Thread.currentThread().stackTrace
-                Log.e(stackTrace[3].className, message, throwable)
+        var timestamp = 0L
+        synchronized(this) {
+            timestamp = System.currentTimeMillis()
+            if (mLogs.size >= 100) {
+                mLogs.removeLastOrNull()
+            }
+            if (throwable == null) {
+                LogUtils.d("AppLog", message)
+            } else {
+                LogUtils.d("AppLog", "$message\n${throwable.stackTraceToString()}")
+            }
+            mLogs.add(0, Triple(timestamp, message, throwable))
+            runCatching { postEvent(EventBus.APP_LOG_UPDATED, true) }
+            if (BuildConfig.DEBUG) {
+                runCatching {
+                    val stackTrace = Thread.currentThread().stackTrace
+                    Log.e(stackTrace[3].className, message, throwable)
+                }
             }
         }
+        notifyEventListener(timestamp, message, throwable)
     }
 
-    @Synchronized
     fun putNotSave(message: String?, throwable: Throwable? = null, toast: Boolean = false) {
         message ?: return
         if (toast) {
             appCtx.toastOnUi(message)
         }
-        if (mLogs.size >= 100) {
-            mLogs.removeLastOrNull()
-        }
-        mLogs.add(0, Triple(System.currentTimeMillis(), message, throwable))
-        runCatching { postEvent(EventBus.APP_LOG_UPDATED, true) }
-        if (BuildConfig.DEBUG) {
-            runCatching {
-                val stackTrace = Thread.currentThread().stackTrace
-                Log.e(stackTrace[3].className, message, throwable)
+        var timestamp = 0L
+        synchronized(this) {
+            timestamp = System.currentTimeMillis()
+            if (mLogs.size >= 100) {
+                mLogs.removeLastOrNull()
+            }
+            mLogs.add(0, Triple(timestamp, message, throwable))
+            runCatching { postEvent(EventBus.APP_LOG_UPDATED, true) }
+            if (BuildConfig.DEBUG) {
+                runCatching {
+                    val stackTrace = Thread.currentThread().stackTrace
+                    Log.e(stackTrace[3].className, message, throwable)
+                }
             }
         }
+        notifyEventListener(timestamp, message, throwable)
+    }
+
+    private fun notifyEventListener(timestamp: Long, message: String, throwable: Throwable?) {
+        val listener = eventListener ?: return
+        runCatching { listener.onAppLog(timestamp, message, throwable) }
     }
 
     @Synchronized

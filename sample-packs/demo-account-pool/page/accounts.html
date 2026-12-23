@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>账号池说明</title>
+</head>
+<body>
+<h1>账号池说明（demo-account-pool）</h1>
+<p>本页是包内静态页面 fixture，由宿主 WebView 模板按 manifest <code>ui.pages[].path</code> 打开；页面不执行脚本、不访问网络。</p>
+<ul>
+<li>命名 Cookie 罐 <code>acct-a</code>、<code>acct-b</code> 与默认罐 <code>cookies.json</code> 保存在本包私有目录 <code>files/packs/demo-account-pool/cookies/</code>，互不串线。</li>
+<li>「账号池管理」表单页由包命令 <code>accounts</code> 提供自描述字段表；账号实体由本包自己写入包 KV 键 <code>accounts</code>，提交时可选择清空对应命名罐的 Cookie。</li>
+<li>本包只访问 manifest 白名单中的 <code>127.0.0.1</code> 本地 mock 服务，不访问真实站点。</li>
+</ul>
+</body>
+</html>

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "demo.missing-required",
+  "name": "Missing Required Fixture",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "components": [{ "id": "main", "type": "js", "entry": "main.js" }],
+  "commands": [{ "name": "hello", "component": "main" }]
+}

@@ -3,16 +3,50 @@
     纯文本分支：Vue 转义插值，含 < 与 &lt; 一律字面显示（旧数据零改动）。
     富文本分支：content 为服务端解析层（jsoup）净化后的规范化 HTML，
     此处仅按同一张白名单做 DOMPurify 防御性二道净化后渲染。
+    长内容三预算（方案 §2A-4）：净化输出初始软截断 1024 code point、可展开至 4096；
+    超 4096 截断并显示 truncated 标记；展开/收起只切换已净化有界结果，不重解析原始串。
   -->
-  <span v-if="isHtml" class="review-richtext review-richtext-html" v-html="sanitizedHtml"></span>
-  <span v-else class="review-richtext">{{ content }}</span>
+  <span v-if="isHtml" class="review-richtext review-richtext-html">
+    <span class="review-richtext-content" v-html="display.html"></span>
+    <span v-if="showEllipsis" class="review-richtext-ellipsis">{{ ELLIPSIS }}</span>
+    <span v-if="showTruncatedMarker" class="review-richtext-truncated">{{ TRUNCATED_MARKER }}</span>
+    <button
+      v-if="display.expandable"
+      type="button"
+      class="review-richtext-toggle"
+      @click="toggleExpanded"
+    >
+      {{ display.expanded ? LABEL_COLLAPSE : LABEL_EXPAND }}
+    </button>
+  </span>
+  <span v-else class="review-richtext">
+    <span class="review-richtext-content">{{ display.text }}</span>
+    <span v-if="showEllipsis" class="review-richtext-ellipsis">{{ ELLIPSIS }}</span>
+    <span v-if="showTruncatedMarker" class="review-richtext-truncated">{{ TRUNCATED_MARKER }}</span>
+    <button
+      v-if="display.expandable"
+      type="button"
+      class="review-richtext-toggle"
+      @click="toggleExpanded"
+    >
+      {{ display.expanded ? LABEL_COLLAPSE : LABEL_EXPAND }}
+    </button>
+  </span>
 </template>
 
 <script setup lang="ts">
 import DOMPurify from 'dompurify'
+import { computed, ref } from 'vue'
 import {
+  ELLIPSIS,
+  LABEL_COLLAPSE,
+  LABEL_EXPAND,
   REVIEW_FORMAT_HTML,
-  sanitizeReviewRichText,
+  TRUNCATED_MARKER,
+  displayHtml,
+  displayText,
+  sanitizeReviewRichTextWithBudget,
+  type ReviewDisplayState,
   type ReviewPurify,
 } from '@/utils/reviewRichText'
 
@@ -30,10 +64,52 @@ const isHtml = computed(
 // 避免与 dompurify 自带类型的重载签名耦合
 const purify = DOMPurify as unknown as ReviewPurify
 
-const sanitizedHtml = computed(() => {
-  if (!isHtml.value || !props.content) return ''
-  return sanitizeReviewRichText(props.content, purify)
+// 二道净化＋三预算只依赖内容与格式：展开/收起复用同一份已净化有界结果，不重解析原始串
+const sanitized = computed(() => {
+  if (!isHtml.value || !props.content) return null
+  return sanitizeReviewRichTextWithBudget(props.content, purify)
 })
+
+const expanded = ref(false)
+
+const toggleExpanded = () => {
+  expanded.value = !expanded.value
+}
+
+const display = computed<ReviewDisplayState>(() => {
+  const current = sanitized.value
+  if (isHtml.value && current) {
+    const rich = displayHtml(current.html, expanded.value)
+    const hardTruncated = rich.hardTruncated || current.textTruncated
+    return {
+      html: rich.html,
+      text: '',
+      totalCodePoints: rich.totalCodePoints,
+      truncated: rich.truncated || current.truncated,
+      expandable: rich.expandable,
+      hardTruncated,
+      expanded: expanded.value,
+    }
+  }
+  const plain = displayText(props.content ?? '', expanded.value)
+  return {
+    html: '',
+    text: plain.text,
+    totalCodePoints: plain.totalCodePoints,
+    truncated: plain.truncated,
+    expandable: plain.expandable,
+    hardTruncated: plain.hardTruncated,
+    expanded: expanded.value,
+  }
+})
+
+const showEllipsis = computed(() => display.value.expandable && !display.value.expanded)
+
+const showTruncatedMarker = computed(() =>
+  display.value.expandable
+    ? display.value.expanded && display.value.hardTruncated
+    : display.value.truncated || display.value.hardTruncated,
+)
 </script>
 
 <style lang="scss" scoped>
@@ -51,5 +127,20 @@ const sanitizedHtml = computed(() => {
   a {
     color: var(--el-color-primary);
   }
+}
+
+.review-richtext-toggle {
+  margin-left: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.review-richtext-ellipsis,
+.review-richtext-truncated {
+  color: inherit;
 }
 </style>

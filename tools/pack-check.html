@@ -909,6 +909,9 @@ const LIMITS = Object.freeze({
     hardTimeoutMs: 30000
 });
 
+/* 宿主保留名镜像：必须与 HostMcpToolNames.kt 的 BUILTIN + PACK_MANAGEMENT +
+ * READ_DIAGNOSTIC + CONTROL + EXECUTION（批九静态 50 工具）逐项一致，大小写不敏感。
+ * 回归见 tools/pack-check.test.mjs（HTML reserved-tool mirror）。 */
 const HOST_RESERVED_TOOLS = Object.freeze([
     'save_source', 'debug_source', 'list_sources', 'get_source', 'delete_sources',
     'get_http_logs', 'get_http_log', 'set_http_log_recording', 'get_cookies',
@@ -916,7 +919,15 @@ const HOST_RESERVED_TOOLS = Object.freeze([
     'get_reading_progress', 'search_books', 'get_book_content',
     'pack_list', 'pack_info', 'pack_selftest', 'pack_selftest_report',
     'pack_tool_permissions', 'pack_set_write_tool', 'pack_set_enabled', 'pack_uninstall',
-    'pack_metrics'
+    'pack_metrics',
+    'get_app_state', 'get_database_stats', 'get_storage_stats', 'get_app_settings',
+    'get_update_state', 'get_app_logs', 'get_crash_logs', 'get_pack_events',
+    'get_read_aloud_state', 'get_mcp_permissions',
+    'subscribe_app_events', 'unsubscribe_app_events', 'get_app_events',
+    'pack_import_prepare', 'pack_import_commit', 'pack_import_discard',
+    'check_app_update', 'navigate_app', 'set_app_setting', 'control_app_service',
+    'control_read_aloud', 'set_reading_progress', 'set_mcp_tool_enabled',
+    'pack_call'
 ]);
 
 const CAPABILITIES = Object.freeze([
@@ -925,12 +936,30 @@ const CAPABILITIES = Object.freeze([
 ]);
 const NATIVE_ABIS = Object.freeze(['armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64']);
 const NATIVE_MODES = Object.freeze(['file', 'memfd']);
+/* 批九 F3-03（W3-N）：网络 TLS 预设档位。值严格小写、大小写敏感。 */
+const TLS_POLICIES = Object.freeze(['modern', 'compatible', 'restricted']);
 const UI_KINDS = Object.freeze(['buttons', 'icons', 'bars', 'pages']);
 const ICON_EXTENSIONS = Object.freeze(['png', 'webp', 'jpg']);
+/* parser-only 段：tasks（TaskSpec）与 deviceProfile（PackDeviceProfile）。 */
+const TASK_FIELDS = Object.freeze(['name', 'command', 'cron', 'description']);
+const TASK_MAX_PER_PACK = 8;
+const CRON_MAX_CHARS = 64;
+const CRON_FIELD_MAX_CHARS = 16;
+const CRON_FIELD_RE = /^(?:\*|\d+(?:-\d+)?)(?:\/\d+)?(?:,(?:\*|\d+(?:-\d+)?)(?:\/\d+)?)*$/;
+const DEVICE_PROFILE_FIELDS = Object.freeze(['packageName', 'filesDir', 'dataDir', 'properties']);
+const DEVICE_PROFILE_PROPERTY_KEYS = Object.freeze([
+    'ro.product.model',
+    'ro.product.manufacturer',
+    'ro.product.brand',
+    'ro.build.version.release',
+    'ro.build.version.sdk'
+]);
+const DEVICE_PROFILE_MAX_VALUE_CHARS = 256;
 const TOP_LEVEL_FIELDS = Object.freeze([
     'schemaVersion', 'id', 'name', 'version', 'versionCode', 'packLib',
     'description', 'author', 'capabilities', 'network', 'components', 'commands',
-    'mcpTools', 'apiRoutes', 'selfTests', 'ttsEngines', 'ui', 'hooks'
+    'mcpTools', 'apiRoutes', 'selfTests', 'ttsEngines', 'ui', 'hooks',
+    'tasks', 'deviceProfile'
 ]);
 
 const SAMPLE_HELLO_JS = `// ==Pack==
@@ -1605,6 +1634,29 @@ function toolNameValid(name) {
         /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name) && !name.endsWith('_') && !name.endsWith('-');
 }
 
+/* TaskSpec.isValidCron: five whitespace-separated fields, each ≤16 chars
+ * matching the host token grammar (`*`, numbers, ranges, steps, comma lists).
+ * Field ranges and day/month semantics stay with the host CronSchedule. */
+function isValidCron(cron) {
+    if (typeof cron !== 'string') return false;
+    const normalized = cron.trim();
+    if (normalized.length === 0 || normalized.length > CRON_MAX_CHARS) return false;
+    const fields = normalized.split(/\s+/);
+    if (fields.length !== 5) return false;
+    return fields.every(field =>
+        field.length <= CRON_FIELD_MAX_CHARS && CRON_FIELD_RE.test(field)
+    );
+}
+
+/* Kotlin Char.isISOControl: C0 (U+0000..U+001F) and C1 (U+007F..U+009F). */
+function hasIsoControl(value) {
+    for (let index = 0; index < value.length; index++) {
+        const code = value.charCodeAt(index);
+        if (code <= 0x1F || (code >= 0x7F && code <= 0x9F)) return true;
+    }
+    return false;
+}
+
 function uiIdValid(id) { return componentIdValid(id); }
 function uiTitleValid(title) { return typeof title === 'string' && !isBlank(title) && title.length <= 256; }
 
@@ -2009,30 +2061,31 @@ class ManifestValidator {
     }
 
     parseNetwork(value) {
-        if (value == null) return { mode: 'none', patterns: [], reason: '' };
+        if (value == null) return { mode: 'none', patterns: [], reason: '', tlsPolicy: null };
         if (value.t !== 'obj') {
             this.diag.error('MANIFEST_INVALID', '$.network', 'network must be an object');
-            return { mode: 'none', patterns: [], reason: '' };
+            return { mode: 'none', patterns: [], reason: '', tlsPolicy: null };
         }
-        this.checkAllowed(value, new Set(['mode', 'patterns', 'reason']), '$.network');
+        this.checkAllowed(value, new Set(['mode', 'patterns', 'reason', 'tlsPolicy']), '$.network');
+        const tlsPolicy = this.parseNetworkTlsPolicy(value.entries.get('tlsPolicy'));
         const mode = this.readString(value, 'mode', '$.network', { required: true, maxLength: 16 });
-        if (mode == null) return { mode: 'none', patterns: [], reason: '' };
+        if (mode == null) return { mode: 'none', patterns: [], reason: '', tlsPolicy };
         const normalized = mode.toLowerCase();
         if (normalized === 'none') {
             if (value.entries.has('patterns')) this.diag.error('MANIFEST_INVALID', '$.network.patterns', 'patterns are not allowed when mode is none');
             if (value.entries.has('reason')) this.diag.error('MANIFEST_INVALID', '$.network.reason', 'reason is not allowed when mode is none');
-            return { mode: 'none', patterns: [], reason: '' };
+            return { mode: 'none', patterns: [], reason: '', tlsPolicy };
         }
         if (normalized === 'patterns') {
             if (value.entries.has('reason')) this.diag.error('MANIFEST_INVALID', '$.network.reason', 'reason is only allowed for open mode');
             const patternsValue = value.entries.get('patterns');
             if (patternsValue == null) {
                 this.diag.error('MANIFEST_INVALID', '$.network.patterns', 'patterns mode requires a patterns array');
-                return { mode: 'none', patterns: [], reason: '' };
+                return { mode: 'none', patterns: [], reason: '', tlsPolicy };
             }
             if (patternsValue.t !== 'arr') {
                 this.diag.error('MANIFEST_INVALID', '$.network.patterns', 'patterns must be an array');
-                return { mode: 'none', patterns: [], reason: '' };
+                return { mode: 'none', patterns: [], reason: '', tlsPolicy };
             }
             if (patternsValue.items.length === 0) {
                 this.diag.error('MANIFEST_INVALID', '$.network.patterns', 'patterns must not be empty');
@@ -2055,7 +2108,7 @@ class ManifestValidator {
                     patterns.push(pattern);
                 }
             });
-            return patterns.length ? { mode: 'patterns', patterns, reason: '' } : { mode: 'none', patterns: [], reason: '' };
+            return patterns.length ? { mode: 'patterns', patterns, reason: '', tlsPolicy } : { mode: 'none', patterns: [], reason: '', tlsPolicy };
         }
         if (normalized === 'open') {
             if (value.entries.has('patterns')) this.diag.error('MANIFEST_INVALID', '$.network.patterns', 'patterns are not allowed when mode is open');
@@ -2064,10 +2117,26 @@ class ManifestValidator {
                 reason = this.readString(value, 'reason', '$.network', { maxLength: 512, allowBlank: true }) || '';
             }
             this.diag.warn('NETWORK_OPEN_REQUIRES_CONSENT', '$.network', 'pack requests open network access; the import UI must obtain explicit confirmation');
-            return { mode: 'open', patterns: [], reason };
+            return { mode: 'open', patterns: [], reason, tlsPolicy };
         }
         this.diag.error('MANIFEST_INVALID', '$.network.mode', 'network mode must be none, patterns or open');
-        return { mode: 'none', patterns: [], reason: '' };
+        return { mode: 'none', patterns: [], reason: '', tlsPolicy };
+    }
+
+    /* 批九 F3-03（W3-N）：可选 tlsPolicy 严格小写大小写敏感；缺失返回 null（不设档位）。 */
+    parseNetworkTlsPolicy(value) {
+        if (value == null) return null;
+        const raw = value.t === 'str' ? value.v : null;
+        if (raw == null) {
+            this.diag.error('MANIFEST_INVALID', '$.network.tlsPolicy', 'must be a string');
+            return null;
+        }
+        if (!TLS_POLICIES.includes(raw)) {
+            this.diag.error('MANIFEST_INVALID', '$.network.tlsPolicy',
+                "tlsPolicy must be 'modern', 'compatible' or 'restricted'");
+            return null;
+        }
+        return raw;
     }
 
     parseComponents(value) {
@@ -2452,6 +2521,122 @@ class ManifestValidator {
         return { name, command, description, path };
     }
 
+    parseTasks(value) {
+        if (value == null) return [];
+        if (value.t !== 'arr') {
+            this.diag.error('MANIFEST_INVALID', '$.tasks', 'tasks must be an array');
+            return [];
+        }
+        const result = [];
+        const seen = new Set();
+        const before = this.diag.items.length;
+        value.items.forEach((item, index) => {
+            const path = '$.tasks[' + index + ']';
+            const parsed = this.parseTask(item, path);
+            if (!parsed) return;
+            if (seen.has(parsed.name)) {
+                this.diag.error('MANIFEST_INVALID', path + '.name',
+                    "duplicate scheduled task name '" + parsed.name + "'");
+            } else {
+                seen.add(parsed.name);
+                result.push(parsed);
+            }
+        });
+        if (result.length > TASK_MAX_PER_PACK) {
+            this.diag.error('MANIFEST_INVALID', '$.tasks',
+                'tasks must declare at most ' + TASK_MAX_PER_PACK + ' entries');
+        }
+        if (this.diag.items.length !== before) return [];
+        return result;
+    }
+
+    parseTask(value, path) {
+        if (value.t !== 'obj') {
+            this.diag.error('MANIFEST_INVALID', path, 'tasks entry must be an object');
+            return null;
+        }
+        this.checkAllowed(value, new Set(TASK_FIELDS), path);
+        const name = this.readString(value, 'name', path, { required: true, maxLength: 64 });
+        if (name == null) return null;
+        if (!commandNameValid(name)) {
+            this.diag.error('MANIFEST_INVALID', path + '.name', "invalid scheduled task name '" + name + "'");
+            return null;
+        }
+        const command = this.readString(value, 'command', path, { required: true, maxLength: 64 });
+        if (command == null) return null;
+        if (!commandNameValid(command)) {
+            this.diag.error('MANIFEST_INVALID', path + '.command', "invalid command name '" + command + "'");
+            return null;
+        }
+        const cronRaw = this.readString(value, 'cron', path, { required: true, maxLength: 64 });
+        if (cronRaw == null) return null;
+        const cron = cronRaw.trim();
+        if (!isValidCron(cron)) {
+            this.diag.error('MANIFEST_INVALID', path + '.cron',
+                'cron must be five whitespace-separated fields (minute hour day month weekday)');
+            return null;
+        }
+        const description = this.readString(value, 'description', path, { maxLength: 512, allowBlank: true }) || '';
+        return { name, command, cron, description, path };
+    }
+
+    parseDeviceProfile(value) {
+        if (value == null) return null;
+        if (value.t !== 'obj') {
+            this.diag.error('MANIFEST_INVALID', '$.deviceProfile', 'deviceProfile must be an object');
+            return null;
+        }
+        this.checkAllowed(value, new Set(DEVICE_PROFILE_FIELDS), '$.deviceProfile');
+        const before = this.diag.items.length;
+
+        const profileValue = field => {
+            const raw = this.readString(value, field, '$.deviceProfile', {
+                required: false,
+                maxLength: DEVICE_PROFILE_MAX_VALUE_CHARS
+            });
+            if (raw == null) return null;
+            if (hasIsoControl(raw)) {
+                this.diag.error('MANIFEST_INVALID', '$.deviceProfile.' + field,
+                    'deviceProfile.' + field + ' must not contain control characters');
+            }
+            return raw;
+        };
+        const packageName = profileValue('packageName');
+        const filesDir = profileValue('filesDir');
+        const dataDir = profileValue('dataDir');
+
+        const properties = {};
+        const props = value.entries.get('properties');
+        if (props == null) {
+            /* absent: empty map */
+        } else if (props.t === 'obj') {
+            for (const [key, item] of props.entries) {
+                if (!DEVICE_PROFILE_PROPERTY_KEYS.includes(key)) {
+                    this.diag.error('MANIFEST_INVALID', '$.deviceProfile.properties',
+                        "properties key '" + key + "' is outside the closed allowlist");
+                }
+                const raw = item.t === 'str' ? item.v : null;
+                if (raw == null) {
+                    this.diag.error('MANIFEST_INVALID', '$.deviceProfile.properties.' + key,
+                        'properties value must be a string');
+                    continue;
+                }
+                if (raw.length > DEVICE_PROFILE_MAX_VALUE_CHARS || isBlank(raw) || hasIsoControl(raw)) {
+                    this.diag.error('MANIFEST_INVALID', '$.deviceProfile.properties.' + key,
+                        'properties value must be non-blank, at most ' + DEVICE_PROFILE_MAX_VALUE_CHARS +
+                        ' characters and control-char free');
+                } else {
+                    properties[key] = raw;
+                }
+            }
+        } else {
+            this.diag.error('MANIFEST_INVALID', '$.deviceProfile.properties', 'properties must be an object');
+        }
+
+        if (this.diag.items.length !== before) return null;
+        return { packageName, filesDir, dataDir, properties };
+    }
+
     parseUi(value) {
         const empty = { buttons: [], icons: [], bars: [], pages: [], entries: [], clean: true };
         if (value == null) return empty;
@@ -2678,6 +2863,8 @@ class ManifestValidator {
         const ttsEngines = this.parseTtsEngines(root.entries.get('ttsEngines'));
         const ui = this.parseUi(root.entries.get('ui'));
         const hooks = this.parseHooks(root.entries.get('hooks'));
+        const tasks = this.parseTasks(root.entries.get('tasks'));
+        const deviceProfile = this.parseDeviceProfile(root.entries.get('deviceProfile'));
 
         const componentIds = new Set(components.map(c => c.id));
         const commandNames = new Set(commands.map(c => c.name));
@@ -2714,6 +2901,11 @@ class ManifestValidator {
                 this.diag.error('MANIFEST_INVALID', hook.path + '.command', "content hook '" + hook.name + "' references missing command '" + hook.command + "'");
             }
         });
+        tasks.forEach(task => {
+            if (!commandNames.has(task.command)) {
+                this.diag.error('MANIFEST_INVALID', task.path + '.command', "scheduled task '" + task.name + "' references missing command '" + task.command + "'");
+            }
+        });
         if (ui.clean) {
             ui.entries.forEach(entry => {
                 if (entry.command && !commandNames.has(entry.command)) {
@@ -2727,6 +2919,7 @@ class ManifestValidator {
         if (ttsEngines.length && !capabilities.has('TTS')) this.diag.error('MANIFEST_INVALID', '$.capabilities', 'TTS engines require capability TTS');
         if (ui.entries.length && !capabilities.has('UI')) this.diag.error('MANIFEST_INVALID', '$.capabilities', 'UI mounts require capability UI');
         if (hooks.length && !capabilities.has('CONTENT_HOOK')) this.diag.error('MANIFEST_INVALID', '$.capabilities', 'content hooks require capability CONTENT_HOOK');
+        if (tasks.length && !capabilities.has('SCHEDULER')) this.diag.error('MANIFEST_INVALID', '$.capabilities', 'scheduled tasks require capability SCHEDULER');
 
         const manifest = {
             schemaVersion, id, name, version,
@@ -2735,6 +2928,7 @@ class ManifestValidator {
             packLib: packLibRange ? packLibRange.text : null,
             description, author, capabilities, network,
             components, commands, mcpTools, apiRoutes, selfTests, ttsEngines, ui, hooks,
+            tasks, deviceProfile,
             warnings: this.diag.items.filter(item => item.code === 'NETWORK_OPEN_REQUIRES_CONSENT')
         };
         this.manifest = manifest;
@@ -2805,8 +2999,9 @@ function parseUserScript(source) {
 
     let id = null, name = null, version = null, packLib = null, description = null, author = null;
     let versionCodeSeen = false, versionCode = null, networkSeen = false, network = null;
+    let networkTlsSeen = false, networkTls = null;
     const capabilities = [];
-    const commands = [], tools = [], routes = [], selfTests = [], ttsEngines = [], hooks = [];
+    const commands = [], tools = [], routes = [], selfTests = [], ttsEngines = [], hooks = [], tasks = [];
     let headerExceeded = false;
 
     const headerError = (lineNumber, message) => diagnostics.error('MANIFEST_INVALID', 'header.line' + lineNumber, message);
@@ -2879,6 +3074,16 @@ function parseUserScript(source) {
                 if (networkSeen) headerError(lineNumber, 'duplicate @network');
                 else { networkSeen = true; network = parseHeaderNetwork(value, lineNumber, headerError); }
                 break;
+            case 'networkTls':
+                if (networkTlsSeen) headerError(lineNumber, 'duplicate @networkTls');
+                else {
+                    networkTlsSeen = true;
+                    if (isBlank(value)) headerError(lineNumber, '@networkTls value must not be blank');
+                    else if (!TLS_POLICIES.includes(value)) {
+                        headerError(lineNumber, "@networkTls must be 'modern', 'compatible' or 'restricted'");
+                    } else networkTls = value;
+                }
+                break;
             case 'command': {
                 const parsed = parseHeaderCommand(value, lineNumber, headerError);
                 if (parsed) commands.push(parsed);
@@ -2909,6 +3114,11 @@ function parseUserScript(source) {
                 if (parsed) hooks.push(parsed);
                 break;
             }
+            case 'task': {
+                const parsed = parseHeaderTask(value, lineNumber, headerError);
+                if (parsed) tasks.push(parsed);
+                break;
+            }
             default:
                 headerError(lineNumber, "unknown header key '@" + key + "'");
         }
@@ -2936,7 +3146,18 @@ function parseUserScript(source) {
     if (description != null) rootEntries.set('description', { t: 'str', v: description });
     if (author != null) rootEntries.set('author', { t: 'str', v: author });
     rootEntries.set('capabilities', { t: 'arr', items: capabilities.map(value => ({ t: 'str', v: value })) });
-    if (network != null) rootEntries.set('network', network);
+    if (network != null || networkTls != null) {
+        let networkNode = network;
+        if (networkNode == null) {
+            networkNode = { t: 'obj', entries: new Map([['mode', { t: 'str', v: 'none' }]]) };
+        }
+        if (networkTls != null) {
+            const entries = new Map(networkNode.entries);
+            entries.set('tlsPolicy', { t: 'str', v: networkTls });
+            networkNode = { t: 'obj', entries };
+        }
+        rootEntries.set('network', networkNode);
+    }
     rootEntries.set('components', {
         t: 'arr',
         items: [{ t: 'obj', entries: new Map([
@@ -2951,6 +3172,7 @@ function parseUserScript(source) {
     if (selfTests.length) rootEntries.set('selfTests', { t: 'arr', items: selfTests });
     if (ttsEngines.length) rootEntries.set('ttsEngines', { t: 'arr', items: ttsEngines });
     if (hooks.length) rootEntries.set('hooks', { t: 'arr', items: hooks });
+    if (tasks.length) rootEntries.set('tasks', { t: 'arr', items: tasks });
 
     const validated = validateManifestNode({ t: 'obj', entries: rootEntries });
     const merged = diagnostics.items.concat(validated.diagnostics);
@@ -3108,6 +3330,30 @@ function parseHeaderNamedCommand(value, lineNumber, headerError, directive, labe
     ]);
     if (description) entries.set('description', { t: 'str', v: description });
     return { t: 'obj', entries };
+}
+
+function parseHeaderTask(value, lineNumber, headerError) {
+    const split1 = splitToken(value);
+    const name = split1[0], afterName = split1[1];
+    if (!name || !afterName) {
+        headerError(lineNumber, "@task must be '<name> <command> <cron>'");
+        return null;
+    }
+    const split2 = splitToken(afterName);
+    const command = split2[0], cron = split2[1];
+    if (!command || !cron) {
+        headerError(lineNumber, '@task is missing its command or cron');
+        return null;
+    }
+    if (!isValidCron(cron)) {
+        headerError(lineNumber, '@task cron must be five whitespace-separated fields');
+        return null;
+    }
+    return { t: 'obj', entries: new Map([
+        ['name', { t: 'str', v: name }],
+        ['command', { t: 'str', v: command }],
+        ['cron', { t: 'str', v: cron.trim() }]
+    ]) };
 }
 
 /* =====================================================================

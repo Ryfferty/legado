@@ -1,9 +1,11 @@
 package io.legado.pack.manifest
 
+import io.legado.pack.TestPacks
 import io.legado.pack.api.ComponentSpec
 import io.legado.pack.api.NetworkPolicy
 import io.legado.pack.api.PackArchiveSpec
 import io.legado.pack.api.PackErrorCode
+import io.legado.pack.api.TlsPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -365,6 +367,84 @@ class UserScriptHeaderParserTest {
             invalid(source).any {
                 it.path?.startsWith("header.line") == true &&
                     it.message.contains("@contentHook")
+            },
+        )
+    }
+
+    @Test
+    fun headerNetworkTlsParsesAllThreePresets() {
+        val cases = listOf(
+            "modern" to TlsPolicy.MODERN,
+            "compatible" to TlsPolicy.COMPATIBLE,
+            "restricted" to TlsPolicy.RESTRICTED,
+        )
+        for ((wire, expected) in cases) {
+            val source = minimalHeader
+                .replace("// @network none", "// @network patterns:example.com\n// @networkTls $wire") +
+                "\n\nfunction hello() { return 1; }\n"
+            val result = valid(source)
+            val policy = result.manifest.network as NetworkPolicy.Allowlist
+            assertTrue(policy.permits("example.com"))
+            assertEquals(expected, result.manifest.tlsPolicy)
+        }
+    }
+
+    @Test
+    fun headerNetworkTlsWorksWithNetworkNoneAndWithoutNetwork() {
+        val withNone = valid(
+            minimalHeader
+                .replace("// @network none", "// @network none\n// @networkTls compatible") +
+                "\n\nfunction hello() { return 1; }\n",
+        )
+        assertTrue(withNone.manifest.network is NetworkPolicy.None)
+        assertEquals(TlsPolicy.COMPATIBLE, withNone.manifest.tlsPolicy)
+
+        val withoutNetwork = valid(
+            minimalHeader.replace("// @network none\n", "// @networkTls restricted\n") +
+                "\n\nfunction hello() { return 1; }\n",
+        )
+        assertTrue(withoutNetwork.manifest.network is NetworkPolicy.None)
+        assertEquals(TlsPolicy.RESTRICTED, withoutNetwork.manifest.tlsPolicy)
+    }
+
+    @Test
+    fun headerNetworkTlsIsCaseSensitiveAndRejectsInvalidValues() {
+        val invalidLines = listOf(
+            "// @networkTls Modern",
+            "// @networkTls MODERN",
+            "// @networkTls strict",
+            "// @networkTls",
+        )
+        for (line in invalidLines) {
+            val diagnostics = invalid(
+                minimalHeader.replace("// @network none", "// @network none\n$line") +
+                    "\n\nfunction hello() { return 1; }\n",
+            )
+            assertTrue(
+                "expected header diagnostic for '$line': " + TestPacks.describe(diagnostics),
+                diagnostics.any {
+                    it.code == PackErrorCode.MANIFEST_INVALID &&
+                        it.path?.startsWith("header.line") == true &&
+                        it.message.contains("@networkTls")
+                },
+            )
+        }
+    }
+
+    @Test
+    fun duplicateHeaderNetworkTlsLineIsRejected() {
+        val diagnostics = invalid(
+            minimalHeader.replace(
+                "// @network none",
+                "// @network none\n// @networkTls modern\n// @networkTls restricted",
+            ) + "\n\nfunction hello() { return 1; }\n",
+        )
+        assertTrue(
+            "expected duplicate @networkTls diagnostic: " + TestPacks.describe(diagnostics),
+            diagnostics.any {
+                it.code == PackErrorCode.MANIFEST_INVALID &&
+                    it.message == "duplicate @networkTls" &&
+                    it.path?.startsWith("header.line") == true
             },
         )
     }

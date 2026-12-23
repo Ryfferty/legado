@@ -6,14 +6,28 @@ import io.legado.pack.api.ComponentKind
 import io.legado.pack.api.ComponentSpec
 import io.legado.pack.api.DiagnosticEvent
 import io.legado.pack.api.ImportPreview
+import io.legado.pack.api.NativeInstanceMode
+import io.legado.pack.api.NativeLoadMode
+import io.legado.pack.api.NativeLoadModeAware
+import io.legado.pack.api.NativeLoadModeReader
+import io.legado.pack.api.NativeLoadModeSnapshot
+import io.legado.pack.api.NativeLoadPolicy
+import io.legado.pack.api.NativeLoadPolicyAwareProvider
+import io.legado.pack.api.NativeLoadPolicyResolver
+import io.legado.pack.api.NativeLoadPolicySource
+import io.legado.pack.api.NativePendingRestart
+import io.legado.pack.api.NativeRestartKind
 import io.legado.pack.api.PackCallContext
 import io.legado.pack.api.PackCallStatus
 import io.legado.pack.api.PackCaller
 import io.legado.pack.api.PackCancelledException
 import io.legado.pack.api.PackDiagnostic
+import io.legado.pack.api.PackDiagnosticListener
 import io.legado.pack.api.PackDiagnosticsReader
 import io.legado.pack.api.PackEntryPoint
 import io.legado.pack.api.PackErrorCode
+import io.legado.pack.api.PackEventReader
+import io.legado.pack.api.PackEventTap
 import io.legado.pack.api.PackException
 import io.legado.pack.api.PackExecutionPolicy
 import io.legado.pack.api.PackGrant
@@ -27,8 +41,10 @@ import io.legado.pack.api.PackJsProtocol
 import io.legado.pack.api.PackLibVersion
 import io.legado.pack.api.PackLogger
 import io.legado.pack.api.PackManifest
+import io.legado.pack.api.PackLoadCounts
 import io.legado.pack.api.PackMetrics
 import io.legado.pack.api.PackManager
+import io.legado.pack.api.PackMcpCommandAuthority
 import io.legado.pack.api.PackMetricsReader
 import io.legado.pack.api.PackMetricsSnapshot
 import io.legado.pack.api.PackRef
@@ -113,6 +129,9 @@ import kotlin.concurrent.withLock
  *   cancel and wait for package code within the close budget;
  * * a call that times out and does not stop quarantines the pack
  *   (NEEDS_RESTART) instead of spawning replacement threads;
+ * * a call whose waiting caller thread is interrupted is stopped through the same
+ *   bounded mechanism (CANCELLED, or NEEDS_RESTART when the job does not stop) and
+ *   the caller's interrupt status is restored;
  * * every primitive and every result delivery re-checks the revision epoch.
  */
 class DefaultPackManager internal constructor(
@@ -128,7 +147,8 @@ class DefaultPackManager internal constructor(
      */
     private val dynamicWriteToolGrant: ((PackRef, PackManifest, String) -> Boolean)?,
     cleanupFileOps: PackCleanupFileOps,
-) : PackManager, PackRuntimeInvoker, PackDiagnosticsReader, PackMetricsReader, AutoCloseable {
+) : PackManager, PackRuntimeInvoker, PackDiagnosticsReader, PackMetricsReader, PackEventReader,
+    NativeLoadModeReader, PackEventTap, AutoCloseable {
 
     /**
      * Production constructor. The cleanup I/O seam stays on the internal
@@ -1505,7 +1525,13 @@ class DefaultPackManager internal constructor(
                 )
             val worker = record.worker ?: PackWorker(id, executionPolicy).also { record.worker = it }
             val start = System.nanoTime()
-            activeCalls[requestId] = ActiveCall(id, currentRef, cancellation)
+            activeCalls[requestId] = ActiveCall(
+                packId = id,
+                ref = currentRef,
+                cancellation = cancellation,
+                command = commandSpec.name,
+                mcpCommandEntry = entry is PackEntryPoint.McpCommand,
+            )
             // Publish the C1 active witness only after every admission gate
             // passed: this is the point where package code is really going to
             // execute. Import/enable/disable/uninstall never reach here.
@@ -1526,6 +1552,7 @@ class DefaultPackManager internal constructor(
                     network = network,
                     worker = worker,
                     startNanos = start,
+                    entry = entry,
                 ),
             )
         }
@@ -1627,6 +1654,27 @@ class DefaultPackManager internal constructor(
                 }
             }
 
+            is PackEntryPoint.McpCommand -> {
+                if (caller !is PackCaller.Mcp) {
+                    EntryResolution.Failure(permissionDenied("MCP command requires an MCP caller"))
+                } else {
+                    val command = manifest.commandByName(entry.name)
+                        ?: return EntryResolution.Failure(commandNotFound(entry.name))
+                    val denial = mcpCommandDenial(
+                        ref = ref,
+                        manifest = manifest,
+                        grant = grant,
+                        command = command,
+                        clientId = caller.clientId,
+                    )
+                    if (denial != null) {
+                        EntryResolution.Failure(denial)
+                    } else {
+                        EntryResolution.Success(command)
+                    }
+                }
+            }
+
             null -> {
                 val commandName = directCommand ?: return null
                 val command = manifest.commandByName(commandName)
@@ -1655,6 +1703,58 @@ class DefaultPackManager internal constructor(
         }
     }
 
+    /**
+     * Host-side authorization for one MCP command entry, evaluated inside the
+     * admission `stateLock` critical section and again by the worker right
+     * before execution. It only reads host-published memory snapshots through
+     * [PackMcpCommandAuthority] and the import-time [PackGrant]; it must never
+     * take a permission IO lock, read disk or touch host configuration.
+     *
+     * The host authority owns the command-level grant and every write-tool
+     * alias dynamic grant (PackToolPermissionStore snapshot); the manager
+     * verifies every read-only alias against the import grant here so the
+     * generic bridge cannot bypass an ungranted alias. A command with no
+     * `mcpTools` mapping, or with only read aliases, still requires the
+     * explicit command grant and is never implicitly treated as read-only.
+     */
+    private fun mcpCommandDenial(
+        ref: PackRef,
+        manifest: PackManifest,
+        grant: PackGrant,
+        command: CommandSpec,
+        clientId: String?,
+    ): PackDiagnostic? {
+        val authority = environment as? PackMcpCommandAuthority
+        val commandGranted = try {
+            authority?.isCommandGranted(ref, manifest, command.name, clientId) == true
+        } catch (_: Exception) {
+            false
+        }
+        if (!commandGranted) {
+            return permissionDenied("command '${command.name}' is not granted for MCP calls")
+        }
+        for (alias in manifest.mcpTools) {
+            if (alias.command != command.name) continue
+            if (!alias.isWrite) {
+                val readGranted = try {
+                    grant.permitsTool(alias.name)
+                } catch (_: Exception) {
+                    false
+                }
+                if (!readGranted) {
+                    return permissionDenied(
+                        "MCP tool '${alias.name}' mapped to command '${command.name}' is not granted to this pack",
+                    )
+                }
+            }
+            // Write aliases are verified by the host authority from the
+            // published PackToolPermissionStore snapshot; calling the legacy
+            // dynamicWriteToolGrant predicate here would acquire the host
+            // permission IO lock inside stateLock (forbidden by the lock order).
+        }
+        return null
+    }
+
     internal data class InvocationPlan(
         val packId: PackId,
         val ref: PackRef,
@@ -1670,6 +1770,8 @@ class DefaultPackManager internal constructor(
         val network: PackRuntimeNetwork,
         val worker: PackWorker,
         val startNanos: Long,
+        /** Entry snapshot used by the worker-start authorization re-check; null for legacy plans. */
+        val entry: PackEntryPoint? = null,
     ) {
         /** 每 requestId 恰一次的超时记账闩。 */
         val timeoutLatch = AtomicBoolean(false)
@@ -1677,7 +1779,10 @@ class DefaultPackManager internal constructor(
         /** CPU 计账闩（迟完成只给仍同 ref 的 record 计一次）。 */
         val workerCpuCredited = AtomicBoolean(false)
 
-        /** handleTimeout 返回时线程未退出（不协作）→ CPU 观测未闭合。 */
+        /**
+         * handleTimeout／handleCallerInterrupt 返回时线程未退出（不协作）→ CPU 观测未闭合。
+         * 字段名沿用既有描述符；含义是"停机检查未闭合"，与超时或调用方中断两种来源无关。
+         */
         @Volatile
         var cpuPendingFromTimeout: Boolean = false
     }
@@ -1691,7 +1796,28 @@ class DefaultPackManager internal constructor(
         val packId: PackId,
         val ref: PackRef,
         val cancellation: CancellationSignal,
+        val command: String,
+        val mcpCommandEntry: Boolean,
     )
+
+    /**
+     * Cooperatively cancels in-flight G2 MCP command calls for one declared
+     * command after its host command grant was revoked. Only entries admitted
+     * through [PackEntryPoint.McpCommand] are affected: legacy source/host
+     * calls to the same command stay untouched. This is advisory cancellation
+     * (the worker observes [CancellationSignal]); it never hard-kills trusted
+     * DEX/native code and reuses the existing non-cooperative timeout
+     * isolation. Callers must invoke this after releasing their own store
+     * locks (lock order: permission IO first, manager stateLock second).
+     */
+    fun cancelActiveMcpCommand(id: PackId, command: String) {
+        val calls = synchronized(stateLock) {
+            activeCalls.values.filter { call ->
+                call.mcpCommandEntry && call.packId == id && call.command == command
+            }
+        }
+        calls.forEach { it.cancellation.cancel("command authorization revoked") }
+    }
 
     private fun executePlanBlocking(plan: InvocationPlan): PackResult {
         val job: PackWorker.JobHandle<TaskOutcome> = try {
@@ -1726,20 +1852,24 @@ class DefaultPackManager internal constructor(
         try {
             val remaining = plan.deadlineNanos - System.nanoTime()
             val outcome = try {
+                // T3: the remaining budget is handed over in nanoseconds; the worker
+                // waits the whole nanosecond deadline instead of a truncated millisecond
+                // value, so a sub-millisecond remainder is not turned into an early
+                // timeout (which would wrongly mark the pack broken).
                 job.get(remaining.coerceAtLeast(0L), TimeUnit.NANOSECONDS)
             } catch (_: TimeoutException) {
                 return handleTimeout(plan, job)
             } catch (e: InterruptedException) {
-                plan.cancellation.cancel("caller interrupted")
-                job.interruptWorker()
-                return PackResult.failure(
-                    plan.requestId,
-                    PackDiagnostic(
-                        code = PackErrorCode.CANCELLED,
-                        message = "pack call was interrupted",
-                    ),
-                    elapsed(plan.startNanos),
-                )
+                // T5: the caller thread was interrupted while waiting for this call.
+                // The in-flight job is stopped through the same bounded mechanism a
+                // timeout uses (the interrupt status was consumed by the exception, so
+                // the bounded wait can really wait); the caller's interrupt status is
+                // restored afterwards.
+                return try {
+                    handleCallerInterrupt(plan, job)
+                } finally {
+                    Thread.currentThread().interrupt()
+                }
             } catch (e: CancellationException) {
                 return PackResult.failure(
                     plan.requestId,
@@ -1766,45 +1896,139 @@ class DefaultPackManager internal constructor(
         }
     }
 
+    /** Result of the bounded stop sequence shared by timeouts and caller interrupts. */
+    private enum class JobStop { REMOVED_FROM_QUEUE, STOPPED, NOT_STOPPED }
+
+    /**
+     * The single bounded stop mechanism of an in-flight job, reused by the timeout
+     * quarantine ([handleTimeout]) and the caller-interrupt fallback
+     * ([handleCallerInterrupt], T5). A job that is still queued is removed, so it
+     * never executes. A running job has the worker thread bound to it interrupted
+     * (T4) and is then given at most [PackExecutionPolicy.closeTimeoutMs] to really
+     * finish; only what [PackWorker.JobHandle.awaitStopped] observes decides between
+     * "stopped" and the NEEDS_RESTART isolation. No second wait, deadline, queue or
+     * worker is introduced.
+     */
+    private fun stopJobBounded(job: PackWorker.JobHandle<TaskOutcome>): JobStop {
+        if (job.cancelIfQueued()) return JobStop.REMOVED_FROM_QUEUE
+        job.interruptWorker()
+        val budgetNanos = TimeUnit.MILLISECONDS.toNanos(executionPolicy.closeTimeoutMs)
+        return if (awaitStopBounded(job, budgetNanos)) JobStop.STOPPED else JobStop.NOT_STOPPED
+    }
+
+    /**
+     * Bounded wait for the job to finish. An interrupt arriving at the calling thread
+     * during the wait must not abandon the stop check (that would return without
+     * knowing whether the job stopped), so the wait continues until the same budget is
+     * exhausted and the caller's interrupt status is restored before returning.
+     */
+    private fun awaitStopBounded(job: PackWorker.JobHandle<TaskOutcome>, timeoutNanos: Long): Boolean {
+        val deadline = System.nanoTime() + timeoutNanos
+        var interruptedWhileWaiting = false
+        try {
+            while (true) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0L) return job.awaitStoppedNanos(0L)
+                try {
+                    return job.awaitStoppedNanos(remaining)
+                } catch (_: InterruptedException) {
+                    interruptedWhileWaiting = true
+                }
+            }
+        } finally {
+            if (interruptedWhileWaiting) Thread.currentThread().interrupt()
+        }
+    }
+
     internal fun handleTimeout(plan: InvocationPlan, job: PackWorker.JobHandle<TaskOutcome>): PackResult {
         plan.cancellation.cancel("timed out after ${plan.timeoutMs} ms")
         val elapsedMs = elapsed(plan.startNanos)
         trackerAddElapsed(plan, elapsedMs)
         // 覆盖排队超时、运行超时与不协作 NEEDS_RESTART；每 plan 至多一次。
         trackerAddTimeoutOnce(plan)
-        if (job.cancelIfQueued()) {
-            val diagnostic = PackDiagnostic(
-                code = PackErrorCode.TIMEOUT,
-                message = "pack call timed out after ${plan.timeoutMs} ms before it started",
-                details = mapOf("requestId" to plan.requestId),
-            )
-            return PackResult.failure(plan.requestId, diagnostic, elapsedMs)
-        }
-        job.interruptWorker()
-        val stopped = job.awaitStopped(executionPolicy.closeTimeoutMs)
-        return if (stopped) {
-            val diagnostic = PackDiagnostic(
-                code = PackErrorCode.TIMEOUT,
-                message = "pack call timed out after ${plan.timeoutMs} ms",
-                details = mapOf("requestId" to plan.requestId),
-            )
-            applyFailureSideEffects(plan, diagnostic)
-            PackResult.failure(plan.requestId, diagnostic, elapsedMs)
-        } else {
-            val diagnostic = PackDiagnostic(
-                code = PackErrorCode.NEEDS_RESTART,
-                message = "pack call timed out and did not stop within " +
-                    "${executionPolicy.closeTimeoutMs} ms; restart required",
-                details = mapOf("requestId" to plan.requestId),
-            )
-            plan.cpuPendingFromTimeout = true
-            synchronized(stateLock) {
-                records[plan.packId]?.takeIf { it.ref == plan.ref }
-                    ?.metrics?.markCpuObservationIncomplete()
+        return when (stopJobBounded(job)) {
+            JobStop.REMOVED_FROM_QUEUE -> {
+                val diagnostic = PackDiagnostic(
+                    code = PackErrorCode.TIMEOUT,
+                    message = "pack call timed out after ${plan.timeoutMs} ms before it started",
+                    details = mapOf("requestId" to plan.requestId),
+                )
+                PackResult.failure(plan.requestId, diagnostic, elapsedMs)
             }
-            markNeedsRestart(plan.packId, plan.ref, diagnostic)
-            PackResult.failure(plan.requestId, diagnostic, elapsedMs)
+
+            JobStop.STOPPED -> {
+                val diagnostic = PackDiagnostic(
+                    code = PackErrorCode.TIMEOUT,
+                    message = "pack call timed out after ${plan.timeoutMs} ms",
+                    details = mapOf("requestId" to plan.requestId),
+                )
+                applyFailureSideEffects(plan, diagnostic)
+                PackResult.failure(plan.requestId, diagnostic, elapsedMs)
+            }
+
+            JobStop.NOT_STOPPED -> {
+                val diagnostic = PackDiagnostic(
+                    code = PackErrorCode.NEEDS_RESTART,
+                    message = "pack call timed out and did not stop within " +
+                        "${executionPolicy.closeTimeoutMs} ms; restart required",
+                    details = mapOf("requestId" to plan.requestId),
+                )
+                quarantineUnstoppedJob(plan, diagnostic)
+                PackResult.failure(plan.requestId, diagnostic, elapsedMs)
+            }
         }
+    }
+
+    /**
+     * T5: fallback for a caller thread that was interrupted while waiting for its
+     * call. The previous code cancelled the signal and returned CANCELLED at once
+     * without checking the in-flight job, so a still-queued job executed later and a
+     * non-cooperative job kept the only worker thread without any isolation. This
+     * reuses the timeout stop mechanism ([stopJobBounded]) and differs only in the
+     * accounting: a cancellation never counts as a timeout, never marks the pack
+     * broken and credits worker CPU exactly as any other call (once, by `runPlan`).
+     * The interrupt status of the calling thread is restored by the caller.
+     */
+    internal fun handleCallerInterrupt(plan: InvocationPlan, job: PackWorker.JobHandle<TaskOutcome>): PackResult {
+        plan.cancellation.cancel("caller interrupted")
+        val stop = stopJobBounded(job)
+        val elapsedMs = elapsed(plan.startNanos)
+        trackerAddElapsed(plan, elapsedMs)
+        return when (stop) {
+            JobStop.REMOVED_FROM_QUEUE, JobStop.STOPPED -> PackResult.failure(
+                plan.requestId,
+                PackDiagnostic(
+                    code = PackErrorCode.CANCELLED,
+                    message = "pack call was interrupted",
+                ),
+                elapsedMs,
+            )
+
+            JobStop.NOT_STOPPED -> {
+                val diagnostic = PackDiagnostic(
+                    code = PackErrorCode.NEEDS_RESTART,
+                    message = "pack call was interrupted and did not stop within " +
+                        "${executionPolicy.closeTimeoutMs} ms; restart required",
+                    details = mapOf("requestId" to plan.requestId),
+                )
+                quarantineUnstoppedJob(plan, diagnostic)
+                PackResult.failure(plan.requestId, diagnostic, elapsedMs)
+            }
+        }
+    }
+
+    /**
+     * Isolates a job whose thread did not stop within the close budget: the pack is
+     * marked NEEDS_RESTART (later admissions are rejected) and its CPU observation
+     * stays open until the late `runPlan` finally of the same revision closes it.
+     */
+    private fun quarantineUnstoppedJob(plan: InvocationPlan, diagnostic: PackDiagnostic) {
+        plan.cpuPendingFromTimeout = true
+        synchronized(stateLock) {
+            records[plan.packId]?.takeIf { it.ref == plan.ref }
+                ?.metrics?.markCpuObservationIncomplete()
+        }
+        markNeedsRestart(plan.packId, plan.ref, diagnostic)
     }
 
     internal fun deliver(plan: InvocationPlan, outcome: TaskOutcome): PackResult {
@@ -1891,11 +2115,50 @@ class DefaultPackManager internal constructor(
                     runtimeNetwork = plan.network,
                 )
                 call.checkActive()
-                val record = synchronized(stateLock) { records[plan.packId] }
-                    ?: return TaskOutcome.Failure(cancelledDiagnostic("pack was uninstalled"))
-                if (record.ref != plan.ref || !record.stored.enabled || record.transition) {
-                    return TaskOutcome.Failure(cancelledDiagnostic("pack revision is no longer active"))
+                // Worker-start re-check: the record must still be active and,
+                // for an MCP command entry, the host command authorization (and
+                // read-alias import grants) must still hold. A grant revoked
+                // between admission and worker start must not execute anything;
+                // the failure is a cancellation-class diagnostic, never timeout.
+                val gate: Pair<PackRecord?, String?> = synchronized(stateLock) {
+                    val current = records[plan.packId]
+                    if (current == null) {
+                        null to "pack was uninstalled"
+                    } else if (current.ref != plan.ref || !current.stored.enabled || current.transition) {
+                        null to "pack revision is no longer active"
+                    } else {
+                        val mcpEntry = plan.entry as? PackEntryPoint.McpCommand
+                        val authorizationFailure = if (mcpEntry == null) {
+                            null
+                        } else {
+                            val command = current.manifest.commandByName(mcpEntry.name)
+                            val denial = if (command == null) {
+                                PackDiagnostic(
+                                    code = PackErrorCode.COMMAND_NOT_FOUND,
+                                    message = "pack command '${mcpEntry.name}' is not declared",
+                                )
+                            } else {
+                                mcpCommandDenial(
+                                    ref = current.ref,
+                                    manifest = current.manifest,
+                                    grant = current.stored.grant,
+                                    command = command,
+                                    clientId = (plan.caller as? PackCaller.Mcp)?.clientId,
+                                )
+                            }
+                            if (denial != null) "MCP command authorization revoked" else null
+                        }
+                        if (authorizationFailure == null) {
+                            current to null
+                        } else {
+                            null to authorizationFailure
+                        }
+                    }
                 }
+                val record = gate.first
+                    ?: return TaskOutcome.Failure(
+                        cancelledDiagnostic(gate.second ?: "pack revision is no longer active"),
+                    )
                 val component = plan.manifest.componentById(plan.componentId)
                     ?: return TaskOutcome.Failure(
                         PackDiagnostic(
@@ -2011,8 +2274,24 @@ class DefaultPackManager internal constructor(
                     details = mapOf("kind" to component.kind.wire),
                 ),
             )
+        // 批九 F2-02（W3-L）加载会话快照：实例缓存未命中、进入加载路径后、
+        // probe 之前，向宿主策略源取一次不可变快照；本次会话的 probe 与 load
+        // 复用同一值，设置在两者之间变更不会造成分叉。只有支持策略快照的
+        // provider 加载 native 组件时才读取策略源（JS/DEX 不涉及加载模式，
+        // 不支持策略的 provider 走旧签名＝AUTO，均不多读一次宿主设置）；缓存
+        // 命中的分支已在上方返回，已加载实例不重新解析模式。
+        val policyProvider = provider as? NativeLoadPolicyAwareProvider
+        val nativeLoadPolicy = if (component is ComponentSpec.Native && policyProvider != null) {
+            nativeLoadPolicySnapshot()
+        } else {
+            NativeLoadPolicy.AUTO
+        }
         val availability = try {
-            provider.probe(component, environment.platform)
+            if (policyProvider != null) {
+                policyProvider.probe(component, environment.platform, nativeLoadPolicy)
+            } else {
+                provider.probe(component, environment.platform)
+            }
         } catch (e: Exception) {
             throw PackException(
                 PackDiagnostic(
@@ -2041,7 +2320,11 @@ class DefaultPackManager internal constructor(
         }
         call.checkActive()
         val instance = try {
-            provider.load(ref, component, scope.primitives, call)
+            if (policyProvider != null) {
+                policyProvider.load(ref, component, scope.primitives, call, nativeLoadPolicy)
+            } else {
+                provider.load(ref, component, scope.primitives, call)
+            }
         } catch (e: PackException) {
             // A load that failed after mapping trusted code (native dlopen
             // succeeded, a later step failed) leaves no closable instance, so
@@ -2093,6 +2376,136 @@ class DefaultPackManager internal constructor(
         return instance
     }
 
+    // ------------------------------------------------------------------
+    // F2-02（W3-L）：native 加载策略——加载会话快照与只读出口
+    // ------------------------------------------------------------------
+
+    /**
+     * 加载会话的策略快照：每次进入 native 加载路径（[getOrLoad] 的实例缓存
+     * 未命中分支）时向宿主策略源现读一次，返回不可变枚举值。宿主环境未实现
+     * [NativeLoadPolicySource] 时回落 [NativeLoadPolicy.AUTO]，与旧 provider
+     * 签名的既有行为一致。
+     */
+    private fun nativeLoadPolicySnapshot(): NativeLoadPolicy =
+        (environment as? NativeLoadPolicySource)?.currentNativeLoadPolicy() ?: NativeLoadPolicy.AUTO
+
+    /**
+     * stateLock 内一次性抓取的只读引用；模式求值在锁外做（与 [readMetrics]
+     * 相同的两阶段读法）。
+     */
+    private class CapturedNativeLoadState(
+        val ref: PackRef,
+        val state: PackState,
+        val nativeComponents: List<ComponentSpec.Native>,
+        /** componentId -> 本进程内的已加载实例。 */
+        val instances: Map<String, PackInstance>,
+        val residentLoadFailure: Boolean,
+    )
+
+    /**
+     * 只读出口（D-03 数据源）：已加载 native 实例的 pack ref、实例模式与
+     * 给定策略下的 effective 模式。只读内存状态：不运行包代码、不做 IO、
+     * 不构造 provider，也不会为取数触发任何加载。
+     */
+    override fun nativeLoadModeSnapshots(policy: NativeLoadPolicy): List<NativeLoadModeSnapshot> {
+        val buildDefault = environment.defaultNativeLoadMode
+        // 阶段 1：stateLock 内只抓引用。
+        val captured = synchronized(stateLock) {
+            records.values.mapNotNull { record ->
+                val nativeComponents = record.manifest.components.filterIsInstance<ComponentSpec.Native>()
+                if (nativeComponents.isEmpty()) return@mapNotNull null
+                // 实例表由该包的 worker 在关闭时清空；这里只是一份只读拷贝，
+                // 拷贝瞬间恰好撞上清空时按“无已加载实例”处理（诊断快照，
+                // 不是准入判定）。
+                val instances = record.scope?.let { scope ->
+                    try {
+                        LinkedHashMap(scope.instances)
+                    } catch (_: Exception) {
+                        emptyMap()
+                    }
+                } ?: emptyMap()
+                CapturedNativeLoadState(
+                    ref = record.ref,
+                    state = record.state(),
+                    nativeComponents = nativeComponents,
+                    instances = instances,
+                    residentLoadFailure = residentLoadFailures.containsKey(record.id),
+                )
+            }
+        }
+        // 阶段 2：锁外用唯一 resolver 求值。
+        return captured
+            .sortedBy { it.ref.id.value }
+            .map { item ->
+                val loaded = ArrayList<NativeInstanceMode>()
+                val unknown = ArrayList<String>()
+                item.nativeComponents.forEach { component ->
+                    val instance = item.instances[component.id] ?: return@forEach
+                    val mode = (instance as? NativeLoadModeAware)?.loadedNativeLoadMode
+                    if (mode != null) {
+                        loaded += NativeInstanceMode(component.id, mode)
+                    } else {
+                        // 不报告模式的实例无法与策略比较，绝不计为可重载。
+                        unknown += component.id
+                    }
+                }
+                NativeLoadModeSnapshot(
+                    ref = item.ref,
+                    state = item.state,
+                    policy = policy,
+                    loadedInstances = loaded,
+                    unknownInstanceModes = unknown,
+                    effectiveModes = item.nativeComponents.associate { component ->
+                        component.id to NativeLoadPolicyResolver.effectiveMode(component, policy, buildDefault)
+                    },
+                    residentLoadFailure = item.residentLoadFailure,
+                )
+            }
+    }
+
+    /**
+     * [policy] 下的待处理包：native 驻留失败或已隔离（NEEDS_RESTART）的包，
+     * 无论有无已加载实例都只有进程重启能清除，记为
+     * [NativeRestartKind.PROCESS_RESTART]；否则有已加载实例且实例模式与
+     * [policy] 的 effective 模式不一致的包记为 [NativeRestartKind.RELOADABLE]。
+     * 切换策略从不清除 NEEDS_RESTART 标志。
+     */
+    override fun pendingNativeRestarts(policy: NativeLoadPolicy): List<NativePendingRestart> =
+        nativeLoadModeSnapshots(policy).mapNotNull { snapshot ->
+            when {
+                snapshot.needsProcessRestart ->
+                    NativePendingRestart(snapshot.ref, NativeRestartKind.PROCESS_RESTART)
+
+                snapshot.hasModeMismatch ->
+                    NativePendingRestart(snapshot.ref, NativeRestartKind.RELOADABLE)
+
+                else -> null
+            }
+        }
+
+    /**
+     * 同源只读包计数。[PackLoadCounts.enabled] 沿用既有生命周期口径
+     * `state != DISABLED`（被隔离的 NEEDS_RESTART 包启用开关仍为开）；
+     * [PackLoadCounts.loaded] 为本进程至少有一个已加载运行实例的包数。
+     */
+    override fun packLoadCounts(): PackLoadCounts = synchronized(stateLock) {
+        var enabled = 0
+        var needsRestart = 0
+        var loaded = 0
+        records.values.forEach { record ->
+            val state = record.state()
+            if (state != PackState.DISABLED) enabled++
+            if (state == PackState.NEEDS_RESTART) needsRestart++
+            if (record.scope?.instances?.isNotEmpty() == true) loaded++
+        }
+        PackLoadCounts(
+            installed = records.size,
+            enabled = enabled,
+            needsRestart = needsRestart,
+            loaded = loaded,
+        )
+    }
+
     private fun scopeFor(
         record: PackRecord,
         manifest: PackManifest,
@@ -2115,6 +2528,8 @@ class DefaultPackManager internal constructor(
             limits = limits,
             guard = guard,
             tracker = tracker,
+            // 批九 F3-03（W3-N）：只传递 manifest 的可选 TLS 档位；null 保持原行为。
+            tlsPolicy = manifest.tlsPolicy,
             onDiagnostic = { requestId, diagnostic ->
                 // HTTP 请求相关诊断显式携 requestId；生命周期/存储类无调用上下文时为 null。
                 diagnosticsStore.recordDiagnostic(ref, requestId, diagnostic)
@@ -2460,6 +2875,40 @@ class DefaultPackManager internal constructor(
         if (!exists) return emptyList()
         return selfTestStore.recent(id, limit)
     }
+
+    // ------------------------------------------------------------------
+    // PackEventReader: process-memory diagnostics snapshot (read-only)
+    // ------------------------------------------------------------------
+
+    override fun readEvents(id: PackId?, limit: Int): List<DiagnosticEvent> {
+        if (limit <= 0) return emptyList()
+        val bound = limit.coerceAtMost(
+            if (id == null) MaxGlobalDiagnosticEvents else MaxPerPackDiagnosticEvents,
+        )
+        // PackDiagnosticsStore keeps its own memory lock and returns a
+        // defensive copy; no manager lock, file IO or package execution here.
+        return diagnosticsStore.snapshot(id, bound)
+    }
+
+    override fun hasPack(id: PackId): Boolean = synchronized(stateLock) {
+        records.containsKey(id)
+    }
+
+    // ------------------------------------------------------------------
+    // PackEventTap: live diagnostic event tap (read-only, Batch 9 O4 / W3-I)
+    // ------------------------------------------------------------------
+
+    /**
+     * 只读挂接：把监听登记到进程内诊断环的旁路通知上（批九 O4／W3-I）。
+     * 监听在事件写入环之后、于记录事件的线程同步收到防御拷贝；本方法不执行
+     * 包代码、不做 IO、不持 stateLock，也不改变环与快照语义。
+     */
+    override fun addDiagnosticListener(listener: PackDiagnosticListener): Boolean =
+        diagnosticsStore.addDiagnosticListener(listener)
+
+    /** 按身份摘除监听；不影响其它监听与诊断环。 */
+    override fun removeDiagnosticListener(listener: PackDiagnosticListener): Boolean =
+        diagnosticsStore.removeDiagnosticListener(listener)
 
     fun metrics(id: PackId): PackMetrics = synchronized(stateLock) {
         records[id]?.let { record ->
@@ -3070,6 +3519,8 @@ class DefaultPackManager internal constructor(
         const val MaxPendingPreviews = 16
         const val PendingPreviewTtlMs = 60L * 60 * 1_000
         const val MaxComponentCallDepth = 16
+        const val MaxGlobalDiagnosticEvents = 2_000
+        const val MaxPerPackDiagnosticEvents = 500
         val PACK_NOT_FOUND = PackErrorCode.PACK_NOT_FOUND
         val NEEDS_RESTART = PackErrorCode.NEEDS_RESTART
         val INVALID_REQUEST = PackErrorCode.INVALID_REQUEST

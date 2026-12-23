@@ -40,6 +40,24 @@ import kotlinx.serialization.json.put
 import java.util.Locale
 
 /**
+ * SDK-backed [McpToolHost] used by the unified tool registry. Kept in this
+ * file so the bridge and registry share the exact same add/remove entry.
+ */
+internal class SdkServerToolHost(
+    private val server: Server,
+) : McpToolHost {
+
+    override fun addTool(
+        tool: Tool,
+        handler: suspend ClientConnection.(CallToolRequest) -> CallToolResult,
+    ) {
+        server.addTool(tool, handler)
+    }
+
+    override fun removeTool(name: String): Boolean = server.removeTool(name)
+}
+
+/**
  * Projects the registry's pack tool declarations onto one live MCP [Server].
  *
  * The server is shared by every MCP session. With `tools.listChanged = true`
@@ -49,12 +67,17 @@ import java.util.Locale
  * captures the [PackRegistration] it was registered for and the manager
  * re-checks that exact `PackRef`/epoch atomically before enqueueing, so a stale
  * closure cannot dispatch to a newer revision.
+ *
+ * Registration goes through [McpToolRegistry] so name ownership is checked in
+ * one place: pack tools can never remove or overwrite host tools, and pack
+ * tools stay LEGACY (isWrite grant check + entry-aware invocation unchanged).
  */
 internal class PackMcpBridge(
     private val server: Server,
     private val managerProvider: () -> PackManager,
     private val permissions: PackToolPermissionStore,
     private val reservedNames: Set<String> = HostMcpToolNames.RESERVED,
+    registry: McpToolRegistry? = null,
 ) : PackRegistrationSink, AutoCloseable {
 
     private data class DesiredTool(
@@ -70,6 +93,10 @@ internal class PackMcpBridge(
     )
 
     private val lock = Any()
+    private val registry: McpToolRegistry = registry ?: McpToolRegistry(
+        host = SdkServerToolHost(server),
+        reservedNames = reservedNames,
+    )
     private val reservedLower: Set<String> =
         reservedNames.map { it.lowercase(Locale.ROOT) }.toHashSet()
     private val installed = LinkedHashMap<String, InstalledTool>()
@@ -104,7 +131,8 @@ internal class PackMcpBridge(
                         val packKey = registration.ref.id.value
                         when {
                             HostMcpToolNames.isReserved(spec.name) ||
-                            spec.name.lowercase(Locale.ROOT) in reservedLower -> {
+                            spec.name.lowercase(Locale.ROOT) in reservedLower ||
+                            registry.isHostOwned(spec.name) -> {
                                 nextWarnings.add(
                                     packKey,
                                     PackDiagnostic(
@@ -115,7 +143,7 @@ internal class PackMcpBridge(
                                 )
                             }
 
-                            spec.name in desired -> {
+                            desired.keys.any { it.equals(spec.name, ignoreCase = true) } -> {
                                 nextWarnings.add(
                                     packKey,
                                     PackDiagnostic(
@@ -161,7 +189,7 @@ internal class PackMcpBridge(
                     next.spec != current.spec ||
                     next.schema != current.schema
             }
-            toRemove.keys.forEach { name ->
+            toRemove.keys.toList().forEach { name ->
                 removeInstalledLocked(name)
             }
 
@@ -212,6 +240,7 @@ internal class PackMcpBridge(
             installed.entries
                 .filter { it.value.registration.ref.id == id }
                 .map { it.key }
+                .toList()
                 .forEach(::removeInstalledLocked)
             warnings.remove(id.value)
         }
@@ -329,72 +358,70 @@ internal class PackMcpBridge(
         nextWarnings: MutableMap<String, MutableList<PackDiagnostic>>,
     ) {
         val packKey = desired.registration.ref.id.value
-        val tool = Tool(
-            name = name,
-            description = describe(desired),
-            inputSchema = desired.schema,
-            title = name,
-            annotations = ToolAnnotations(
-                readOnlyHint = !desired.spec.isWrite,
-                destructiveHint = desired.spec.isWrite,
-                idempotentHint = !desired.spec.isWrite,
-                openWorldHint = true,
-            ),
-            meta = buildJsonObject {
-                put("io.legado.pack/id", packKey)
-                put("io.legado.pack/revision", desired.registration.ref.revision.value)
-                put("io.legado.pack/epoch", desired.registration.ref.epoch)
-                put("io.legado.pack/tool", name)
-                put("io.legado.pack/declaredWrite", desired.spec.isWrite)
-            },
-        )
-        val handler: suspend ClientConnection.(CallToolRequest) -> CallToolResult = {
-            handleTool(desired.registration, desired.spec, it)
-        }
-        try {
-            server.addTool(tool, handler)
-            installed[name] = InstalledTool(
-                registration = desired.registration,
-                spec = desired.spec,
-                schema = desired.schema,
-            )
-        } catch (first: Exception) {
-            // A stale same-name entry can exist after a partially failed
-            // update. Remove only that pack-owned name and retry once.
-            server.removeTool(name)
-            try {
-                server.addTool(tool, handler)
+        val descriptor = descriptorFor(desired)
+        when (val outcome = registry.installPackTool(descriptor)) {
+            McpPackInstallResult.Installed -> {
                 installed[name] = InstalledTool(
                     registration = desired.registration,
                     spec = desired.spec,
                     schema = desired.schema,
                 )
-            } catch (second: Exception) {
-                try {
-                    server.removeTool(name)
-                } catch (_: Exception) {
-                    // Best effort; the server may be shutting down.
-                }
-                nextWarnings.add(
-                    packKey,
-                    PackDiagnostic(
-                        code = PackErrorCode.INTERNAL,
-                        message = "failed to register MCP tool '$name': " +
-                            (second.localizedMessage ?: first.localizedMessage ?: "unknown error"),
-                        path = "pack.$packKey.mcpTools.$name",
-                    ),
-                )
             }
+
+            is McpPackInstallResult.Rejected -> nextWarnings.add(
+                packKey,
+                PackDiagnostic(
+                    code = PackErrorCode.TOOL_CONFLICT,
+                    message = outcome.message,
+                    path = "pack.$packKey.mcpTools.$name",
+                ),
+            )
+
+            is McpPackInstallResult.Failed -> nextWarnings.add(
+                packKey,
+                PackDiagnostic(
+                    code = PackErrorCode.INTERNAL,
+                    message = "failed to register MCP tool '$name': ${outcome.message}",
+                    path = "pack.$packKey.mcpTools.$name",
+                ),
+            )
         }
     }
 
+    private fun descriptorFor(desired: DesiredTool): McpToolDescriptor {
+        val registration = desired.registration
+        val spec = desired.spec
+        val name = spec.name
+        return McpToolDescriptor(
+            name = name,
+            description = describe(desired),
+            inputSchema = desired.schema,
+            toolAnnotations = ToolAnnotations(
+                readOnlyHint = !spec.isWrite,
+                destructiveHint = spec.isWrite,
+                idempotentHint = !spec.isWrite,
+                openWorldHint = true,
+            ),
+            owner = McpToolOwner.PACK,
+            policy = McpLayerPolicy.LEGACY,
+            packRef = registration.ref,
+            title = name,
+            meta = buildJsonObject {
+                put("io.legado.pack/id", registration.ref.id.value)
+                put("io.legado.pack/revision", registration.ref.revision.value)
+                put("io.legado.pack/epoch", registration.ref.epoch)
+                put("io.legado.pack/tool", name)
+                put("io.legado.pack/declaredWrite", spec.isWrite)
+            },
+            handler = { request ->
+                handleTool(desired.registration, desired.spec, request)
+            },
+        )
+    }
+
     private fun removeInstalledLocked(name: String) {
-        installed.remove(name)
-        try {
-            server.removeTool(name)
-        } catch (_: Exception) {
-            // The server may already be closed during process shutdown.
-        }
+        val current = installed.remove(name) ?: return
+        registry.removePackTool(name, current.registration.ref.id)
     }
 
     private fun describe(desired: DesiredTool): String {

@@ -23,8 +23,15 @@ class UpdateDialogLifecycleTest {
         for (path in listOf("ui/about/AboutFragment.kt", "ui/main/my/MyFragment.kt")) {
             val caller = projectFile("src/main/java/io/legado/app/$path").readText()
             assertTrue(caller.contains("\"check_update\" -> checkAppUpdate()"))
-            assertTrue(caller.contains("\"check_beta_update\" -> checkAppUpdate(beta = true)"))
+            assertFalse(caller.contains("\"check_beta_update\""))
+            assertFalse(caller.contains("checkAppUpdate(beta"))
         }
+        val aboutXml = projectFile("src/main/res/xml/about.xml").readText()
+        val prefMainXml = projectFile("src/main/res/xml/pref_main.xml").readText()
+        assertTrue(aboutXml.contains("android:key=\"check_update\""))
+        assertTrue(prefMainXml.contains("android:key=\"check_update\""))
+        assertFalse(aboutXml.contains("check_beta_update"))
+        assertFalse(prefMainXml.contains("check_beta_update"))
     }
 
     @Test
@@ -50,11 +57,13 @@ class UpdateDialogLifecycleTest {
         assertTrue(source.contains("setLayout(0.9f, 0.8f)"))
         assertTrue(source.contains("binding.btnBetaUpdate.setText(R.string.beta_update_now)"))
         assertTrue(source.contains("startDownload(arguments?.getString(\"url\"))"))
-        assertFalse(
-            source.substringAfter("binding.btnBetaUpdate.setOnClickListener")
-                .substringBefore("if (!isBetaUpdate)")
-                .contains("openUrl")
-        )
+        val clickHandler = source.substringAfter("binding.btnBetaUpdate.setOnClickListener")
+            .substringBefore("binding.toolBar.inflateMenu")
+        assertTrue(clickHandler.contains("startDownload(arguments?.getString(\"url\"))"))
+        assertFalse(clickHandler.contains("openUrl"))
+        // The reachable beta update branch has been removed; only the stable
+        // download/install presentation remains.
+        assertFalse(source.contains("isBetaUpdate"))
     }
 
     @Test
@@ -111,7 +120,8 @@ class UpdateDialogLifecycleTest {
         val shared = projectFile(
             "src/main/java/io/legado/app/ui/about/CheckAppUpdate.kt"
         ).readText()
-        assertTrue(shared.contains("AppUpdate.checkBeta(lifecycleScope)"))
+        assertFalse(shared.contains("AppUpdate.checkBeta"))
+        assertFalse(shared.contains("checkAppUpdate(beta"))
         assertTrue(shared.contains("AppUpdate.gitHubUpdate.check(lifecycleScope)"))
         assertTrue(shared.contains("appCtx.toastOnUi(it.localizedMessage)"))
         assertFalse(shared.contains("getString(R.string.check_update)"))

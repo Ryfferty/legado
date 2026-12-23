@@ -109,6 +109,7 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
     private val mainItemIndexByKey = LinkedHashMap<String, Int>()
     private val detailItems = ArrayList<ReviewDetailItem>()
     private val expandedReplyParentKeys = HashSet<String>()
+    private val expandedContentKeys = HashSet<String>()
     private val replyLoadingParentKeys = HashSet<String>()
     private val replyExhaustedParentKeys = HashSet<String>()
     private val replyPageByParentKey = HashMap<String, Int>()
@@ -422,6 +423,44 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
         }
     }
 
+    /** 评论内容展开/收起的稳定键（按条目身份或内容字段构造，重建列表后仍可匹配）。 */
+    private fun contentExpandKey(item: ReviewUiItem): String {
+        val id = item.id?.trim().orEmpty()
+        if (id.isNotEmpty()) {
+            return (if (item.isReply) "r|" else "m|") + id
+        }
+        return buildString {
+            append(if (item.isReply) "r" else "m")
+            append("|parent:")
+            append(item.parentKey.orEmpty())
+            append("|name:")
+            append(item.name.orEmpty())
+            append("|replyTo:")
+            append(item.replyToName.orEmpty())
+            append("|content:")
+            append(item.content.orEmpty())
+            append("|time:")
+            append(item.time.orEmpty())
+        }
+    }
+
+    /** 切换单条评论内容的展开/收起状态并局部重绑该行（不重载数据、不重解析原始串）。 */
+    private fun toggleContentExpand(item: ReviewUiItem) {
+        val key = contentExpandKey(item)
+        if (!expandedContentKeys.add(key)) {
+            expandedContentKeys.remove(key)
+        }
+        if (view == null) return
+        binding.recyclerView.post {
+            if (view == null) return@post
+            adapter.getItems().forEachIndexed { index, uiItem ->
+                if (uiItem.itemType == TYPE_NORMAL && contentExpandKey(uiItem) == key) {
+                    adapter.updateItem(index, PAYLOAD_CONTENT_EXPAND)
+                }
+            }
+        }
+    }
+
     private fun loadDetailPage(paragraphNum: Int, page: Int, append: Boolean) {
         if (isLoading) return
         if (!append) {
@@ -434,6 +473,7 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
             mainItemIndexByKey.clear()
             detailItems.clear()
             expandedReplyParentKeys.clear()
+            expandedContentKeys.clear()
             replyLoadingParentKeys.clear()
             replyExhaustedParentKeys.clear()
             replyPageByParentKey.clear()
@@ -876,6 +916,7 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
         const val TYPE_NORMAL = 0
         const val TYPE_MORE = 1
         const val PAYLOAD_AUDIO_STATE = "review_audio_state"
+        const val PAYLOAD_CONTENT_EXPAND = "review_content_expand"
         private var lastHeightRatio = DEFAULT_HEIGHT_RATIO
     }
 
@@ -975,16 +1016,38 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
             binding.tvContent.movementMethod = null
             val richContent = item.contentFormat == ReviewRichText.FORMAT_HTML &&
                     !item.content.isNullOrBlank()
+            val contentExpanded = expandedContentKeys.contains(contentExpandKey(item))
+            val onToggleContentExpand: () -> Unit = { toggleContentExpand(item) }
+            var plainContentInteractive = false
             if (item.isReply) {
                 val content = item.content.orEmpty().trim()
                 val replyToName = item.replyToName.orEmpty().trim()
-                binding.tvContent.text = when {
+                val contentText: CharSequence = when {
                     richContent -> ReviewRichTextSpan.buildReplyContent(
                         content,
                         replyToName,
+                        secondaryColor,
+                        contentExpanded,
+                        onToggleContentExpand,
                         secondaryColor
                     )
-                    content.isEmpty() || replyToName.isEmpty() -> content
+                    content.isEmpty() || replyToName.isEmpty() -> {
+                        val display = ReviewRichText.displayText(content, contentExpanded)
+                        plainContentInteractive = display.expandable
+                        if (!display.truncated && !display.expandable) {
+                            content
+                        } else {
+                            SpannableStringBuilder().apply {
+                                append(display.text)
+                                ReviewRichTextSpan.appendDisplayMarkers(
+                                    this,
+                                    display,
+                                    secondaryColor,
+                                    onToggleContentExpand
+                                )
+                            }
+                        }
+                    }
                     else -> SpannableStringBuilder().apply {
                         val prefix = "回复 $replyToName："
                         append(prefix)
@@ -994,17 +1057,46 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
                             prefix.length,
                             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
                         )
-                        append(content)
+                        val display = ReviewRichText.displayText(content, contentExpanded)
+                        plainContentInteractive = display.expandable
+                        append(display.text)
+                        ReviewRichTextSpan.appendDisplayMarkers(
+                            this,
+                            display,
+                            secondaryColor,
+                            onToggleContentExpand
+                        )
                     }
                 }
+                binding.tvContent.text = contentText
             } else {
-                binding.tvContent.text = if (richContent) {
-                    ReviewRichTextSpan.buildContent(item.content.orEmpty())
+                val rawContent = item.content.orEmpty()
+                if (richContent) {
+                    binding.tvContent.text = ReviewRichTextSpan.buildContent(
+                        rawContent,
+                        contentExpanded,
+                        onToggleContentExpand,
+                        secondaryColor
+                    )
                 } else {
-                    item.content.orEmpty()
+                    val display = ReviewRichText.displayText(rawContent, contentExpanded)
+                    plainContentInteractive = display.expandable
+                    binding.tvContent.text = if (!display.truncated && !display.expandable) {
+                        rawContent
+                    } else {
+                        SpannableStringBuilder().apply {
+                            append(display.text)
+                            ReviewRichTextSpan.appendDisplayMarkers(
+                                this,
+                                display,
+                                secondaryColor,
+                                onToggleContentExpand
+                            )
+                        }
+                    }
                 }
             }
-            if (richContent) {
+            if (richContent || plainContentInteractive) {
                 binding.tvContent.movementMethod = LinkMovementMethod.getInstance()
             }
             val hasText = binding.tvContent.text?.isNotBlank() == true

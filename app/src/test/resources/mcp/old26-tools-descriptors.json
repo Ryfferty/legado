@@ -1,0 +1,604 @@
+[
+ {
+  "name": "save_source",
+  "inputSchema": {
+   "properties": {
+    "source": {
+     "type": "string",
+     "description": "JS 脚本原文或 BookSource JSON 对象"
+    },
+    "format": {
+     "type": "string",
+     "description": "js|json；缺省时自动识别"
+    }
+   },
+   "required": [
+    "source"
+   ],
+   "type": "object"
+  },
+  "description": "保存单个书源。纯 JavaScript 单文件源传脚本原文；声明式源传 BookSource JSON 对象。同 bookSourceUrl 重复保存时保留启用、排序和权重；传入分组为空时保留已有分组。",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "debug_source",
+  "inputSchema": {
+   "properties": {
+    "url": {
+     "type": "string",
+     "description": "书源 bookSourceUrl"
+    },
+    "key": {
+     "type": "string",
+     "description": "调试关键词或入口 URL"
+    },
+    "timeoutSec": {
+     "type": "integer",
+     "description": "超时秒数，默认 120，范围 10..600"
+    }
+   },
+   "required": [
+    "url",
+    "key"
+   ],
+   "type": "object"
+  },
+  "description": "运行应用内书源调试并返回逐步日志。key 可为关键词、绝对 URL、::URL、++URL 或 --URL。不同 MCP 会话可并发调试，包括同一书源（完成与失败信号只送达各自的会话）；同一会话内与 eval_js/check_source 共用通道。调试超时返回 TIMEOUT，并保留已收到的部分日志。",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "list_sources",
+  "inputSchema": {
+   "properties": {
+    "search": {
+     "type": "string",
+     "description": "名称或 URL 子串，大小写不敏感"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "description": "列出书源摘要，可按名称或 URL 子串过滤。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "get_source",
+  "inputSchema": {
+   "properties": {
+    "url": {
+     "type": "string",
+     "description": "书源 bookSourceUrl"
+    }
+   },
+   "required": [
+    "url"
+   ],
+   "type": "object"
+  },
+  "description": "按 bookSourceUrl 读取书源 JSON，超长内容最多返回 200000 字符。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "delete_sources",
+  "inputSchema": {
+   "properties": {
+    "urls": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "bookSourceUrl 列表"
+    }
+   },
+   "required": [
+    "urls"
+   ],
+   "type": "object"
+  },
+  "description": "按 bookSourceUrl 删除一个或多个书源。",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "get_http_logs",
+  "inputSchema": {
+   "properties": {
+    "limit": {
+     "type": "integer",
+     "description": "条数，默认 50"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "description": "读取最新的已脱敏 HTTP 请求日志摘要；内存最多保留 50 条。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "get_http_log",
+  "inputSchema": {
+   "properties": {
+    "id": {
+     "type": "integer",
+     "description": "get_http_logs 返回的记录 id"
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "type": "object"
+  },
+  "description": "按 id 读取单条已脱敏 HTTP 请求详情；请求和响应正文记录上限各为 8 KiB。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "set_http_log_recording",
+  "inputSchema": {
+   "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "true 开启，false 关闭"
+    }
+   },
+   "required": [
+    "enabled"
+   ],
+   "type": "object"
+  },
+  "description": "开启或关闭应用内 HTTP 日志记录；设置会持久化，切换不会清空已有记录。",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "get_cookies",
+  "inputSchema": {
+   "properties": {
+    "url": {
+     "type": "string",
+     "description": "URL 或域名"
+    }
+   },
+   "required": [
+    "url"
+   ],
+   "type": "object"
+  },
+  "description": "非破坏性读取指定 URL 所属二级域名的 Cookie，返回持久层与会话层合并结果。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "set_cookie",
+  "inputSchema": {
+   "properties": {
+    "url": {
+     "type": "string",
+     "description": "URL 或域名"
+    },
+    "cookie": {
+     "type": "string",
+     "description": "分号分隔的 Cookie 键值对"
+    }
+   },
+   "required": [
+    "url",
+    "cookie"
+   ],
+   "type": "object"
+  },
+  "description": "合并写入指定 URL 所属二级域名的持久层 Cookie，不删除其他持久键；同名会话 Cookie 在当前会话中仍优先。",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "clear_cookies",
+  "inputSchema": {
+   "properties": {
+    "url": {
+     "type": "string",
+     "description": "URL 或域名"
+    }
+   },
+   "required": [
+    "url"
+   ],
+   "type": "object"
+  },
+  "description": "清除指定 URL 所属二级域名的持久、会话和 WebView Cookie。",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "eval_js",
+  "inputSchema": {
+   "properties": {
+    "js": {
+     "type": "string",
+     "description": "要执行的 JavaScript 脚本"
+    },
+    "url": {
+     "type": "string",
+     "description": "可选的书源 bookSourceUrl"
+    },
+    "timeoutSec": {
+     "type": "integer",
+     "description": "超时秒数，默认 60，范围 5..600"
+    }
+   },
+   "required": [
+    "js"
+   ],
+   "type": "object"
+  },
+  "description": "在应用内书源 JavaScript 环境执行脚本，返回求值结果和 java.log 输出。可按 bookSourceUrl 绑定已保存书源的运行时身份，但不自动执行其 mainJs；不传时使用空白书源。在同一 MCP 会话内与书源调试共用通道。",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "check_source",
+  "inputSchema": {
+   "properties": {
+    "urls": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "要校验的 bookSourceUrl 列表，单批最多 50 个"
+    }
+   },
+   "required": [
+    "urls"
+   ],
+   "type": "object"
+  },
+  "description": "按应用当前校验配置批量校验书源，独立保存本地检验状态、错误详情和响应时间，不修改书源分组或备注。单批最多 50 个；应用校验服务同一时刻只运行一批校验，可与 MCP 会话的书源调试并存，客户端取消请求不会中止应用内校验。",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true
+  }
+ },
+ {
+  "name": "get_bookshelf",
+  "inputSchema": {
+   "properties": {
+    "search": {
+     "type": "string",
+     "description": "书名或作者子串，大小写不敏感"
+    },
+    "limit": {
+     "type": "integer",
+     "description": "返回条数，默认 50，范围 1..200"
+    },
+    "offset": {
+     "type": "integer",
+     "description": "跳过条数，默认 0"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "description": "只读列出本地书架上的书籍（不含临时书），可按书名或作者子串过滤并分页。不联网、不打开书籍、不修改书架或阅读进度。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "get_reading_progress",
+  "inputSchema": {
+   "properties": {
+    "url": {
+     "type": "string",
+     "description": "可选的书本 bookUrl"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "description": "只读返回书籍已持久化的阅读进度和本机累计阅读时长。省略 url 时取书架中最近阅读的书；不打开书籍、不写回进度。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "search_books",
+  "inputSchema": {
+   "properties": {
+    "key": {
+     "type": "string",
+     "description": "关键词；书架模式匹配书名/作者，章节模式匹配章节标题"
+    },
+    "url": {
+     "type": "string",
+     "description": "可选的书本 bookUrl；提供时检索章节目录"
+    },
+    "limit": {
+     "type": "integer",
+     "description": "返回条数，默认 50，范围 1..200"
+    }
+   },
+   "required": [
+    "key"
+   ],
+   "type": "object"
+  },
+  "description": "只读检索本地数据：省略 url 时在书架中按书名或作者匹配；传入 url 时在该书已缓存的章节目录中按标题匹配。不访问在线书源、不写搜索缓存。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "get_book_content",
+  "inputSchema": {
+   "properties": {
+    "url": {
+     "type": "string",
+     "description": "书本 bookUrl"
+    },
+    "index": {
+     "type": "integer",
+     "description": "章节序号；与 title 至少提供一个，同时提供时以 index 为准"
+    },
+    "title": {
+     "type": "string",
+     "description": "章节标题，需与目录中的标题完全一致"
+    }
+   },
+   "required": [
+    "url"
+   ],
+   "type": "object"
+  },
+  "description": "只读返回已持久化的章节缓存正文；缓存未命中时明确报错，不联网抓取。只读取缓存文件本身，不修复 EPUB 缓存、不物化本地书章节、不触发远端恢复下载；不修改书架、进度或书源。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "pack_list",
+  "inputSchema": {
+   "type": "object"
+  },
+  "description": "列出已安装扩展包、启用状态、声明的工具/路由/自检和写入授权状态。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "pack_info",
+  "inputSchema": {
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "扩展包 id"
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "type": "object"
+  },
+  "description": "读取单个扩展包的 manifest 元数据、工具、路由、自检和 MCP 注册告警；不执行包代码。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "pack_selftest",
+  "inputSchema": {
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "扩展包 id"
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "type": "object"
+  },
+  "description": "执行扩展包声明的自检并返回完整报告；报告会绑定 runId，可在之后单独查询。",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "pack_selftest_report",
+  "inputSchema": {
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "扩展包 id"
+    },
+    "runId": {
+     "type": "string",
+     "description": "可选的自检 runId"
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "type": "object"
+  },
+  "description": "只读查询已产生的自检报告，不执行包代码；runId 省略时返回该包最新报告。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "pack_tool_permissions",
+  "inputSchema": {
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "扩展包 id"
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "type": "object"
+  },
+  "description": "列出扩展包声明的工具及当前宿主写入授权状态；不修改状态、不执行包代码。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "pack_set_write_tool",
+  "inputSchema": {
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "扩展包 id"
+    },
+    "tool": {
+     "type": "string",
+     "description": "工具名"
+    },
+    "enabled": {
+     "type": "boolean",
+     "description": "true 授权写入，false 撤销授权"
+    }
+   },
+   "required": [
+    "id",
+    "tool",
+    "enabled"
+   ],
+   "type": "object"
+  },
+  "description": "显式启用或关闭扩展包声明的写入工具；只有 manifest 标记 isWrite 的工具可被授权。",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "pack_set_enabled",
+  "inputSchema": {
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "扩展包 id"
+    },
+    "enabled": {
+     "type": "boolean",
+     "description": "true 启用，false 禁用"
+    }
+   },
+   "required": [
+    "id",
+    "enabled"
+   ],
+   "type": "object"
+  },
+  "description": "启用或禁用扩展包。禁用会立即撤销 MCP 工具注册；已登记的回调仍带 epoch 校验。",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "pack_uninstall",
+  "inputSchema": {
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "扩展包 id"
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "type": "object"
+  },
+  "description": "卸载扩展包并撤销注册，返回残留文件和需重启状态；该操作删除包目录。",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "pack_metrics",
+  "inputSchema": {
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "扩展包 id"
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "type": "object"
+  },
+  "description": "只读查询扩展包的进程内计量快照（计数、KV 已提交字节、worker/缓存状态）；不执行包代码、不触发加载或自检。",
+  "annotations": {
+   "readOnlyHint": true,
+   "openWorldHint": false
+  }
+ }
+]

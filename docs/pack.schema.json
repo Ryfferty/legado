@@ -1,0 +1,659 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://legado.local/pack.schema.json",
+  "title": "Legado 扩展包 pack.json manifest（schemaVersion 1）",
+  "description": "JSON manifest（ZIP 包根目录 pack.json）的编辑器 schema，与 modules/pack/.../PackManifestParser.kt 及 docs/pack-spec.md 对齐。顶层与嵌套对象均不允许未知字段（additionalProperties=false）。单文件 JS 包的 // ==Pack== 头语法由 PackManifestParser.parseUserScript 单独解析，不在本 schema 表达；书源侧字段 requiredPacks 属于 BookSource，不是 manifest 顶层字段（parser TOP_LEVEL_FIELDS 不含它）。跨字段约束（组件/命令/工具/路由/自检/引擎/hook/任务/UI 引用、id 唯一性、重复 JSON 键、packLib 版本门与 MCP 工具保留名）在导入时由 PackManifestParser 进一步校验。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "name",
+    "version",
+    "versionCode",
+    "packLib",
+    "components",
+    "commands"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "manifest 结构版本。当前唯一受支持值为 1；更高值在宿主报 MANIFEST_SCHEMA_UNSUPPORTED。"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$",
+      "not": {
+        "enum": [
+          "con", "prn", "aux", "nul",
+          "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+          "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"
+        ]
+      },
+      "description": "扩展包 id，同时用作 files/packs/ 下的目录名；2–64 字符，小写 DNS 风格，禁止 Windows 保留名。"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "\\S",
+      "description": "显示名称，非空白，≤128 字符。"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$",
+      "description": "包版本字符串（如 1.0.0）；与 versionCode 独立。"
+    },
+    "versionCode": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "单调递增的整数版本号，用于覆盖升级。"
+    },
+    "packLib": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^(\\*|(?:[<>]=?|=)(?:0|[1-9][0-9]{0,8})\\.(?:0|[1-9][0-9]{0,8})\\.(?:0|[1-9][0-9]{0,8})(?: (?:[<>]=?|=)(?:0|[1-9][0-9]{0,8})\\.(?:0|[1-9][0-9]{0,8})\\.(?:0|[1-9][0-9]{0,8}))*)$",
+      "description": "框架版本门：* 或空格分隔的比较子（>=1.0.0、<2.0.0 等，全部 AND）；不支持 ^、~、||。当前框架 PackLibVersion.CURRENT=1.0.0，推荐 \">=1.0.0 <2.0.0\"。"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 1024,
+      "description": "可选描述，可为空串，≤1024 字符。"
+    },
+    "author": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "可选作者，可为空串，≤128 字符。"
+    },
+    "capabilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "KV",
+          "HTTP",
+          "CRYPTO",
+          "LOG",
+          "MCP_TOOLS",
+          "API_ROUTES",
+          "SOURCE_COMMANDS",
+          "SELF_TEST",
+          "TTS",
+          "UI",
+          "CONTENT_HOOK",
+          "SCHEDULER"
+        ]
+      },
+      "description": "可选能力声明（PackCapability）。使用对应功能必须先声明能力，否则导入红牌；重复项报错。"
+    },
+    "network": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["none", "patterns", "open"],
+          "description": "none（缺省，禁用一切网络）、patterns（域名白名单）或 open（任意主机，导入须显式确认）。"
+        },
+        "patterns": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/domainPattern"
+          },
+          "description": "mode=patterns 必填；非空域名模式列表，不允许重复。"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "仅 mode=open 允许；说明开放网络原因（≤512 字符，可为空串）。"
+        },
+        "tlsPolicy": {
+          "$ref": "#/$defs/tlsPolicy",
+          "description": "可选网络预设档位（F3-03）：严格小写且大小写敏感的 modern|compatible|restricted。缺失＝不设档位＝现行为零变化；与 none/patterns/open 任意模式均可共现（none 下允许声明但无效果）。不进入权限哈希，不开放任意 cipher 或自定义 ConnectionSpec。"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "mode": { "const": "none" } },
+            "required": ["mode"]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                { "required": ["patterns"] },
+                { "required": ["reason"] }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "mode": { "const": "patterns" } },
+            "required": ["mode"]
+          },
+          "then": {
+            "required": ["patterns"],
+            "not": { "required": ["reason"] }
+          }
+        },
+        {
+          "if": {
+            "properties": { "mode": { "const": "open" } },
+            "required": ["mode"]
+          },
+          "then": {
+            "not": { "required": ["patterns"] }
+          }
+        }
+      ],
+      "description": "网络策略：缺省即 none。重定向逐跳重新校验，并拒绝 HTTPS→HTTP 降级。"
+    },
+    "components": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/component"
+      },
+      "description": "非空组件数组；id 包内唯一。声明组件不等于可执行，首次调用才懒加载。"
+    },
+    "commands": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/command"
+      },
+      "description": "非空命令数组；name 包内唯一，component 必须引用已声明组件 id。"
+    },
+    "mcpTools": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/mcpTool"
+      },
+      "description": "可选 MCP 工具声明（需能力 MCP_TOOLS）；name 包内唯一且不得命中宿主保留名（大小写不敏感）；需能力 MCP_TOOLS。"
+    },
+    "apiRoutes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/apiRoute"
+      },
+      "description": "可选声明式 Web 路由（需能力 API_ROUTES）；name 包内唯一；write:true 必须 POST。"
+    },
+    "selfTests": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/selfTest"
+      },
+      "description": "可选自检声明（需能力 SELF_TEST）；name 包内唯一。"
+    },
+    "ttsEngines": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ttsEngine"
+      },
+      "description": "可选朗读引擎声明（需能力 TTS）；name 包内唯一。"
+    },
+    "ui": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "buttons": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/uiButton" }
+        },
+        "icons": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/uiIcon" }
+        },
+        "bars": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/uiBar" }
+        },
+        "pages": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/uiPage" }
+        }
+      },
+      "description": "可选声明式 UI 挂载（任一数组非空需能力 UI）；每类 ≤16 项，id 在整个 ui 段跨类唯一；页面 command 与 path 必须且只能声明其一。"
+    },
+    "hooks": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "$ref": "#/$defs/commandBinding"
+      },
+      "description": "可选内容 hook 声明（非空需能力 CONTENT_HOOK）；每包最多 8 个，name 包内唯一。"
+    },
+    "tasks": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "$ref": "#/$defs/task"
+      },
+      "description": "可选定时任务声明（非空需能力 SCHEDULER）；每包最多 8 个，name 包内唯一。"
+    },
+    "deviceProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "packageName": { "$ref": "#/$defs/deviceProfileValue" },
+        "filesDir": { "$ref": "#/$defs/deviceProfileValue" },
+        "dataDir": { "$ref": "#/$defs/deviceProfileValue" },
+        "properties": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ro.product.model": { "$ref": "#/$defs/deviceProfileValue" },
+            "ro.product.manufacturer": { "$ref": "#/$defs/deviceProfileValue" },
+            "ro.product.brand": { "$ref": "#/$defs/deviceProfileValue" },
+            "ro.build.version.release": { "$ref": "#/$defs/deviceProfileValue" },
+            "ro.build.version.sdk": { "$ref": "#/$defs/deviceProfileValue" }
+          },
+          "description": "闭合白名单属性键；值非空白、≤256 字符、无控制字符。"
+        }
+      },
+      "description": "可选设备档案覆盖（无需能力）；段存在才挂载，空对象合法，未知字段/属性键报 MANIFEST_INVALID；单文件 JS 包头不支持。"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["mcpTools"],
+        "properties": { "mcpTools": { "type": "array", "minItems": 1 } }
+      },
+      "then": {
+        "required": ["capabilities"],
+        "properties": {
+          "capabilities": { "contains": { "const": "MCP_TOOLS" } }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["apiRoutes"],
+        "properties": { "apiRoutes": { "type": "array", "minItems": 1 } }
+      },
+      "then": {
+        "required": ["capabilities"],
+        "properties": {
+          "capabilities": { "contains": { "const": "API_ROUTES" } }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["selfTests"],
+        "properties": { "selfTests": { "type": "array", "minItems": 1 } }
+      },
+      "then": {
+        "required": ["capabilities"],
+        "properties": {
+          "capabilities": { "contains": { "const": "SELF_TEST" } }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["ttsEngines"],
+        "properties": { "ttsEngines": { "type": "array", "minItems": 1 } }
+      },
+      "then": {
+        "required": ["capabilities"],
+        "properties": {
+          "capabilities": { "contains": { "const": "TTS" } }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["hooks"],
+        "properties": { "hooks": { "type": "array", "minItems": 1 } }
+      },
+      "then": {
+        "required": ["capabilities"],
+        "properties": {
+          "capabilities": { "contains": { "const": "CONTENT_HOOK" } }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["tasks"],
+        "properties": { "tasks": { "type": "array", "minItems": 1 } }
+      },
+      "then": {
+        "required": ["capabilities"],
+        "properties": {
+          "capabilities": { "contains": { "const": "SCHEDULER" } }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["ui"],
+        "properties": {
+          "ui": {
+            "type": "object",
+            "anyOf": [
+              { "required": ["buttons"], "properties": { "buttons": { "minItems": 1 } } },
+              { "required": ["icons"], "properties": { "icons": { "minItems": 1 } } },
+              { "required": ["bars"], "properties": { "bars": { "minItems": 1 } } },
+              { "required": ["pages"], "properties": { "pages": { "minItems": 1 } } }
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": ["capabilities"],
+        "properties": {
+          "capabilities": { "contains": { "const": "UI" } }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commands": {
+            "type": "array",
+            "contains": {
+              "type": "object",
+              "required": ["source"],
+              "properties": { "source": { "const": true } }
+            }
+          }
+        },
+        "required": ["commands"]
+      },
+      "then": {
+        "required": ["capabilities"],
+        "properties": {
+          "capabilities": { "contains": { "const": "SOURCE_COMMANDS" } }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "componentId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z](?:[a-z0-9_-]{0,62}[a-z0-9])?$",
+      "description": "组件/命令/Ui id：小写字母开头，[a-z0-9_-]，≤64 字符，不以 _ 或 - 结尾。"
+    },
+    "commandName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z](?:[a-z0-9_-]{0,62}[a-z0-9])?$",
+      "description": "命令/路由/自检/引擎/hook/任务/UI 命令名：小写字母开头，[a-z0-9_-]，≤64 字符，不以 _ 或 - 结尾。"
+    },
+    "toolName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?$",
+      "description": "MCP 裸工具名：字母或数字开头，[A-Za-z0-9_-]，≤64 字符，不以 _ 或 - 结尾。"
+    },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?(?:/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?)*$",
+      "description": "包内相对路径：/ 分隔，每段 [A-Za-z0-9][A-Za-z0-9._-]{0,127}，不以 . 或空格结尾，总长 ≤512；拒绝绝对路径、反斜杠、空段、./..、盘符与控制字符。"
+    },
+    "domainPattern": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^(\\*\\.)?[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$",
+      "description": "域名模式：精确主机名或 *.example.com（仅子域，不匹配 example.com，通配后至少两标签；解析器拒绝裸 *.com、端口、scheme、路径与 IPv6 字面量）。"
+    },
+    "tlsPolicy": {
+      "type": "string",
+      "enum": ["modern", "compatible", "restricted"],
+      "description": "F3-03 网络 TLS 预设档位：严格小写、大小写敏感；大写或未知值报 $.network.tlsPolicy MANIFEST_INVALID。"
+    },
+    "component": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "type", "entry"],
+          "properties": {
+            "id": { "$ref": "#/$defs/componentId" },
+            "type": { "const": "js" },
+            "entry": { "$ref": "#/$defs/relativePath", "description": "JS 入口脚本相对路径。" }
+          },
+          "description": "JS 组件（Rhino 沙箱）。"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "type", "path", "class"],
+          "properties": {
+            "id": { "$ref": "#/$defs/componentId" },
+            "type": { "const": "dex" },
+            "path": { "$ref": "#/$defs/relativePath", "description": "包内 .dex 相对路径。" },
+            "class": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^(?:[A-Za-z_$][A-Za-z0-9_$]*\\.)*[A-Za-z_$][A-Za-z0-9_$]*$",
+              "description": "入口类全名（二进制类名格式，≤512）。"
+            }
+          },
+          "description": "DEX 组件（进程内可信代码，不具备 JS 同等沙箱）。"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "type", "path", "abi"],
+          "properties": {
+            "id": { "$ref": "#/$defs/componentId" },
+            "type": { "const": "native" },
+            "path": { "$ref": "#/$defs/relativePath", "description": "包内 .so 相对路径。" },
+            "abi": {
+              "type": "string",
+              "enum": ["armeabi-v7a", "arm64-v8a", "x86", "x86_64"],
+              "description": "目标 ABI。"
+            },
+            "mode": {
+              "type": "string",
+              "enum": ["file", "memfd"],
+              "description": "可选加载模式；memfd 仅 API 30+，低版本宿主显式 NATIVE_PLATFORM 失败，不静默回退 file。"
+            },
+            "abiVersion": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1,
+              "description": "可选 native ABI 版本，缺省 1；当前唯一版本为 1。"
+            }
+          },
+          "description": "native 组件（进程内可信代码）。"
+        }
+      ]
+    },
+    "command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "component"],
+      "properties": {
+        "name": { "$ref": "#/$defs/commandName" },
+        "component": { "$ref": "#/$defs/componentId", "description": "必须引用已声明组件 id。" },
+        "description": { "type": "string", "maxLength": 512, "description": "可选说明，≤512 字符。" },
+        "source": {
+          "type": "boolean",
+          "default": false,
+          "description": "true 表示普通书源 JS 可经窄桥调用（需能力 SOURCE_COMMANDS）。"
+        }
+      }
+    },
+    "mcpTool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "command"],
+      "properties": {
+        "name": { "$ref": "#/$defs/toolName" },
+        "command": { "$ref": "#/$defs/commandName", "description": "必须引用已声明命令。" },
+        "description": { "type": "string", "maxLength": 1024, "description": "可选说明，≤1024 字符。" },
+        "inputSchema": {
+          "type": "object",
+          "description": "可选 JSON Schema 受限子集（PackToolSchema 校验）；缺省空 object schema。"
+        },
+        "write": {
+          "type": "boolean",
+          "default": false,
+          "description": "写工具标记；宿主默认拒绝执行，须显式授权。"
+        }
+      }
+    },
+    "apiRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "method", "command"],
+      "properties": {
+        "name": { "$ref": "#/$defs/commandName" },
+        "method": { "type": "string", "enum": ["GET", "POST"] },
+        "command": { "$ref": "#/$defs/commandName", "description": "必须引用已声明命令。" },
+        "write": { "type": "boolean", "default": false, "description": "true 时必须使用 POST。" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "write": { "const": true } },
+            "required": ["write"]
+          },
+          "then": {
+            "properties": { "method": { "const": "POST" } }
+          }
+        }
+      ]
+    },
+    "selfTest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "command"],
+      "properties": {
+        "name": { "$ref": "#/$defs/commandName" },
+        "command": { "$ref": "#/$defs/commandName", "description": "必须引用已声明命令。" },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60000,
+          "description": "可选超时毫秒，1..60000。"
+        }
+      }
+    },
+    "ttsEngine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "command"],
+      "properties": {
+        "name": { "$ref": "#/$defs/commandName" },
+        "command": { "$ref": "#/$defs/commandName", "description": "必须引用已声明命令。" },
+        "description": { "type": "string", "maxLength": 512, "description": "可选说明，≤512 字符。" }
+      }
+    },
+    "commandBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "command"],
+      "properties": {
+        "name": { "$ref": "#/$defs/commandName" },
+        "command": { "$ref": "#/$defs/commandName", "description": "必须引用已声明命令。" },
+        "description": { "type": "string", "maxLength": 512, "description": "可选说明，≤512 字符。" }
+      }
+    },
+    "uiButton": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "command"],
+      "properties": {
+        "id": { "$ref": "#/$defs/componentId" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" },
+        "command": { "$ref": "#/$defs/commandName", "description": "必须引用已声明命令。" }
+      }
+    },
+    "uiIcon": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "path"],
+      "properties": {
+        "id": { "$ref": "#/$defs/componentId" },
+        "path": {
+          "$ref": "#/$defs/relativePath",
+          "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?(?:/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?)*\\.[Pp][Nn][Gg]$|^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?(?:/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?)*\\.[Ww][Ee][Bb][Pp]$|^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?(?:/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?)*\\.[Jj][Pp][Gg]$",
+          "description": "包内静态图标路径，扩展名必须为 png/webp/jpg。"
+        }
+      }
+    },
+    "uiBar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "command"],
+      "properties": {
+        "id": { "$ref": "#/$defs/componentId" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" },
+        "command": { "$ref": "#/$defs/commandName", "description": "必须引用已声明命令。" }
+      }
+    },
+    "uiPage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title"],
+      "properties": {
+        "id": { "$ref": "#/$defs/componentId" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" },
+        "command": { "$ref": "#/$defs/commandName", "description": "表单页命令；与 path 二选一。" },
+        "path": { "$ref": "#/$defs/relativePath", "description": "包内 HTML 页面路径；与 command 二选一。" }
+      },
+      "oneOf": [
+        {
+          "required": ["command"],
+          "not": { "required": ["path"] }
+        },
+        {
+          "required": ["path"],
+          "not": { "required": ["command"] }
+        }
+      ]
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "command", "cron"],
+      "properties": {
+        "name": { "$ref": "#/$defs/commandName" },
+        "command": { "$ref": "#/$defs/commandName", "description": "必须引用已声明命令。" },
+        "cron": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^\\s*\\S+(?:\\s+\\S+){4}\\s*$",
+          "description": "五段 cron（分 时 日 月 周），token 仅 *、数字、区间、步长与逗号列表；语义（越界/步长 0/不存在日期）由宿主 CronSchedule 校验。"
+        },
+        "description": { "type": "string", "maxLength": 512, "description": "可选说明，≤512 字符。" }
+      }
+    },
+    "deviceProfileValue": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
+      "description": "非空白、≤256 字符、无控制字符（解析器同时拒绝纯空白串）。"
+    }
+  }
+}

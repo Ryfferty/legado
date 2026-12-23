@@ -1,0 +1,95 @@
+{
+  "schemaVersion": 1,
+  "id": "demo.full-pack",
+  "name": "Full Schema Fixture",
+  "version": "1.2.3",
+  "versionCode": 7,
+  "packLib": ">=1.0.0 <2.0.0",
+  "description": "",
+  "author": "",
+  "capabilities": [
+    "KV",
+    "HTTP",
+    "CRYPTO",
+    "LOG",
+    "MCP_TOOLS",
+    "API_ROUTES",
+    "SOURCE_COMMANDS",
+    "SELF_TEST",
+    "TTS",
+    "UI",
+    "CONTENT_HOOK",
+    "SCHEDULER"
+  ],
+  "network": {
+    "mode": "patterns",
+    "patterns": ["example.com", "*.example.org", "127.0.0.1"],
+    "tlsPolicy": "modern"
+  },
+  "components": [
+    { "id": "main", "type": "js", "entry": "main.js" },
+    { "id": "dex_main", "type": "dex", "path": "libs/main.dex", "class": "io.example.Main" },
+    { "id": "native_main", "type": "native", "path": "libs/libmain.so", "abi": "arm64-v8a", "mode": "memfd", "abiVersion": 1 }
+  ],
+  "commands": [
+    { "name": "hello", "component": "main", "description": "say hello", "source": true },
+    { "name": "save", "component": "main", "description": "write thing" }
+  ],
+  "mcpTools": [
+    {
+      "name": "demo_full_hello",
+      "command": "hello",
+      "description": "demo read tool",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "x": { "type": "string" } },
+        "required": ["x"]
+      },
+      "write": false
+    },
+    { "name": "demo_full_save", "command": "save", "write": true }
+  ],
+  "apiRoutes": [
+    { "name": "hello", "method": "GET", "command": "hello" },
+    { "name": "save", "method": "POST", "command": "save", "write": true }
+  ],
+  "selfTests": [
+    { "name": "smoke", "command": "hello", "timeoutMs": 5000 }
+  ],
+  "ttsEngines": [
+    { "name": "engine", "command": "hello", "description": "demo engine" }
+  ],
+  "ui": {
+    "buttons": [
+      { "id": "btn", "title": "Button", "command": "hello" }
+    ],
+    "icons": [
+      { "id": "icon", "path": "icons/main.png" }
+    ],
+    "bars": [
+      { "id": "bar", "title": "Bar", "command": "hello" }
+    ],
+    "pages": [
+      { "id": "form_page", "title": "Form", "command": "hello" },
+      { "id": "web_page", "title": "Web", "path": "page/help.html" }
+    ]
+  },
+  "hooks": [
+    { "name": "clean", "command": "hello", "description": "hook" }
+  ],
+  "tasks": [
+    { "name": "tick", "command": "hello", "cron": "* * * * *", "description": "task" }
+  ],
+  "deviceProfile": {
+    "packageName": "io.example.pack",
+    "filesDir": "/data/user/0/io.example.pack/files",
+    "dataDir": "/data/user/0/io.example.pack",
+    "properties": {
+      "ro.product.model": "Pixel",
+      "ro.product.manufacturer": "Google",
+      "ro.product.brand": "google",
+      "ro.build.version.release": "16",
+      "ro.build.version.sdk": "36"
+    }
+  }
+}
