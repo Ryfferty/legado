@@ -16,6 +16,7 @@ import io.legado.app.api.controller.ReplaceRuleController
 import io.legado.app.api.controller.ReviewController
 import io.legado.app.api.controller.RssSourceController
 import io.legado.app.api.controller.SearchController
+import io.legado.app.constant.AppLog
 import io.legado.app.help.LifecycleHelp
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.coroutine.Coroutine
@@ -33,6 +34,7 @@ import io.legado.app.web.utils.AssetsWeb
 import io.legado.pack.api.PackRoutes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import okio.Pipe
@@ -620,7 +622,9 @@ class HttpServer(port: Int) : NanoHTTPD(port) {
      * 恢复流程（fork 适配，顺序不可调换）：
      * 1. 先校验压缩包（zip 结构、条目数、解压后大小、路径穿越）与剩余空间——不通过时不触碰任何现有数据；
      * 2. 再生成恢复前备份（保留最近 [PRE_RESTORE_KEEP] 份）——生成失败则中止恢复；
-     * 3. 与应用内恢复共用同一把 backupRestoreMutex 与同一套 Restore 逻辑。
+     * 3. 与应用内恢复共用同一把 backupRestoreMutex 与同一套 Restore 逻辑执行恢复；
+     *    进入恢复后不再响应取消，所有数据表在同一个数据库事务内写入；
+     * 4. 恢复执行出错时自动用恢复前备份回滚（见 [rollbackFailedRestore]），失败不得破坏现有数据。
      *
      * fork 的私有数据不会被他机备份覆盖：访问令牌存于独立偏好文件且不进备份，
      * `jsSourceApiTokenRequired` / `webDangerousOps` 在 `BackupConfig.ignorePrefKeys` 中，
@@ -648,7 +652,7 @@ class HttpServer(port: Int) : NanoHTTPD(port) {
             return ReturnData().setErrorMsg("恢复空间不足，未执行恢复")
         }
         val preDir = File(appCtx.filesDir, "$RESTORE_TMP_DIR/pre").apply { mkdirs() }
-        val preMode = try {
+        val preRestore = try {
             createPreRestoreBackup(preDir, lanTransfer)
         } catch (e: CancellationException) {
             throw e
@@ -657,18 +661,18 @@ class HttpServer(port: Int) : NanoHTTPD(port) {
                 "恢复前备份失败，已取消恢复：${e.localizedMessage ?: "生成备份失败"}"
             )
         }
+        // 清理旧备份时排除本次生成的这一份：它是恢复失败后自动回滚的唯一依据
         preDir.listFiles()
+            ?.filter { it != preRestore.file }
             ?.sortedByDescending { it.lastModified() }
-            ?.drop(PRE_RESTORE_KEEP)
+            ?.drop(PRE_RESTORE_KEEP - 1)
             ?.forEach { it.delete() }
         try {
-            Restore.restoreOrThrow(appCtx, Uri.fromFile(zip), lanTransfer = lanTransfer)
+            Restore.restoreOrThrow(appCtx, Uri.fromFile(zip), lanTransfer = lanTransfer, uncancellable = true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            return ReturnData().setErrorMsg(
-                "恢复出错：${e.localizedMessage ?: "未知错误"}；恢复前备份位于 ${preDir.absolutePath}"
-            )
+            return rollbackFailedRestore(preRestore, e)
         }
         // 默认不重启；只有调用方显式要求、应用在前台且 MCP 服务未运行时才尽力拉起
         val skipReason = RestoreRequest.restartSkipReason(
@@ -682,7 +686,7 @@ class HttpServer(port: Int) : NanoHTTPD(port) {
             "needRestart" to true,
             "restartScheduled" to restartScheduled,
             "mode" to if (lanTransfer) "lan" else "full",
-            "preRestoreMode" to preMode,
+            "preRestoreMode" to preRestore.mode,
             "preRestoreBackupDir" to preDir.absolutePath,
         )
         if (restart && !restartScheduled) {
@@ -691,12 +695,57 @@ class HttpServer(port: Int) : NanoHTTPD(port) {
         return ReturnData().setData(data)
     }
 
+    /** 恢复前备份：[file] 是备份包，[lanMode] 表示回滚时应按局域网语义恢复 */
+    private class PreRestoreBackup(val file: File, val mode: String) {
+        val lanMode: Boolean get() = RestoreRequest.rollbackUsesLan(mode)
+    }
+
+    /**
+     * 恢复执行出错后的自动回滚（v2 D3：失败不得破坏现有数据）。
+     *
+     * 数据库写入本身是整体事务：媒体与配置恢复、数据表写入任一环节失败时，数据表要么完整写入
+     * 要么保持恢复前的状态。这里再用恢复前备份把媒体、偏好、配置文件等非数据库数据写回，
+     * 并覆盖数据表已提交后才出错（自动任务调度等收尾步骤）的情况。回滚是合并写入，
+     * 恢复前备份不含的内容不会被还原，具体边界见 api.md「备份与恢复」。
+     * 回滚失败时保留恢复前备份并在错误信息中给出其路径，由调用方手动恢复。
+     */
+    private suspend fun rollbackFailedRestore(preRestore: PreRestoreBackup, cause: Exception): ReturnData {
+        val causeText = cause.localizedMessage ?: "未知错误"
+        val rollbackError = try {
+            // 等待锁与执行回滚都不响应取消：客户端断开后回滚仍要完成
+            withContext(NonCancellable) {
+                Restore.rollbackOrThrow(
+                    appCtx,
+                    Uri.fromFile(preRestore.file),
+                    lanTransfer = preRestore.lanMode,
+                )
+            }
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLog.put("恢复失败后自动回滚出错\n${e.localizedMessage}", e)
+            e.localizedMessage ?: "未知错误"
+        }
+        return if (rollbackError == null) {
+            ReturnData().setErrorMsg(
+                "恢复出错：$causeText；已用恢复前备份回滚，数据表为整体事务写入，回滚范围见接口文档" +
+                    "（恢复前备份位于 ${preRestore.file.parentFile?.absolutePath}）"
+            )
+        } else {
+            ReturnData().setErrorMsg(
+                "恢复出错：$causeText；自动回滚未完成：$rollbackError，" +
+                    "请立即用恢复前备份手动恢复：${preRestore.file.absolutePath}"
+            )
+        }
+    }
+
     /** 生成 pre-restore 备份；full 模式失败（如未设置备份密码）时回退到局域网语义 */
-    private suspend fun createPreRestoreBackup(preDir: File, lanTransfer: Boolean): String {
+    private suspend fun createPreRestoreBackup(preDir: File, lanTransfer: Boolean): PreRestoreBackup {
         val target = File(preDir, "pre-restore-${System.currentTimeMillis()}.zip")
         if (lanTransfer) {
             copyLanBackup(target)
-            return "lan"
+            return PreRestoreBackup(target, "lan")
         }
         val tmpDir = File(appCtx.cacheDir, "$RESTORE_TMP_DIR/full-${UUID.randomUUID()}")
             .apply { mkdirs() }
@@ -706,12 +755,12 @@ class HttpServer(port: Int) : NanoHTTPD(port) {
                 ?.firstOrNull { it.isFile && it.extension.equals("zip", true) }
                 ?: error("生成完整备份失败")
             produced.copyTo(target, overwrite = true)
-            "full"
+            PreRestoreBackup(target, "full")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             copyLanBackup(target)
-            "lan_fallback"
+            PreRestoreBackup(target, "lan_fallback")
         } finally {
             tmpDir.deleteRecursively()
         }

@@ -26,10 +26,11 @@ async function exit(actions, responses) {
   const leave = await leaveTrialBook(book, confirm, deleteBook, {
     removeItem: key => removed.push(key),
   })
+  // 只有真正离开阅读页（leave === true）时才清除试读标记
   assert.equal(book.isSeachBook, !leave)
   assert.deepEqual(removed, leave ? ['isSeachBook'] : [])
   assert.ok(dialogs.every(dialog => dialog.trial && !dialog.cleared))
-  return { leave, requests, dialogs }
+  return { leave, requests, dialogs, book }
 }
 
 const denied = { isSuccess: false, errorMsg: '危险操作开关未开启' }
@@ -73,12 +74,28 @@ test('successful removal completes navigation without a second prompt', async ()
   assert.equal(dialogs.length, 1)
 })
 
-test('closing the dialog or canceling a token prompt preserves the trial', async () => {
+test('closing the first prompt keeps the reader open without removing', async () => {
   const closed = await exit(['close'], [])
   assert.equal(closed.dialogs[0].distinguishCancelAndClose, true)
   assert.equal(closed.leave, false)
   assert.equal(closed.requests, 0)
-  const canceled = await exit(['cancel'], ['cancel'])
-  assert.equal(canceled.leave, false)
-  assert.equal(canceled.dialogs.length, 1)
+})
+
+// P-03：令牌弹窗被取消或关闭时，书籍保留、导航正常完成，不再弹出第二个对话框。
+test('canceling or closing the token prompt keeps the book and still navigates', async () => {
+  for (const action of ['cancel', 'close']) {
+    const canceled = await exit(['cancel'], [action])
+    assert.equal(canceled.leave, true, `token prompt ${action}`)
+    assert.equal(canceled.requests, 1)
+    assert.equal(canceled.dialogs.length, 1)
+    assert.equal(canceled.book.isSeachBook, false)
+  }
+})
+
+test('a token prompt canceled on retry also keeps the book and navigates', async () => {
+  const retried = await exit(['cancel', 'cancel'], [denied, 'close'])
+  assert.equal(retried.leave, true)
+  assert.equal(retried.requests, 2)
+  assert.equal(retried.dialogs.length, 2)
+  assert.equal(retried.book.isSeachBook, false)
 })

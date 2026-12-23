@@ -12,8 +12,8 @@ import java.net.URLDecoder
  * - 原始 JSON：`{"url":"http://.../backup.zip","restart":true}`
  * - 表单编码：`postData=%7B%22url%22...%7D`
  *
- * 移植自上游 f1b17afa0（#1465）。fork 适配见 [restartSkipReason]：
- * 重启保持显式可选，但进程内 MCP 服务在线时不再结束进程。
+ * 移植自上游 f1b17afa0（#1465）。fork 适配见 [restartSkipReason] 与 [rollbackUsesLan]：
+ * 重启保持显式可选，但进程内 MCP 服务在线时不再结束进程；恢复出错后用恢复前备份自动回滚。
  */
 internal object RestoreRequest {
 
@@ -66,4 +66,13 @@ internal object RestoreRequest {
         mcpServiceRunning -> "mcp_service_running"
         else -> null
     }
+
+    /**
+     * fork 适配（v2 D3）：恢复执行出错后用恢复前备份自动回滚时，应按哪种语义恢复。
+     *
+     * 恢复前备份的 `preRestoreMode` 为 `full` 时按完整备份语义回滚；为 `lan`，或完整备份
+     * 失败后回退生成的 `lan_fallback` 时，按局域网语义回滚——这类备份不含 Cookie、服务器设置、
+     * 源/书籍变量，不能按完整备份语义恢复。未知取值按更保守的局域网语义处理。
+     */
+    fun rollbackUsesLan(preRestoreMode: String?): Boolean = preRestoreMode != "full"
 }

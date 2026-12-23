@@ -94,4 +94,18 @@ class RestoreRequestTest {
             RestoreRequest.restartSkipReason(true, appForeground = true, mcpServiceRunning = true),
         )
     }
+
+    @Test
+    fun `rollback restores the pre-restore backup with the semantics it was created with`() {
+        // 完整的恢复前备份按完整备份语义回滚（Cookie、服务器设置、源/书籍变量也一并写回）
+        assertFalse(RestoreRequest.rollbackUsesLan("full"))
+        // 局域网恢复的恢复前备份，以及完整备份失败后回退生成的备份，不含这些数据，
+        // 必须按局域网语义回滚，否则会把书籍变量等覆盖为空
+        assertTrue(RestoreRequest.rollbackUsesLan("lan"))
+        assertTrue(RestoreRequest.rollbackUsesLan("lan_fallback"))
+        // 未知取值按更保守的局域网语义处理
+        assertTrue(RestoreRequest.rollbackUsesLan("FULL"))
+        assertTrue(RestoreRequest.rollbackUsesLan(""))
+        assertTrue(RestoreRequest.rollbackUsesLan(null))
+    }
 }

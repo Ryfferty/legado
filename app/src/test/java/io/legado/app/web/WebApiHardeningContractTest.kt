@@ -11,7 +11,8 @@ import java.io.File
  * - `webDangerousOps` 默认开启（决策 D2），且不随备份导出/恢复；
  * - 上游的令牌轮换 / 外置令牌文件 / Keystore 手动令牌 / 启动调用一律不得进入 fork（决策 D5）；
  * - 新接口 `/backup`、`/restoreBackup*`、`/searchBook`、`/llms.txt` 的守卫与顺序；
- * - 恢复流程先校验、再恢复前备份、最后才恢复，失败时现有数据不受影响。
+ * - 恢复流程先校验、再恢复前备份、最后才恢复；进入恢复后不可取消，所有数据表在同一事务内写入，
+ *   恢复出错时自动用恢复前备份回滚，失败不破坏现有数据（v2 D3）。
  */
 class WebApiHardeningContractTest {
 
@@ -161,7 +162,7 @@ class WebApiHardeningContractTest {
         val validate = body.indexOf("LanBackupTransfer.validateBackupArchive(")
         val space = body.indexOf("LanBackupTransfer.requireRestoreSpace(")
         val preBackup = body.indexOf("createPreRestoreBackup(preDir, lanTransfer)")
-        val restore = body.indexOf("Restore.restoreOrThrow(appCtx, Uri.fromFile(zip), lanTransfer = lanTransfer)")
+        val restore = body.indexOf("Restore.restoreOrThrow(appCtx, Uri.fromFile(zip), lanTransfer = lanTransfer, uncancellable = true)")
 
         assertTrue(validate >= 0)
         assertTrue(space > validate)
@@ -177,6 +178,39 @@ class WebApiHardeningContractTest {
         assertTrue(body.contains("maxBytes = WEB_RESTORE_MAX_UNCOMPRESSED_BYTES"))
         // 恢复与应用内恢复共用同一入口（同一把 backupRestoreMutex）
         assertTrue(body.contains("PRE_RESTORE_KEEP"))
+        // Web 恢复一旦开始不可取消：客户端断开也不能让恢复半途而废
+        assertTrue(body.contains("uncancellable = true"))
+        // 清理旧备份时排除本次生成的恢复前备份——它是失败后自动回滚的依据
+        assertTrue(body.contains("?.filter { it != preRestore.file }"))
+        assertTrue(body.contains("?.drop(PRE_RESTORE_KEEP - 1)"))
+    }
+
+    @Test
+    fun `a failed restore rolls back from the pre-restore backup`() {
+        val body = function("private suspend fun restoreZip(zip: File, restart: Boolean, lanTransfer: Boolean): ReturnData")
+        val restore = body.indexOf("Restore.restoreOrThrow(")
+        val rollback = body.indexOf("return rollbackFailedRestore(preRestore, e)")
+
+        // 恢复执行抛出的非取消异常一律转入自动回滚，不再只返回备份路径
+        assertTrue(restore >= 0)
+        assertTrue(rollback > restore)
+        assertFalse(body.contains("恢复前备份位于 ${'$'}{preDir.absolutePath}\""))
+
+        val rollbackBody = function(
+            "private suspend fun rollbackFailedRestore(preRestore: PreRestoreBackup, cause: Exception): ReturnData"
+        )
+        // 回滚用恢复前备份，按其生成语义（lan / lan_fallback 走局域网语义，full 走完整语义）
+        assertTrue(rollbackBody.contains("Restore.rollbackOrThrow("))
+        assertTrue(rollbackBody.contains("Uri.fromFile(preRestore.file)"))
+        assertTrue(rollbackBody.contains("lanTransfer = preRestore.lanMode"))
+        // 等待锁与执行回滚都不响应取消
+        assertTrue(rollbackBody.contains("withContext(NonCancellable)"))
+        assertTrue(rollbackBody.contains("catch (e: CancellationException)"))
+        // 两种结果都给出恢复前备份的路径；回滚失败必须明确告知需要手动恢复
+        assertTrue(rollbackBody.contains("已用恢复前备份回滚"))
+        assertTrue(rollbackBody.contains("自动回滚未完成"))
+        assertTrue(rollbackBody.contains("请立即用恢复前备份手动恢复"))
+        assertTrue(rollbackBody.contains("preRestore.file.absolutePath"))
     }
 
     @Test
@@ -221,6 +255,64 @@ class WebApiHardeningContractTest {
         }
         // 恢复偏好时仍按 ignorePrefKeys 过滤
         assertTrue(restore.contains("BackupConfig.keyIsNotIgnore(key)"))
+    }
+
+    @Test
+    fun `restore writes every table in one transaction and rollback reuses the restore path`() {
+        val restore = projectFile("app/src/main/java/io/legado/app/help/storage/Restore.kt")
+        val transactionStart = restore.indexOf("val replacedReplaceRules = appDb.withTransaction {")
+        val databaseCall = restore.indexOf("restoreDatabase(")
+        val databaseStart = restore.indexOf("private suspend fun restoreDatabase(")
+        val databaseEnd = restore.indexOf("private inline fun <reified T> fileToListT(")
+        val unpackedStart = restore.indexOf("private suspend fun restoreUnpacked(")
+        val restoreStart = restore.indexOf("private suspend fun restore(\n")
+        val rollbackStart = restore.indexOf("suspend fun rollbackOrThrow(")
+        val rollbackEnd = restore.indexOf("private fun extractBackup(")
+        assertTrue(transactionStart >= 0)
+        assertTrue(databaseCall > transactionStart)
+        assertTrue(databaseStart > databaseCall)
+        assertTrue(databaseEnd > databaseStart)
+        assertTrue(unpackedStart >= 0)
+        assertTrue(restoreStart > unpackedStart)
+        assertTrue(rollbackStart >= 0)
+        assertTrue(rollbackEnd > rollbackStart)
+
+        // 所有数据表在同一个数据库事务内写入：任一表写入失败、或事务开始前被取消时整体回滚
+        val restoreBody = restore.substring(restoreStart, databaseStart)
+        assertTrue(restoreBody.indexOf("appDb.withTransaction {") >= 0)
+        // 替换规则的预览样例存放在偏好而不是数据库：等事务提交后再写，回滚时不留下孤儿样例
+        assertTrue(restoreBody.contains("replacedReplaceRules?.let { (rules, insertedIds) ->"))
+        assertTrue(restoreBody.indexOf("ReplacePreviewConfig.saveImportedSamples(") > restoreBody.indexOf("appDb.withTransaction {"))
+        // 媒体与偏好配置先于数据表恢复：它们出错时数据库尚未被改动，事务失败时也不会留下已写入的表
+        val transactionAt = restoreBody.indexOf("appDb.withTransaction {")
+        assertTrue(restoreBody.indexOf("restoreBackupMediaDirectory(File(path), appCtx.externalFiles, \"covers\")") in 0 until transactionAt)
+        assertTrue(restoreBody.indexOf("backgroundRestoreResult?.getOrThrow()") in 0 until transactionAt)
+        assertTrue(restoreBody.indexOf("edit.apply()") in 0 until transactionAt)
+        // 数据库阶段是挂起函数但不切换调度器：唯一的挂起 DAO 调用由 Room 在事务线程上直接执行，
+        // 保证所有表写入落在同一个事务里
+        val databaseBody = restore.substring(databaseStart, databaseEnd)
+        assertTrue(databaseStart >= 0 && restore.substring(databaseStart, databaseStart + 40).startsWith("private suspend fun restoreDatabase("))
+        assertTrue(databaseBody.contains("val restoredBookUrls = hashSetOf<String>()"))
+        assertTrue(databaseBody.contains("replacedReplaceRules = it to insertedIds"))
+        assertFalse(databaseBody.contains("saveImportedSamples("))
+        assertFalse(databaseBody.contains("withContext"))
+        // 进入恢复前确认调用方未取消；局域网恢复与 Web 恢复开始后都不响应取消
+        val unpackedBody = restore.substring(unpackedStart, restoreStart)
+        assertTrue(unpackedBody.indexOf("currentCoroutineContext().ensureActive()") >= 0)
+        assertTrue(unpackedBody.indexOf("currentCoroutineContext().ensureActive()") < unpackedBody.indexOf("withContext(NonCancellable)"))
+        assertTrue(unpackedBody.contains("if (lanTransfer || uncancellable)"))
+        // 应用内恢复保持可由用户取消：默认参数不改，取消时数据库写入由事务整体回滚
+        assertTrue(restore.contains("uncancellable: Boolean = false,"))
+        assertTrue(restore.contains("notifySuccess: Boolean = true,"))
+        assertTrue(restore.contains("restoreUnpacked(Backup.backupPath)"))
+        // 成功提示受 notifySuccess 控制
+        assertTrue(restore.contains("if (notifySuccess) appCtx.toastOnUi(R.string.restore_success)"))
+        // 回滚入口：不可取消、不提示“恢复成功”、不改写上次备份时间
+        val rollbackBody = restore.substring(rollbackStart, rollbackEnd)
+        assertTrue(rollbackBody.contains("uncancellable = true"))
+        assertTrue(rollbackBody.contains("notifySuccess = false"))
+        assertTrue(rollbackBody.contains("LocalConfig.lastBackup = lastBackup"))
+        assertTrue(rollbackBody.contains("restoreOrThrow("))
     }
 
     @Test
