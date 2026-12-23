@@ -268,6 +268,13 @@ class AutoTaskPersistenceContractTest {
         val refreshIndex = app.indexOf("AutoTaskScheduler.refresh(this@App)")
         assertTrue(asyncIndex >= 0 && refreshIndex > asyncIndex)
         assertTrue(protocol.contains("areNotificationsEnabled()"))
+        // fork 保留的运行时通知权限判断（Android 13+）必须位于真正发送之前。
+        val postNotification = protocol.substringAfter("private fun postNotification(")
+            .substringBefore("internal fun trimNotificationTitle(")
+        val permissionCheck = postNotification.indexOf("Permissions.POST_NOTIFICATIONS")
+        val notify = postNotification.indexOf("manager.notify(id, notification)")
+        assertTrue(permissionCheck >= 0)
+        assertTrue(notify > permissionCheck)
         assertTrue(protocol.contains("catch (error: RuntimeException)"))
         assertTrue(protocol.contains("Notification skipped"))
         assertFalse(protocol.contains("BookController.refreshToc"))
@@ -281,6 +288,39 @@ class AutoTaskPersistenceContractTest {
         assertTrue(runner.contains("runScriptWithContext {"))
         assertTrue(runner.contains("error.autoTaskCancellation()?.let { throw it }"))
         assertTrue(runner.contains("is RhinoInterruptError -> cause as? CancellationException"))
+    }
+
+    /**
+     * 上游 #1511：同一本书的自动目录刷新按书串行（调试运行与调度批次可能并发），
+     * 换章列表前合并最新阅读状态，书源/目录地址在刷新期间被切换时拒绝旧结果；
+     * 新章节缓存放在书锁之外，慢速下载不阻塞另一本书的刷新。
+     */
+    @Test
+    fun `same book toc refresh is serialized, merges reader state and caches outside the lock`() {
+        val protocol = file("app/src/main/java/io/legado/app/model/AutoTaskProtocol.kt").readText()
+        val guard = file("app/src/main/java/io/legado/app/model/AutoTaskTocGuard.kt").readText()
+
+        assertTrue(protocol.contains("private val tocGuard = AutoTaskTocGuard()"))
+        val refreshToc = protocol.substringAfter("private suspend fun handleRefreshToc(")
+            .substringBefore("private suspend fun refreshAndNotify(")
+        val lock = refreshToc.indexOf("tocGuard.withBook(")
+        val cache = refreshToc.indexOf("cacheNewChapters(update.book, update.chaptersToCache)")
+        assertTrue(lock >= 0)
+        assertTrue(cache > lock)
+        // 换源保护与阅读状态合并都在替换旧章节列表的同一事务内，且先于删除。
+        val transaction = protocol.substringAfter("internal suspend fun refreshBookToc(")
+            .substringBefore("private fun handleNotify(")
+            .substringAfter("appDb.runInTransaction {")
+        val sourceCheck = transaction.indexOf("\"refreshToc book source changed\"")
+        val merge = transaction.indexOf("book.sync(current, chapters)")
+        val replace = transaction.indexOf("appDb.bookChapterDao.delByBook(book.bookUrl)")
+        assertTrue(sourceCheck >= 0)
+        assertTrue(merge > sourceCheck)
+        assertTrue(replace > merge)
+        // 守卫按书加锁，持锁期间重新读取书籍行，等待者计入引用以便取消后清理。
+        assertTrue(guard.contains("entry.mutex.withLock {"))
+        assertTrue(guard.contains("if (book.bookUrl == key) return update(book)"))
+        assertTrue(guard.contains("if (entry.users == 0) entries.remove(key)"))
     }
 
     @Test
