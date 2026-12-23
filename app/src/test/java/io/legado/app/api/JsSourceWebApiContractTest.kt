@@ -349,7 +349,7 @@ class JsSourceWebApiContractTest {
         assertTrue(api.contains("text/plain; charset=utf-8"))
         assertTrue(api.contains("去除脚本文本首尾空白"))
         assertTrue(api.contains("X-Legado-Token"))
-        assertTrue(api.contains("其他设置"))
+        assertTrue(api.contains("我的 → 其它设置 → Web 与 MCP 访问令牌"))
         assertTrue(api.contains("Web 与 MCP 访问令牌"))
         assertTrue(api.contains("Sec-WebSocket-Protocol"))
         assertTrue(api.contains("读取任何 WebSocket 帧前"))

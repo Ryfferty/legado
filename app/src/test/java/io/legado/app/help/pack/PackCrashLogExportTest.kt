@@ -635,7 +635,9 @@ class PackCrashLogExportTest {
         var root = File(requireNotNull(System.getProperty("user.dir")))
         repeat(6) {
             val candidate = File(root, path)
-            if (candidate.exists()) return candidate.readText()
+            // A fresh checkout may store the sources with CRLF (`core.autocrlf=true`
+            // on Windows) while the assertions compare LF line literals.
+            if (candidate.exists()) return candidate.readText().replace("\r\n", "\n")
             root = root.parentFile ?: error("project root not found for $path")
         }
         error("project file not found: $path")

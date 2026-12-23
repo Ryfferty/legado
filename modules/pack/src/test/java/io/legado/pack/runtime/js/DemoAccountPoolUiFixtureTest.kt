@@ -29,6 +29,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -62,6 +63,24 @@ class DemoAccountPoolUiFixtureTest {
 
     private fun samplePackDir(): File = File(repoRoot(), "sample-packs/demo-account-pool")
 
+    /**
+     * The shipped ZIP is built from LF sources, but a fresh checkout may store the
+     * working-tree text files with CRLF (`core.autocrlf=true` on Windows; the
+     * repository has no `.gitattributes`). Undo that conversion before the byte
+     * comparison by dropping only a CR that directly precedes an LF. The ZIP side
+     * is still compared verbatim, so an entry that itself carries CRLF fails.
+     */
+    private fun ByteArray.withoutCheckoutCrLf(): ByteArray {
+        val out = ByteArrayOutputStream(size)
+        for (index in indices) {
+            val byte = this[index].toInt() and 0xFF
+            val next = if (index + 1 < size) this[index + 1].toInt() and 0xFF else -1
+            if (byte == '\r'.code && next == '\n'.code) continue
+            out.write(byte)
+        }
+        return out.toByteArray()
+    }
+
     @Test
     fun samplePackUiDeclarationMatchesZipAndManifest() {
         val packDir = samplePackDir()
@@ -89,7 +108,7 @@ class DemoAccountPoolUiFixtureTest {
             expectedEntries.forEach { name ->
                 val entry = checkNotNull(zip.getEntry(name)) { "zip is missing $name" }
                 val fromZip = zip.getInputStream(entry).use { it.readBytes() }
-                val fromSource = File(packDir, name).readBytes()
+                val fromSource = File(packDir, name).readBytes().withoutCheckoutCrLf()
                 assertTrue(
                     "zip entry $name differs from its source file",
                     fromSource.contentEquals(fromZip),
