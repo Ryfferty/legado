@@ -1806,7 +1806,7 @@ HTTP 事件不含 URL query/body/header；详情仍用受全局令牌保护的�
    本批承载。
 8. **版本号**：F2-02 `nativeLoadMode` 已接到真实策略属性（`AppConfig.nativeLoadMode`），
    `pendingRestartPacks` 两态（`reloadable`／`process_restart`）已由 manager 的 native 加载模式只读出口供数（W3-I）；
-   最低宿主版号由主线在最终发布件实读回填，本文不留占位预测。
+   F2-02 全局 native 加载模式与设置自宿主 `3.26122313`（versionCode `38553`）起提供。
 
 ---
 
@@ -1912,4 +1912,4 @@ curl -s -X POST "http://127.0.0.1:1236/mcp" \
 - 设备未验证项（如实保留）：真实 Android 设备/模拟器上的 `nativeLoadMode` 三态切档与设置页 UI 往返、
   `pendingRestartPacks` 在真实 native 包上的两态取值、`get_app_state.packs` 的设备侧读数、以及真实 SSE 链路下
   `pack` 订阅的实时推送（含 Ktor 传输、会话断开与空闲停服释放）均未在设备上实测，留待设备槽波次。
-- 最低宿主版号由主线在最终发布件实读回填。
+- 批九 24 新工具、G2 `pack_call`、O7 四数据写开关、SSE `app_events`、动态包工具、F2-02 全局 native 加载模式、F3-03 TLS 预设档位与 P6-04 评论长内容三预算自宿主 `3.26122313`（versionCode `38553`）起提供；更早的宿主不具备这些工具/行为（`tools/list` 不出现新工具，或按旧行为运行）。

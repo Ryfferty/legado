@@ -347,5 +347,5 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
   证据（XML + logcat）见 `.zcode/b4-item19-device-xml/`。本文件未重新跑全量 connected/JVM/Lint/APK。
 - `modules/pack` 的 Rhino/OkHttp/JNI/NDK 构建依赖按交接文档仍未统一核对；`hello-dex`/`hello-native` 的 zip 已随仓库提供，本批未重新编译或设备复验。
 - `sample-packs/demo-source-tools/` 与 `sample-packs/demo-sources/` 本批只做了本机 Node 语法/命令冒烟、JSON 解析与 ZIP 条目校验，**未在 App 内导入、搜索或阅读验收**；书源规则/评论协议字段的最终行为以构建后的宿主为准。教程 `docs/pack-authoring.md` 记录了实际执行的命令与输出。
-- 2026-12-19（批九 W3-N / W3-F / W3-D 同步）：F3-03 `network.tlsPolicy` 与单文件 `@networkTls` 已落码（parser→`PackManifest`→manager 传参→两处 builder 装配、`ManifestJsonCodec` 往返、`tools/pack-check.html` 校验、`docs/pack.schema.json` 与 fixture）；T1 HTTPS→HTTP 降级拒绝已落码（`PERMISSION_DENIED`/`http.redirect`）；`demo-account-pool` 补齐 UI 声明与管理页示例。本文件同步未运行 Gradle/JVM/设备测试，验证由脚本层门禁与后续设备波次执行；F3-03 与 T1 的最低宿主版号由主线在最终发布件实读后回填。
+- 2026-12-19（批九 W3-N / W3-F / W3-D 同步）：F3-03 `network.tlsPolicy` 与单文件 `@networkTls` 已落码（parser→`PackManifest`→manager 传参→两处 builder 装配、`ManifestJsonCodec` 往返、`tools/pack-check.html` 校验、`docs/pack.schema.json` 与 fixture）；T1 HTTPS→HTTP 降级拒绝已落码（`PERMISSION_DENIED`/`http.redirect`）；`demo-account-pool` 补齐 UI 声明与管理页示例。本文件同步未运行 Gradle/JVM/设备测试，验证由脚本层门禁与后续设备波次执行；F3-03 与 T1 自宿主 `3.26122313`（versionCode `38553`）起提供。
 - 网络配额、worker 数、日志 100MB 落盘上限等执行层机制的实现细节在 `manager/`、`primitives/`、`diagnostics/`，本文未逐一复核，规范只固化 manifest 层契约。

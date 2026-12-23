@@ -109,7 +109,7 @@ globalThis.__packExports = {
 | `compatible` | `[COMPATIBLE_TLS, MODERN_TLS, CLEARTEXT]` | 兼容旧 TLS 服务器；明文仍允许 |
 | `restricted` | `[RESTRICTED_TLS]` | 仅强 TLS；包内明文 HTTP 在连接层被拒，投影为既有 `IO_FAILED`、诊断 `path=http`、`http.failed` 事件（不新增错误码；Direct/代理均 0 请求、0 completed）；回环/局域网明文同样不可用 |
 
-`network.mode=none` + `tlsPolicy` 允许声明但无效果（none 不建客户端）。`restricted` 与 T1 降级拒绝相互独立：前者在连接层拒绝包**初始/显式**明文请求，后者在构造下一跳前以 `http.redirect` 拒绝 HTTPS→HTTP 重定向。档位最低宿主版号由主线在最终发布件实读后回填。
+`network.mode=none` + `tlsPolicy` 允许声明但无效果（none 不建客户端）。`restricted` 与 T1 降级拒绝相互独立：前者在连接层拒绝包**初始/显式**明文请求，后者在构造下一跳前以 `http.redirect` 拒绝 HTTPS→HTTP 重定向。档位自宿主 `3.26122313`（versionCode `38553`）起提供。
 
 ### 3.1 调用级网络传输与代理（宿主书源运行时选择）
 
@@ -169,7 +169,7 @@ globalThis.__packExports = {
 - 每个响应最多**恰好一个**终态事件（`completed` 或 `failed`）；流式超限等路径先发 `failed`，随后 close 不会重复。
 - 事件写入现有**本地结构化诊断环形**，以 `code=null`（INFO）记录，details 含上表字段；失败调用另在结果投递时以同一 `requestId` 记录 `RED_CARD` 诊断。不新增逐请求磁盘 trace、不承诺公网出口探测，也不新增遥测。Redaction 只是末道防线：事件在构造时就不含凭证明文。
 
-**版本边界**：宿主书源代理的调用级旁载（`java.engineCall`/`pack://`）自宿主 `3.26121801`（versionCode `38551`）起提供。更早的宿主没有这条注入通道，可能按旧行为直连，**无法由未修改的旧宿主自动报 `PROXY_UNAVAILABLE`**；该码只承诺新宿主已接到非 `Direct` 旁载、但适配器/manager 缺少所需工件时显式失败。依赖代理的包/规则必须提示用户升级到上述精确最低宿主版本，并以 `http.transport.selected`/`http.completed` 的 `transport=proxy` 验收；不能把旧宿主的直连成功当代理成功。本批不提供包 JS 可用的 transport 能力探测字段，`packLib` 保持 `1.0.0`，manifest 版本门不变。T1 HTTPS→HTTP 降级拒绝与 F3-03 `network.tlsPolicy` 档位自最终发布件起提供，最低宿主版号由主线在最终 APK 实读后回填，未回填前不宣称旧宿主具备这两项行为。
+**版本边界**：宿主书源代理的调用级旁载（`java.engineCall`/`pack://`）自宿主 `3.26121801`（versionCode `38551`）起提供。更早的宿主没有这条注入通道，可能按旧行为直连，**无法由未修改的旧宿主自动报 `PROXY_UNAVAILABLE`**；该码只承诺新宿主已接到非 `Direct` 旁载、但适配器/manager 缺少所需工件时显式失败。依赖代理的包/规则必须提示用户升级到上述精确最低宿主版本，并以 `http.transport.selected`/`http.completed` 的 `transport=proxy` 验收；不能把旧宿主的直连成功当代理成功。本批不提供包 JS 可用的 transport 能力探测字段，`packLib` 保持 `1.0.0`，manifest 版本门不变。T1 HTTPS→HTTP 降级拒绝与 F3-03 `network.tlsPolicy` 档位自宿主 `3.26122313`（versionCode `38553`）起提供，更早的宿主不具备这两项行为。
 
 ## 4. DEX 组件入口
 

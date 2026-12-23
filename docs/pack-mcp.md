@@ -107,6 +107,8 @@
 
 **50 静态工具合计**：17 + 9 + 13 + 10 + 1 = **50**（= 旧 26 + 新 24）。批九 24 新工具的完整 input/output JSON Schema、授权矩阵、错误枚举、SSE 契约与示例见 **`docs/mcp-debug.md`**；旧 26 工具的详细信息见 `api.md`（17 内置）与本文 §3（9 包管理）。
 
+**版本边界**：批九 24 新工具（含 G2 `pack_call` 与 O7 四数据写开关 `set_mcp_tool_enabled`/`LEGACY_O7` 默认关语义）自宿主 `3.26122313`（versionCode `38553`）起提供；更早的宿主 `tools/list` 不出现这些新工具，旧 26 工具保持既有行为。`packLib` 保持 `1.0.0`，manifest 版本门不变。
+
 ## 4. 自检报告结构（MCP data / 磁盘 JSON / logs.zip 投影）
 
 自检报告有三层投影，字段不同，不能互相冒充：
