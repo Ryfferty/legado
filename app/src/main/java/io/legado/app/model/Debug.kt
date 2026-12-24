@@ -8,6 +8,7 @@ import io.legado.app.data.entities.*
 import io.legado.app.help.book.isWebFile
 import io.legado.app.help.coroutine.CompositeCoroutine
 import io.legado.app.help.coroutine.Coroutine
+import io.legado.app.help.source.getBookType
 import io.legado.app.help.source.sortUrls
 import io.legado.app.model.rss.Rss
 import io.legado.app.model.webBook.WebBook
@@ -667,6 +668,38 @@ object Debug {
         trackDebugTask(sessionId, content)
     }
 
+    /**
+     * 「++目录地址」「--正文地址」直接调试所需的书籍/章节上下文。
+     *
+     * 纯函数：只根据书源与调试关键字构造，不读写任何调试运行状态；每次调用
+     * 返回新的 Book/BookChapter，由 [startDebug] 交给当前调试会话
+     * （debugRuns 多会话模型，一个 MCP 会话一个 run）独占使用，互不串扰。
+     */
+    internal class DirectBookDebug(val book: Book, val chapter: BookChapter?)
+
+    internal fun directBookDebug(source: BookSource, key: String): DirectBookDebug? {
+        val content = key.startsWith("--")
+        if (!content && !key.startsWith("++")) return null
+
+        val url = key.substring(2)
+        val book = Book(origin = source.bookSourceUrl)
+        // JS 源直接调试时没有搜索、详情页提供书籍信息。规则源沿用原来的地址拼接方式。
+        if (source.isJsSource()) {
+            book.bookUrl = url
+            book.tocUrl = url
+            book.originName = source.bookSourceName
+            book.originOrder = source.customOrder
+            book.name = "调试"
+            book.type = source.getBookType()
+        } else if (!content) {
+            book.tocUrl = url
+        }
+        val chapter = if (content) {
+            BookChapter(url = url, title = "调试", baseUrl = book.tocUrl, bookUrl = book.bookUrl)
+        } else null
+        return DirectBookDebug(book, chapter)
+    }
+
     fun startDebug(
         scope: CoroutineScope,
         bookSource: BookSource,
@@ -678,7 +711,29 @@ object Debug {
             owner ?: scope as? Callback,
         ) ?: return
         withActiveDebugSession(sessionId) { sourceUrl ->
+            val direct = directBookDebug(bookSource, key)
             when {
+                // 直接调试前缀优先于「::」发现页与绝对地址判定：
+                // 如 --https://[::1]/chapter/1 含双冒号，以前会被误判为发现页。
+                direct != null -> {
+                    val chapter = direct.chapter
+                    if (chapter == null) {
+                        log(sourceUrl, "⇒开始访问目录页:${direct.book.tocUrl}")
+                        tocDebug(scope, bookSource, direct.book, sourceUrl, sessionId)
+                    } else {
+                        log(sourceUrl, "⇒开始访问正文页:${chapter.url}")
+                        contentDebug(
+                            scope,
+                            bookSource,
+                            direct.book,
+                            chapter,
+                            null,
+                            sourceUrl,
+                            sessionId
+                        )
+                    }
+                }
+
                 key.isAbsUrl() -> {
                     val book = Book()
                     book.origin = bookSource.bookSourceUrl
@@ -691,26 +746,6 @@ object Debug {
                     val url = key.substringAfter("::")
                     log(sourceUrl, "⇒开始访问发现页:$url")
                     exploreDebug(scope, bookSource, url, sourceUrl, sessionId)
-                }
-
-                key.startsWith("++") -> {
-                    val url = key.substring(2)
-                    val book = Book()
-                    book.origin = bookSource.bookSourceUrl
-                    book.tocUrl = url
-                    log(sourceUrl, "⇒开始访目录页:$url")
-                    tocDebug(scope, bookSource, book, sourceUrl, sessionId)
-                }
-
-                key.startsWith("--") -> {
-                    val url = key.substring(2)
-                    val book = Book()
-                    book.origin = bookSource.bookSourceUrl
-                    log(sourceUrl, "⇒开始访正文页:$url")
-                    val chapter = BookChapter()
-                    chapter.title = "调试"
-                    chapter.url = url
-                    contentDebug(scope, bookSource, book, chapter, null, sourceUrl, sessionId)
                 }
 
                 else -> {
@@ -910,6 +945,8 @@ object Debug {
         sessionId: Long,
     ) {
         log(sourceUrl, "︾开始解析正文页")
+        // 调试链接可能与书架章节相同，避免脚本用临时章节的元数据覆盖书架记录。
+        if (bookSource.isJsSource()) bookChapter.deferUpdates = true
         val content = WebBook.getContent(
             scope = scope,
             bookSource = bookSource,
