@@ -37,6 +37,8 @@ class TTSReadAloudService : BaseReadAloudService() {
 
     private var textToSpeech: TextToSpeech? = null
     private var ttsInitFinish = false
+    // 引擎重建时保留播放请求，暂停或切换内容时由 playStop 取消。
+    private var playbackRequested = false
     private var ttsInitGeneration = 0L
     private val ttsUtteranceListener = TTSUtteranceListener()
     private var speakJob: Coroutine<*>? = null
@@ -101,8 +103,7 @@ class TTSReadAloudService : BaseReadAloudService() {
             textToSpeech?.let {
                 it.setOnUtteranceProgressListener(ttsUtteranceListener)
                 ttsInitFinish = true
-                if (paragraphMode && pause) return
-                play()
+                if (playbackRequested) play()
             }
         } else {
             if (AppConfig.paragraphReadMode) pauseReadAloud()
@@ -114,6 +115,7 @@ class TTSReadAloudService : BaseReadAloudService() {
     override fun play() {
         val sessionId = playbackSessionId.incrementAndGet()
         if (paragraphMode && paragraphWaitingForChapter) return
+        playbackRequested = true
         if (!ttsInitFinish) return
         if (!requestFocus()) return
         if (contentList.isEmpty()) {
@@ -227,6 +229,7 @@ class TTSReadAloudService : BaseReadAloudService() {
 
     @Synchronized
     override fun playStop() {
+        playbackRequested = false
         playbackSessionId.incrementAndGet()
         speakJob?.cancel()
         textToSpeech?.runCatching {
