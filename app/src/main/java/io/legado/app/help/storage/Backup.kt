@@ -213,10 +213,11 @@ object Backup {
         workingZipFile: File = File(zipFilePath),
     ): Boolean {
         LogUtils.d(TAG, "开始备份 path:$path")
-        val enabledContentKeys = contentKeys?.toMutableSet()
-            ?: BackupConfig.contentKeys.filterTo(hashSetOf()) {
-                BackupConfig.contentIsEnabled(it)
-            }
+        // A pre-restore backup can include more data than the user normally selects.
+        val selectedContentKeys = BackupConfig.contentKeys.filterTo(hashSetOf()) {
+            BackupConfig.contentIsEnabled(it)
+        }
+        val enabledContentKeys = (contentKeys ?: selectedContentKeys).toMutableSet()
         if (lanTransfer) {
             enabledContentKeys.remove(BackupConfig.cookieContentKey)
             enabledContentKeys.remove(BackupConfig.runtimeSourceCacheContentKey)
@@ -349,6 +350,9 @@ object Backup {
         }
         writePreferenceSnapshot(appCtx, backupPath, "config") {
             putInt("readRecordSort", LocalConfig.getInt("readRecordSort", 0))
+            BackupConfig.contentSelectionPrefKeys.forEach { (key, prefKey) ->
+                putBoolean(prefKey, key in selectedContentKeys)
+            }
             preferenceSnapshot.forEach { (key, value) ->
                 if (BackupConfig.keyIsNotIgnore(key) &&
                     (!lanTransfer || key !in lanTransferIgnoredPrefKeys)

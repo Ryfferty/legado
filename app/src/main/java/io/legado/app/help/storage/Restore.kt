@@ -604,6 +604,10 @@ object Restore {
                 }
             }
         }
+        // 备份选项勾选状态只在数据表事务提交后应用，失败回滚时保持本机原选择。
+        restoredPreferences?.let { map ->
+            snapshot.onCommit { BackupConfig.restoreContentSelection(map) }
+        }
         ReadBookConfig.apply {
             comicStyleSelect = appCtx.getPrefInt(PreferKey.comicStyleSelect)
             readStyleSelect = appCtx.getPrefInt(PreferKey.readStyleSelect)
