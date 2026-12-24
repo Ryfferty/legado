@@ -8,8 +8,16 @@ import androidx.preference.Preference
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onData
 import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.Espresso.pressBack
 import androidx.test.espresso.action.ViewActions.click
+import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
+import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.RootMatchers.isDialog
+import androidx.test.espresso.matcher.RootMatchers.isPlatformPopup
+import androidx.test.espresso.matcher.ViewMatchers.isCompletelyDisplayed
+import androidx.test.espresso.matcher.ViewMatchers.isDescendantOfA
+import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
+import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -28,6 +36,7 @@ import io.legado.app.ui.main.my.MyFragment.MyPreferenceFragment
 import io.legado.app.utils.defaultSharedPreferences
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.anything
 import org.junit.After
 import org.junit.Assert.*
@@ -63,6 +72,45 @@ class MyPageCustomizationTest {
         scenario?.close()
         prefs.edit().clear().apply { savedPrefs.forEach { (key, value) -> putValue(key, value) } }.commit()
         LocalConfig.edit().clear().apply { savedLocal.forEach { (key, value) -> putValue(key, value) } }.commit()
+    }
+
+    @Test fun emptyMoreDisappearsAndTheToolbarCanRestoreIt() {
+        openPicker()
+        defaults.forEach(::choose)
+        onView(withText(android.R.string.ok)).inRoot(isDialog()).perform(click())
+        awaitMain { !it.findPreference<Preference>("myMore")!!.isVisible }
+        assertEquals(emptySet<String>(), prefs.getStringSet(PreferKey.myMoreItems, null))
+        scenario!!.recreate()
+        awaitMain { fragment ->
+            !fragment.findPreference<Preference>("myMore")!!.isVisible &&
+                (defaults + "about" + "exit").all { fragment.findPreference<Preference>(it)!!.isVisible }
+        }
+        scenario!!.onActivity { main(it).scrollToPreference("exit") }
+        onView(withText(R.string.exit)).check(matches(isCompletelyDisplayed()))
+        val moreRow = allOf(withText(R.string.reader_menu_more), isDescendantOfA(withId(R.id.pre_fragment)))
+        onView(moreRow).check(doesNotExist())
+        screenshot("my-empty-more-hidden")
+
+        // Obsolete keys from an older configuration must not leave an empty submenu.
+        val stale = setOf("removedItem")
+        prefs.edit().putStringSet(PreferKey.myMoreItems, stale).commit()
+        awaitMain { it.findPreference<MultiSelectListPreference>(PreferKey.myMoreItems)!!.values == stale &&
+            !it.findPreference<Preference>("myMore")!!.isVisible }
+        onView(allOf(withContentDescription(androidx.appcompat.R.string.abc_action_menu_overflow_description),
+            isCompletelyDisplayed())).perform(click())
+        onView(withText(R.string.customize_my)).inRoot(isPlatformPopup()).perform(click())
+        choose("about")
+        onView(withText(android.R.string.ok)).inRoot(isDialog()).perform(click())
+        awaitMain { it.findPreference<Preference>("myMore")!!.isVisible &&
+            !it.findPreference<Preference>("about")!!.isVisible }
+        scenario!!.onActivity { main(it).scrollToPreference("myMore") }
+        onView(moreRow).check(matches(isCompletelyDisplayed())).perform(click())
+        onView(allOf(withText(R.string.about), isDescendantOfA(withId(R.id.configFrameLayout))))
+            .check(matches(isCompletelyDisplayed()))
+        instrumentation.uiAutomation.waitForIdle(100, 5000)
+        screenshot("my-more-restored-about")
+        pressBack()
+        awaitMain { it.isResumed && it.findPreference<Preference>("exit")!!.isVisible }
     }
 
     @Test fun actualPickerMovesOnlySelectedItemsAndMoreKeepsExistingActions() {
