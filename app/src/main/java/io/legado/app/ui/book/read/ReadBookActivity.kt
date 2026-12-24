@@ -357,6 +357,8 @@ class ReadBookActivity : BaseReadBookActivity(),
     }
     private var justInitData: Boolean = false
     private var syncDialog: AlertDialog? = null
+    private var scrolledBook: Book? = null
+    private var lastScrollTime = 0L
     private var paragraphModeActive = false
     private var pausedParagraphViewport: ParagraphReadView.Viewport? = null
     private data class SpokenLocation(val bookUrl: String, val chapterUrl: String, val itemId: String)
@@ -489,7 +491,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         if (request != null && chapter.hasBodyContent && chapter.paragraphItems.isNotEmpty()) {
             if (!paragraphChapterPositioning || !view.isShowing(chapter)) {
                 val item = if (request.forward) chapter.paragraphItems.first() else chapter.paragraphItems.last()
-                ReadBook.durChapterPos = item.chapterPosition
+                ReadBook.setParagraphPosition(item.chapterPosition)
                 ReadBook.book?.config?.paragraphAnchor =
                     Book.ParagraphAnchor(chapter.chapter.url, item.id, item.chapterPosition)
                 paragraphRenderedPosition = item.chapterPosition
@@ -547,7 +549,11 @@ class ReadBookActivity : BaseReadBookActivity(),
         val book = ReadBook.book ?: return
         val anchor = Book.ParagraphAnchor(chapter.chapter.url, item.id, item.chapterPosition)
         val changed = ReadBook.durChapterPos != item.chapterPosition || book.config.paragraphAnchor != anchor
-        ReadBook.durChapterPos = item.chapterPosition
+        ReadBook.setParagraphPosition(item.chapterPosition)
+        if (scrolledBook === book && changed) {
+            ReadBook.markProgressChanged(lastScrollTime)
+            scrolledBook = null
+        }
         paragraphRenderedPosition = item.chapterPosition
         book.config.paragraphAnchor = anchor
         if (changed) {
@@ -685,6 +691,8 @@ class ReadBookActivity : BaseReadBookActivity(),
             onBoundaryChapter = { forward -> changeParagraphChapterAtBoundary(forward) }
             onTopItemChanged = { saveParagraphTop(it) }
             onUserScroll = {
+                scrolledBook = ReadBook.book
+                lastScrollTime = System.currentTimeMillis()
                 binding.readView.markReadPositionChanged()
                 if (BaseReadAloudService.isRun) clearPausedParagraphViewport()
                 if (BaseReadAloudService.isRun && ReadAloud.followReadAloudPosition) {
@@ -819,7 +827,7 @@ class ReadBookActivity : BaseReadBookActivity(),
                 else if (!BaseReadAloudService.isRun) {
                     clearPausedParagraphViewport()
                     ReadBook.book?.let { book ->
-                        ReadBook.openChapter(book.durChapterIndex, book.durChapterPos, success = {
+                        ReadBook.openChapter(book.durChapterIndex, book.durChapterPos, navigation = false, success = {
                             renderParagraphContent()
                             book.config.paragraphAnchor?.let { binding.paragraphReadView.followSpeech(it.itemId) }
                         })
@@ -889,6 +897,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         autoPageStop()
         backupJob?.cancel()
         binding.readView.updateScrollReadPosition()
+        scrolledBook = null
         ReadBook.saveRead()
         ReadBook.cancelPreDownloadTask()
         unregisterReceiver(timeBatteryReceiver)
@@ -2056,6 +2065,7 @@ class ReadBookActivity : BaseReadBookActivity(),
     }
 
     override fun onReadScroll(offset: Int) {
+        binding.readView.onReaderScroll()
         if (BaseReadAloudService.isRun && !isAutoPage) {
             ReadAloud.detachReadAloudFollow()
             aloudControls.onMovement(-offset * 100f / ChapterProvider.visibleHeight.coerceAtLeast(1))
@@ -3419,20 +3429,28 @@ class ReadBookActivity : BaseReadBookActivity(),
         backupJob = lifecycleScope.launch(IO) {
             delay(300000)
             ReadBook.book?.let {
-                AppWebDav.uploadBookProgress(it)
-                ensureActive()
-                it.update()
+                if (AppConfig.syncBookProgressPlus) {
+                    ReadBook.syncProgress()
+                } else {
+                    AppWebDav.uploadBookProgress(it)
+                    ensureActive()
+                    it.update()
+                }
                 Backup.autoBack(this@ReadBookActivity)
             }
         }
     }
 
     override fun sureNewProgress(progress: BookProgress) {
+        val target = ReadBook.book ?: return
         syncDialog?.dismiss()
         syncDialog = alert(R.string.get_book_progress) {
-            setMessage(R.string.cloud_progress_exceeds_current)
+            setMessage(if (AppConfig.syncBookProgressPlus) R.string.cloud_progress_differs
+                else R.string.cloud_progress_exceeds_current)
             okButton {
+                if (ReadBook.book !== target) return@okButton
                 cancelParagraphChapterNavigation()
+                scrolledBook = null
                 ReadAloud.detachReadAloudFollow()
                 ReadBook.setProgress(progress)
             }
@@ -3594,7 +3612,11 @@ class ReadBookActivity : BaseReadBookActivity(),
                     )
                 ) {
                     ReadBook.curTextChapter?.let { textChapter ->
+                        val previous = ReadBook.durChapterPos
                         ReadBook.durChapterPos = chapterStart
+                        if (previous != chapterStart && lastReadAloudChapterIndex == ReadBook.durChapterIndex) {
+                            ReadBook.markProgressChanged()
+                        }
                         val pageIndex = ReadBook.durPageIndex
                         val aloudSpanStart = chapterStart - textChapter.getReadLength(pageIndex)
                         val page = textChapter.getPage(pageIndex)
