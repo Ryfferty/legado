@@ -66,6 +66,14 @@ object CookieStore : CookieManagerInterface {
         saveCookie(url, mergeCookie(url, cookie))
     }
 
+    /**
+     * 丢弃 [url] 所属域名在内存中的 Cookie，后续读取回落到数据库。
+     * 恢复失败回滚时使用：数据库事务已经撤销写入的 Cookie，内存缓存需要同步失效。
+     */
+    internal fun evictCookieMemory(url: String) {
+        CacheManager.deleteMemory("${NetworkUtils.getSubDomain(url)}_cookie")
+    }
+
     private fun mergeCookie(url: String, cookie: String): String {
         return mergeCookieValues(getCookieNoSession(url), cookie)
     }

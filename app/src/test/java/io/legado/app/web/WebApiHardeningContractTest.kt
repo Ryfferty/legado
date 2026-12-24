@@ -11,8 +11,9 @@ import java.io.File
  * - `webDangerousOps` 默认开启（决策 D2），且不随备份导出/恢复；
  * - 上游的令牌轮换 / 外置令牌文件 / Keystore 手动令牌 / 启动调用一律不得进入 fork（决策 D5）；
  * - 新接口 `/backup`、`/restoreBackup*`、`/searchBook`、`/llms.txt` 的守卫与顺序；
- * - 恢复流程先校验、再恢复前备份、最后才恢复；进入恢复后不可取消，所有数据表在同一事务内写入，
- *   恢复出错时自动用恢复前备份回滚，失败不破坏现有数据（v2 D3）。
+ * - 恢复流程先校验、再恢复前备份、最后才恢复；进入恢复后不可取消，媒体与配置先应用并登记快照，
+ *   所有数据表（含封面规则、自动任务规则）在同一事务内写入，事务提交后只做尽力执行的收尾；
+ *   恢复出错时已应用的媒体与配置由快照撤销，接口再自动用恢复前备份回滚，失败不破坏现有数据（v2 D3）。
  */
 class WebApiHardeningContractTest {
 
@@ -260,12 +261,13 @@ class WebApiHardeningContractTest {
     @Test
     fun `restore writes every table in one transaction and rollback reuses the restore path`() {
         val restore = projectFile("app/src/main/java/io/legado/app/help/storage/Restore.kt")
-        val transactionStart = restore.indexOf("val replacedReplaceRules = appDb.withTransaction {")
+        val transactionStart = restore.indexOf("replacedReplaceRules = appDb.withTransaction {")
         val databaseCall = restore.indexOf("restoreDatabase(")
         val databaseStart = restore.indexOf("private suspend fun restoreDatabase(")
         val databaseEnd = restore.indexOf("private inline fun <reified T> fileToListT(")
         val unpackedStart = restore.indexOf("private suspend fun restoreUnpacked(")
         val restoreStart = restore.indexOf("private suspend fun restore(\n")
+        val applyStart = restore.indexOf("private fun applyRestoredFiles(")
         val rollbackStart = restore.indexOf("suspend fun rollbackOrThrow(")
         val rollbackEnd = restore.indexOf("private fun extractBackup(")
         assertTrue(transactionStart >= 0)
@@ -274,20 +276,47 @@ class WebApiHardeningContractTest {
         assertTrue(databaseEnd > databaseStart)
         assertTrue(unpackedStart >= 0)
         assertTrue(restoreStart > unpackedStart)
+        assertTrue(applyStart > restoreStart)
         assertTrue(rollbackStart >= 0)
         assertTrue(rollbackEnd > rollbackStart)
 
-        // 所有数据表在同一个数据库事务内写入：任一表写入失败、或事务开始前被取消时整体回滚
-        val restoreBody = restore.substring(restoreStart, databaseStart)
-        assertTrue(restoreBody.indexOf("appDb.withTransaction {") >= 0)
-        // 替换规则的预览样例存放在偏好而不是数据库：等事务提交后再写，回滚时不留下孤儿样例
-        assertTrue(restoreBody.contains("replacedReplaceRules?.let { (rules, insertedIds) ->"))
-        assertTrue(restoreBody.indexOf("ReplacePreviewConfig.saveImportedSamples(") > restoreBody.indexOf("appDb.withTransaction {"))
-        // 媒体与偏好配置先于数据表恢复：它们出错时数据库尚未被改动，事务失败时也不会留下已写入的表
-        val transactionAt = restoreBody.indexOf("appDb.withTransaction {")
-        assertTrue(restoreBody.indexOf("restoreBackupMediaDirectory(File(path), appCtx.externalFiles, \"covers\")") in 0 until transactionAt)
-        assertTrue(restoreBody.indexOf("backgroundRestoreResult?.getOrThrow()") in 0 until transactionAt)
-        assertTrue(restoreBody.indexOf("edit.apply()") in 0 until transactionAt)
+        // 恢复分三步：应用媒体与配置（登记快照）→ 数据库事务 → 提交后的收尾。
+        // 媒体与配置在事务之前应用；它们或事务本身失败时，数据库保持恢复前的状态，
+        // 已应用的媒体与配置由快照撤销（RestoreSnapshot.kt）。
+        val restoreBody = restore.substring(restoreStart, applyStart)
+        assertTrue(restoreBody.contains("restoreWithSnapshot("))
+        assertOrder(
+            restoreBody,
+            "applyNonDatabase = {",
+            "applyRestoredFiles(",
+            "commitDatabase = { checkCancelled ->",
+            "replacedReplaceRules = appDb.withTransaction {",
+            "restoreDatabase(",
+            "afterCommit = { finishRestore(replacedReplaceRules, notifySuccess) }",
+        )
+        // 媒体、配置文件、偏好都在 applyRestoredFiles 中应用，并且先登记到快照
+        val applyBody = restore.substring(applyStart, restore.indexOf("private fun restoreMediaDirectory("))
+        assertOrder(
+            applyBody,
+            "snapshot.onRollback(\"阅读界面配置\")",
+            "restoreMediaDirectory(snapshot, backupRoot, externalFiles, \"covers\", \"封面\")",
+            "restoreMediaDirectory(snapshot, backupRoot, externalFiles, readRecordCoverDirectory, \"阅读记录封面\")",
+            "restoreMediaDirectory(snapshot, backupRoot, externalFiles, \"bg\", \"阅读背景\")",
+            "snapshot.replaceFile(File(ThemeConfig.configFilePath), source)",
+            "snapshot.replaceFile(File(ReadBookConfig.configFilePath), source)",
+            "snapshot.replaceFile(File(ReadBookConfig.shareConfigFilePath), source)",
+            "snapshot.editPreferences(appCtx.defaultSharedPreferences) {",
+            "snapshot.editPreferences(\n" +
+                "                appCtx.getSharedPreferences(VIDEO_PREF_NAME, Context.MODE_PRIVATE)",
+            "ReadBookConfig.normalizeUnderlineConfigAfterRestore()",
+        )
+        // 替换规则的预览样例存放在偏好而不是数据库：等事务提交后尽力写入，失败只记录日志
+        val finishBody = restore.substring(
+            restore.indexOf("private suspend fun finishRestore("),
+            databaseStart,
+        )
+        assertTrue(finishBody.contains("replacedReplaceRules?.let { (rules, insertedIds) ->"))
+        assertTrue(finishBody.contains("ReplacePreviewConfig.saveImportedSamples("))
         // 数据库阶段是挂起函数但不切换调度器：唯一的挂起 DAO 调用由 Room 在事务线程上直接执行，
         // 保证所有表写入落在同一个事务里
         val databaseBody = restore.substring(databaseStart, databaseEnd)
@@ -301,7 +330,8 @@ class WebApiHardeningContractTest {
         assertTrue(unpackedBody.indexOf("currentCoroutineContext().ensureActive()") >= 0)
         assertTrue(unpackedBody.indexOf("currentCoroutineContext().ensureActive()") < unpackedBody.indexOf("withContext(NonCancellable)"))
         assertTrue(unpackedBody.contains("if (lanTransfer || uncancellable)"))
-        // 应用内恢复保持可由用户取消：默认参数不改，取消时数据库写入由事务整体回滚
+        // 应用内恢复保持可由用户取消：默认参数不改，取消时数据库写入由事务整体撤销，
+        // 已应用的媒体与配置由快照恢复
         assertTrue(restore.contains("uncancellable: Boolean = false,"))
         assertTrue(restore.contains("notifySuccess: Boolean = true,"))
         assertTrue(restore.contains("restoreUnpacked(Backup.backupPath)"))
@@ -314,6 +344,129 @@ class WebApiHardeningContractTest {
         assertTrue(rollbackBody.contains("LocalConfig.lastBackup = lastBackup"))
         assertTrue(rollbackBody.contains("restoreOrThrow("))
     }
+
+    @Test
+    fun `every database write happens inside the single restore transaction`() {
+        val restore = projectFile("app/src/main/java/io/legado/app/help/storage/Restore.kt")
+        val restoreStart = restore.indexOf("private suspend fun restore(\n")
+        val databaseStart = restore.indexOf("private suspend fun restoreDatabase(")
+        val databaseEnd = restore.indexOf("private inline fun <reified T> fileToListT(")
+        assertTrue(restoreStart >= 0 && databaseStart > restoreStart && databaseEnd > databaseStart)
+
+        // 恢复流程（restore、应用媒体与配置、提交后的收尾）中只允许一处数据库访问：开启事务本身
+        val orchestration = restore.substring(restoreStart, databaseStart).withoutComments()
+        assertEquals(
+            listOf("appDb.withTransaction"),
+            Regex("appDb\\.[A-Za-z]+").findAll(orchestration).map { it.value }.toList(),
+        )
+        // 事务体之后的辅助函数（旧版高亮归属）只读取数据库
+        val helpers = restore.substring(databaseEnd)
+        assertFalse(Regex("Dao\\.(insert|upsert|update|delete|deleteAll|replaceAll|restore)").containsMatchIn(helpers))
+        // 事务体内包含全部数据库写入，包括原先写在事务之外的封面规则（caches 表）与自动任务规则
+        val databaseBody = restore.substring(databaseStart, databaseEnd)
+        assertTrue(databaseBody.contains("BookCover.saveCoverRule(it)"))
+        assertTrue(databaseBody.contains("appDb.autoTaskRuleDao.upsert(*restoredAutoTasks.toTypedArray())"))
+        assertTrue(databaseBody.contains("CookieStore.restoreCookie(cookie.url, cookie.cookie)"))
+        assertTrue(databaseBody.contains("applyLegacyHighlightOwners(highlights)"))
+
+        // 事务提交之后没有任何数据库写入；收尾步骤全部尽力执行，失败只记录日志
+        val finishBody = restore.substring(
+            restore.indexOf("private suspend fun finishRestore("),
+            databaseStart,
+        ).withoutComments()
+        assertFalse(Regex("appDb\\.[A-Za-z]").containsMatchIn(finishBody))
+        assertFalse(Regex("[A-Za-z]+Dao\\.").containsMatchIn(finishBody))
+        assertOrder(
+            finishBody,
+            "bestEffort(\"保存替换规则预览样例\")",
+            "ReplacePreviewConfig.saveImportedSamples(",
+            "bestEffort(\"刷新自动任务调度\") { AutoTaskScheduler.refresh(appCtx) }",
+            "bestEffort(\"提示恢复成功\")",
+            "bestEffort(\"切换应用图标\")",
+            "bestEffort(\"同步壁纸主题\") { WallpaperTheme.syncWithPreferences(appCtx) }",
+            "bestEffort(\"应用主题\") { ThemeConfig.applyDayNight(appCtx) }",
+        )
+        // 提交后的步骤一旦抛出异常，由 restoreWithSnapshot 兜底记录而不是向外抛出；
+        // 提交阶段整体不响应取消，取消只在事务内的写表之间由 checkCancelled 生效
+        val snapshot = projectFile("app/src/main/java/io/legado/app/help/storage/RestoreSnapshot.kt")
+        val commitOrder = snapshot.substringAfter("internal suspend fun restoreWithSnapshot(")
+        assertOrder(
+            commitOrder,
+            "applyNonDatabase()",
+            "withContext(NonCancellable) {\n" +
+                "            commitDatabase { callerContext.ensureActive() }",
+            "committed = true",
+            "if (!committed)",
+            "withContext(NonCancellable) { snapshot.rollback() }",
+            "throw cause",
+            "withContext(NonCancellable) { finishCommit(snapshot, afterCommit, onAfterCommitFailure) }",
+            "snapshot.commit()",
+            "afterCommit()",
+            "catch (error: Throwable)",
+            "onAfterCommitFailure(error)",
+        )
+        // 事务体内每张表写入之前都检查调用方是否取消；取消只在写表之间生效，不会在提交之后回滚
+        assertTrue(databaseBody.contains("checkCancelled: () -> Unit,"))
+        assertTrue(Regex("\\n\\s+checkCancelled\\(\\)").findAll(databaseBody).count() >= 20)
+        assertTrue(restore.contains("restoredCoverRule,\n                        checkCancelled,\n"))
+    }
+
+    @Test
+    fun `restore replaces config files atomically and fails loudly instead of losing them`() {
+        val restore = projectFile("app/src/main/java/io/legado/app/help/storage/Restore.kt")
+        val snapshot = projectFile("app/src/main/java/io/legado/app/help/storage/RestoreSnapshot.kt")
+
+        // 不再“先删除原文件再复制”，主题与阅读界面配置也不再吞掉异常
+        assertFalse(restore.contains("FileUtils.delete(ThemeConfig.configFilePath)"))
+        assertFalse(restore.contains("FileUtils.delete(ReadBookConfig.configFilePath)"))
+        assertFalse(restore.contains("FileUtils.delete(ReadBookConfig.shareConfigFilePath)"))
+        val applyBody = restore.substring(
+            restore.indexOf("private fun applyRestoredFiles("),
+            restore.indexOf("private fun restoreMediaDirectory("),
+        )
+        listOf(
+            "ThemeConfig.configFilePath",
+            "ReadBookConfig.configFilePath",
+            "ReadBookConfig.shareConfigFilePath",
+        ).forEach { pathConstant ->
+            val call = "snapshot.replaceFile(File($pathConstant), source)"
+            assertTrue("缺少原子替换：$pathConstant", applyBody.contains(call))
+            val before = applyBody.substringBefore(call).takeLast(120)
+            assertTrue("$pathConstant 的替换包在吞异常的 runCatching 中", !before.contains("runCatching"))
+            assertTrue("$pathConstant 必须在备份文件存在时才替换", before.contains("?.let { source ->"))
+        }
+        // 替换本身先写同目录临时文件再重命名，任何一步失败都不删除原文件
+        val atomicWrite = snapshot.substringAfter("private fun writeAtomically(")
+            .substringBefore("internal fun restorePreferences(")
+        assertTrue(atomicWrite.contains("File.createTempFile("))
+        assertTrue(atomicWrite.contains("temporary.renameTo(target)"))
+        assertFalse(atomicWrite.contains("target.delete()"))
+        // 快照回滚写回原内容、整体恢复偏好、撤销媒体合并与内存缓存
+        assertTrue(restore.contains("undoRetainedMediaRestore(externalFiles, directoryName, existed)"))
+        assertTrue(restore.contains("discardRetainedMediaRestore(externalFiles, directoryName)"))
+        assertTrue(restore.contains("BookCover.clearCoverRuleMemoryCache()"))
+        assertTrue(restore.contains("CookieStore.evictCookieMemory(it.url)"))
+        assertTrue(restore.contains("ThemeConfig.reloadConfigs()"))
+        assertTrue(snapshot.contains("fun editPreferences("))
+        assertTrue(snapshot.contains("restorePreferences(preferences, original)"))
+    }
+
+    private fun assertOrder(source: String, vararg expected: String) {
+        var position = -1
+        expected.forEach { text ->
+            val next = source.indexOf(text)
+            assertTrue("缺少或顺序不对：$text", next > position)
+            position = next
+        }
+    }
+
+    /** 去掉注释行：契约断言只针对代码，注释里提到的方法名不算数 */
+    private fun String.withoutComments(): String = lineSequence()
+        .filterNot { line ->
+            val trimmed = line.trimStart()
+            trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")
+        }
+        .joinToString("\n")
 
     @Test
     fun `restart after restore is opt in and reuses the app restart path`() {

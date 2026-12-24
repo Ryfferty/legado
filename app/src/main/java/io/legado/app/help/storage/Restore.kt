@@ -167,9 +167,14 @@ object Restore {
     /**
      * 恢复备份，失败时抛出异常（已在等待锁时被取消的恢复不会执行）。
      *
+     * 数据表在同一个数据库事务内写入；媒体、配置文件与偏好在事务之前应用并登记快照，
+     * 事务提交之前失败或被取消时，数据库与这些非数据库数据都保持恢复前的状态（见 [restore]）。
+     * 事务提交之后只剩尽力执行的收尾，不再抛出异常。
+     *
      * @param uncancellable 进入恢复后不再响应协程取消：Web 恢复接口使用，
-     *   客户端断开也不能让恢复半途而废。应用内恢复保持可由用户取消，
-     *   取消时数据库写入由 [restore] 中的事务整体回滚。
+     *   客户端断开也不能让恢复半途而废。应用内恢复保持可由用户取消：取消在数据库事务的写表之间生效，
+     *   此时数据库写入由 [restore] 中的事务整体撤销，已应用的媒体与配置由快照恢复；
+     *   最后一张表开始写入后不再中止，恢复会完整提交。
      * @param notifySuccess 恢复成功后是否提示“恢复成功”，自动回滚时为 false。
      */
     suspend fun restoreOrThrow(
@@ -262,7 +267,12 @@ object Restore {
         } else {
             restore(path, lanTransfer, notifySuccess)
         }
-        LocalConfig.lastBackup = System.currentTimeMillis()
+        // 数据表已经提交，更新“上次备份时间”只是收尾：失败也只记录日志，不作为恢复失败处理。
+        runCatching {
+            LocalConfig.lastBackup = System.currentTimeMillis()
+        }.onFailure {
+            AppLog.put("更新上次备份时间出错，已忽略\n${it.localizedMessage}", it)
+        }
     }
 
     private suspend fun restore(
@@ -308,192 +318,274 @@ object Restore {
             null
         }
         val restoredAutoTasks = fileToListT<AutoTaskRule>(path, "autoTask.json")
-        // 封面、阅读记录封面与阅读背景先于数据表恢复：媒体目录恢复自带暂存与回滚，
-        // 这一步失败时尚未改动数据库与偏好，现有数据不受影响。
-        val coverRestoreResult =
-            restoreBackupMediaDirectory(File(path), appCtx.externalFiles, "covers")
-            .onFailure {
-                AppLog.put("恢复封面图片出错\n${it.localizedMessage}", it)
-            }
-        val backgroundRestoreResult = if (!BackupConfig.ignoreReadConfig) {
-            restoreBackupMediaDirectory(File(path), appCtx.externalFiles, "bg")
-                .onFailure {
-                    AppLog.put("恢复阅读背景图片出错\n${it.localizedMessage}", it)
+        val restoredCoverRule = File(path, BookCover.configFileName).takeIf { it.exists() }?.let { file ->
+            kotlin.runCatching { file.readText() }
+                .onFailure { AppLog.put("恢复封面规则出错\n${it.localizedMessage}", it) }
+                .getOrNull()
+        }
+        // 封面规则与 Cookie 的内存副本会在数据表事务内被改写；事务撤销后这些内存副本需要一并失效。
+        val snapshot = RestoreStateSnapshot { message, error -> AppLog.put(message, error) }
+        restoredCoverRule?.let {
+            snapshot.onRollback("封面规则内存缓存") { BookCover.clearCoverRuleMemoryCache() }
+        }
+        restoredCookies
+            ?.filter { cookie -> cookie.url.isNotBlank() && '|' !in cookie.url }
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { cookies ->
+                snapshot.onRollback("Cookie 内存缓存") {
+                    cookies.forEach { CookieStore.evictCookieMemory(it.url) }
                 }
-        } else {
-            null
+            }
+        var replacedReplaceRules: Pair<List<ReplaceRule>, List<Long>>? = null
+        // 第二步应用媒体、配置文件与偏好，每一处改动都先登记到快照、可以撤销；
+        // 第三步在同一个数据库事务内写入全部数据表。事务提交之前任何一步失败或被取消时，
+        // 数据库保持恢复前的状态（事务未提交或已撤销），非数据库数据由快照恢复到恢复前的状态；
+        // 事务提交之后只剩下尽力执行的收尾，不会再触发调用方的回滚。
+        restoreWithSnapshot(
+            snapshot = snapshot,
+            applyNonDatabase = {
+                applyRestoredFiles(
+                    path,
+                    lanTransfer,
+                    aes,
+                    snapshot,
+                    restoredPreferences,
+                    restoredVideoPreferences,
+                )
+            },
+            commitDatabase = { checkCancelled ->
+                replacedReplaceRules = appDb.withTransaction {
+                    restoreDatabase(
+                        path,
+                        backupRoot,
+                        lanTransfer,
+                        aes,
+                        restoredCookies,
+                        restoredRuntimeSourceCaches,
+                        restoredAutoTasks,
+                        restoredCoverRule,
+                        checkCancelled,
+                    )
+                }
+            },
+            afterCommit = { finishRestore(replacedReplaceRules, notifySuccess) },
+            onAfterCommitFailure = {
+                AppLog.put("恢复收尾出错，已忽略\n${it.localizedMessage}", it)
+            },
+        )
+    }
+
+    /**
+     * 应用媒体、配置文件与偏好，所有改动都先登记到 [snapshot]。
+     *
+     * 本函数不挂起，调用方被取消也不会停在两步之间。这里的任何失败、以及随后数据表事务的失败，
+     * 都会由 [RestoreStateSnapshot.rollback] 把已应用的改动撤销，然后原样抛出原因。
+     */
+    private fun applyRestoredFiles(
+        path: String,
+        lanTransfer: Boolean,
+        aes: BackupAES,
+        snapshot: RestoreStateSnapshot,
+        restoredPreferences: Map<String, *>?,
+        restoredVideoPreferences: Map<String, *>?,
+    ) {
+        val backupRoot = File(path)
+        val externalFiles = appCtx.externalFiles
+        // 回滚按登记的逆序执行。“重新加载到内存”要读回恢复前的文件与偏好，
+        // 所以必须先于对应的文件、偏好改动登记，回滚时才会排在它们之后。
+        if (!BackupConfig.ignoreReadConfig || restoredPreferences != null) {
+            snapshot.onRollback("阅读界面配置") {
+                ReadBookConfig.initConfigs()
+                ReadBookConfig.initShareConfig()
+                ReadBookConfig.apply {
+                    comicStyleSelect = appCtx.getPrefInt(PreferKey.comicStyleSelect)
+                    readStyleSelect = appCtx.getPrefInt(PreferKey.readStyleSelect)
+                    shareLayout = appCtx.getPrefBoolean(PreferKey.shareLayout)
+                    hideStatusBar = appCtx.getPrefBoolean(PreferKey.hideStatusBar)
+                    hideNavigationBar = appCtx.getPrefBoolean(PreferKey.hideNavigationBar)
+                    autoReadSpeed = appCtx.getPrefInt(PreferKey.autoReadSpeed, 46)
+                }
+            }
         }
-        coverRestoreResult.getOrThrow()
-        restoreBackupMediaDirectory(File(path), appCtx.externalFiles, readRecordCoverDirectory).getOrThrow()
-        backgroundRestoreResult?.getOrThrow()
-        File(path, DirectLinkUpload.ruleFileName).takeIf {
+        File(backupRoot, ThemeConfig.configFileName).takeIf { it.exists() }?.let {
+            snapshot.onRollback("主题配置") { ThemeConfig.reloadConfigs() }
+        }
+        // 封面、阅读记录封面与阅读背景先于数据表恢复：合并前的原目录保留到数据表事务提交，
+        // 事务失败时由 [undoRetainedMediaRestore] 换回。
+        restoreMediaDirectory(snapshot, backupRoot, externalFiles, "covers", "封面")
+        restoreMediaDirectory(snapshot, backupRoot, externalFiles, readRecordCoverDirectory, "阅读记录封面")
+        if (!BackupConfig.ignoreReadConfig) {
+            restoreMediaDirectory(snapshot, backupRoot, externalFiles, "bg", "阅读背景")
+        }
+        File(backupRoot, DirectLinkUpload.ruleFileName).takeIf {
             !lanTransfer && it.exists()
-        }?.runCatching {
-            val json = readText()
-            ACache.get(cacheDir = false).put(DirectLinkUpload.ruleFileName, json)
-        }?.onFailure {
-            AppLog.put("恢复直链上传出错\n${it.localizedMessage}", it)
+        }?.let { file ->
+            runCatching {
+                val cache = ACache.get(cacheDir = false)
+                val previous = cache.getAsString(DirectLinkUpload.ruleFileName)
+                val json = file.readText()
+                snapshot.onRollback("直链上传规则") {
+                    if (previous == null) {
+                        cache.remove(DirectLinkUpload.ruleFileName)
+                    } else {
+                        cache.put(DirectLinkUpload.ruleFileName, previous)
+                    }
+                }
+                cache.put(DirectLinkUpload.ruleFileName, json)
+            }.onFailure {
+                AppLog.put("恢复直链上传出错\n${it.localizedMessage}", it)
+            }
         }
-        //恢复主题配置
-        File(path, ThemeConfig.configFileName).takeIf {
+        //恢复主题配置：先把备份文件复制到临时文件再替换，失败时原文件保持不变并向外抛出
+        File(backupRoot, ThemeConfig.configFileName).takeIf {
             it.exists()
-        }?.runCatching {
-            FileUtils.delete(ThemeConfig.configFilePath)
-            copyTo(File(ThemeConfig.configFilePath))
+        }?.let { source ->
+            snapshot.replaceFile(File(ThemeConfig.configFilePath), source)
             ThemeConfig.upConfig()
-        }?.onFailure {
-            AppLog.put("恢复主题出错\n${it.localizedMessage}", it)
-        }
-        File(path, BookCover.configFileName).takeIf {
-            it.exists()
-        }?.runCatching {
-            val json = readText()
-            BookCover.saveCoverRule(json)
-        }?.onFailure {
-            AppLog.put("恢复封面规则出错\n${it.localizedMessage}", it)
         }
         if (!BackupConfig.ignoreReadConfig) {
-            //恢复阅读界面配置
-            File(path, ReadBookConfig.configFileName).takeIf {
+            //恢复阅读界面配置：同主题配置，失败时原文件保持不变并向外抛出
+            File(backupRoot, ReadBookConfig.configFileName).takeIf {
                 it.exists()
-            }?.runCatching {
-                FileUtils.delete(ReadBookConfig.configFilePath)
-                copyTo(File(ReadBookConfig.configFilePath))
+            }?.let { source ->
+                snapshot.replaceFile(File(ReadBookConfig.configFilePath), source)
                 ReadBookConfig.initConfigs()
-            }?.onFailure {
-                AppLog.put("恢复阅读界面出错\n${it.localizedMessage}", it)
             }
-            File(path, ReadBookConfig.shareConfigFileName).takeIf {
+            File(backupRoot, ReadBookConfig.shareConfigFileName).takeIf {
                 it.exists()
-            }?.runCatching {
-                FileUtils.delete(ReadBookConfig.shareConfigFilePath)
-                copyTo(File(ReadBookConfig.shareConfigFilePath))
+            }?.let { source ->
+                snapshot.replaceFile(File(ReadBookConfig.shareConfigFilePath), source)
                 // The restored readStyleSelect preference is applied below.
                 // Normalize only after that preference is available so a
                 // previous device's selected style cannot overwrite every
                 // style's underline settings during restore.
                 ReadBookConfig.initShareConfig(normalizeUnderline = false)
-            }?.onFailure {
-                AppLog.put("恢复阅读界面出错\n${it.localizedMessage}", it)
             }
         }
         //AppWebDav.downBgs()
         restoredPreferences?.let { map ->
-            val edit = appCtx.defaultSharedPreferences.edit()
-
-            map.forEach { (key, value) ->
-                if (BackupConfig.keyIsNotIgnore(key) &&
-                    (!lanTransfer || key !in lanTransferIgnoredPrefKeys)
-                ) {
-                    when (key) {
-                        "readRecordSort" -> (value as? Int)?.let {
-                            LocalConfig.edit().putInt(key, it.coerceIn(0, 2)).apply()
-                        }
-                        PreferKey.readRecordCover,
-                        PreferKey.readRecordCoverDark -> {
-                            val coverPath = (value as? String)?.let {
-                                remapRestoredCoverPath(it, File(path), appCtx.externalFiles)
-                            }
-                            if (coverPath == null) edit.remove(key) else edit.putString(key, coverPath)
-                        }
-                        PreferKey.coverFont -> {
-                            val fontBackup = File(path, BookCover.fontBackupFileName)
-                            val fontPath = if (value is String && value.isNotBlank() && fontBackup.isFile) {
-                                fontBackup.inputStream().use { input ->
-                                    installFontFile(input, BookCover.fontBackupFileName,
-                                        File(appCtx.externalFiles, "font")) {
-                                        runCatching { Typeface.createFromFile(it) }.isSuccess
-                                    }.absolutePath
-                                }
-                            } else (value as? String).orEmpty().takeIf { File(it).isFile }.orEmpty()
-                            edit.putString(key, fontPath)
-                        }
-                        PreferKey.webDavPassword -> {
-                            kotlin.runCatching {
-                                aes.decryptStr(value.toString())
-                            }.getOrNull()?.let {
-                                edit.putString(key, it)
-                            } ?: let {
-                                if (appCtx.getPrefString(PreferKey.webDavPassword)
-                                        .isNullOrBlank()
-                                ) {
-                                    edit.putString(key, value.toString())
+            snapshot.editPreferences(appCtx.defaultSharedPreferences) {
+                map.forEach { (key, value) ->
+                    if (BackupConfig.keyIsNotIgnore(key) &&
+                        (!lanTransfer || key !in lanTransferIgnoredPrefKeys)
+                    ) {
+                        when (key) {
+                            "readRecordSort" -> (value as? Int)?.let {
+                                snapshot.editPreferences(LocalConfig) {
+                                    putInt(key, it.coerceIn(0, 2))
                                 }
                             }
-                        }
+                            PreferKey.readRecordCover,
+                            PreferKey.readRecordCoverDark -> {
+                                val coverPath = (value as? String)?.let {
+                                    remapRestoredCoverPath(it, File(path), appCtx.externalFiles)
+                                }
+                                if (coverPath == null) remove(key) else putString(key, coverPath)
+                            }
+                            PreferKey.coverFont -> {
+                                val fontBackup = File(path, BookCover.fontBackupFileName)
+                                val fontDirectory = File(appCtx.externalFiles, "font")
+                                val fontPath = if (value is String && value.isNotBlank() && fontBackup.isFile) {
+                                    val installedBefore = fontDirectory.list()?.toSet()
+                                    fontBackup.inputStream().use { input ->
+                                        installFontFile(input, BookCover.fontBackupFileName, fontDirectory) {
+                                            runCatching { Typeface.createFromFile(it) }.isSuccess
+                                        }.absolutePath
+                                    }.also { installed ->
+                                        // 本次新安装的字体文件在回滚时删除
+                                        snapshot.deleteOnRollback(File(installed), installedBefore)
+                                    }
+                                } else (value as? String).orEmpty().takeIf { File(it).isFile }.orEmpty()
+                                putString(key, fontPath)
+                            }
+                            PreferKey.webDavPassword -> {
+                                kotlin.runCatching {
+                                    aes.decryptStr(value.toString())
+                                }.getOrNull()?.let {
+                                    putString(key, it)
+                                } ?: let {
+                                    if (appCtx.getPrefString(PreferKey.webDavPassword)
+                                            .isNullOrBlank()
+                                    ) {
+                                        putString(key, value.toString())
+                                    }
+                                }
+                            }
 
-                        else -> when (value) {
-                            is Int -> edit.putInt(key, value)
-                            is Boolean -> edit.putBoolean(key, value)
-                            is Long -> edit.putLong(key, value)
-                            is Float -> edit.putFloat(key, value)
-                            is String -> edit.putString(key, value)
-                            is Set<*> -> {
-                                @Suppress("UNCHECKED_CAST")
-                                edit.putStringSet(key, value as Set<String>)
+                            else -> when (value) {
+                                is Int -> putInt(key, value)
+                                is Boolean -> putBoolean(key, value)
+                                is Long -> putLong(key, value)
+                                is Float -> putFloat(key, value)
+                                is String -> putString(key, value)
+                                is Set<*> -> {
+                                    @Suppress("UNCHECKED_CAST")
+                                    putStringSet(key, value as Set<String>)
+                                }
                             }
                         }
                     }
                 }
-            }
-            if (PreferKey.bookshelfReadProgressMode !in map &&
-                PreferKey.showBookshelfReadProgress in map
-            ) {
-                val legacyEnabled = when (val value = map[PreferKey.showBookshelfReadProgress]) {
-                    is Boolean -> value
-                    is String -> value.toBooleanStrictOrNull()
-                    else -> null
+                if (PreferKey.bookshelfReadProgressMode !in map &&
+                    PreferKey.showBookshelfReadProgress in map
+                ) {
+                    val legacyEnabled = when (val value = map[PreferKey.showBookshelfReadProgress]) {
+                        is Boolean -> value
+                        is String -> value.toBooleanStrictOrNull()
+                        else -> null
+                    }
+                    legacyEnabled?.let { enabled ->
+                        putInt(
+                            PreferKey.bookshelfReadProgressMode,
+                            if (enabled) {
+                                BookshelfReadProgressMode.STANDARD
+                            } else {
+                                BookshelfReadProgressMode.HIDDEN
+                            },
+                        )
+                    }
                 }
-                legacyEnabled?.let { enabled ->
-                    edit.putInt(
-                        PreferKey.bookshelfReadProgressMode,
-                        if (enabled) {
-                            BookshelfReadProgressMode.STANDARD
-                        } else {
-                            BookshelfReadProgressMode.HIDDEN
-                        },
-                    )
+                if (!BackupConfig.ignoreReadConfig &&
+                    PreferKey.showReadTitleChapterNameOnly !in map
+                ) {
+                    putBoolean(PreferKey.showReadTitleChapterNameOnly, false)
+                }
+                if (PreferKey.showExploreCategories !in map) {
+                    putBoolean(PreferKey.showExploreCategories, false)
+                }
+                if (BackupConfig.keyIsNotIgnore(PreferKey.coverTitleAdaptive) &&
+                    PreferKey.coverTitleAdaptive !in map
+                ) {
+                    putBoolean(PreferKey.coverTitleAdaptive, true)
+                }
+                if (BackupConfig.keyIsNotIgnore(PreferKey.coverCustomFontSize) &&
+                    PreferKey.coverCustomFontSize !in map
+                ) {
+                    putBoolean(PreferKey.coverCustomFontSize, false)
+                }
+                if (BackupConfig.keyIsNotIgnore(PreferKey.coverFont) && PreferKey.coverFont !in map) {
+                    remove(PreferKey.coverFont)
+                }
+                if (PreferKey.myMoreItems !in map) remove(PreferKey.myMoreItems)
+                if (PreferKey.autoBackup !in map) putBoolean(PreferKey.autoBackup, true)
+                if (PreferKey.autoBackupWebDav !in map) putBoolean(PreferKey.autoBackupWebDav, true)
+                if (PreferKey.autoBackupIntervalDays !in map) putInt(PreferKey.autoBackupIntervalDays, 1)
+                if ("readRecordSimpleLayout" !in map) putBoolean("readRecordSimpleLayout", true)
+                if ("readRecordUseDays" !in map) putBoolean("readRecordUseDays", false)
+                if ("readRecordShowSeconds" !in map) putBoolean("readRecordShowSeconds", true)
+                if ("readRecordFixedCard" !in map) putBoolean("readRecordFixedCard", true)
+                for (key in listOf(PreferKey.readRecordCover, PreferKey.readRecordCoverDark)) {
+                    if (key !in map && BackupConfig.keyIsNotIgnore(key)) remove(key)
+                }
+                if (!BackupConfig.ignoreReadConfig && PreferKey.mangaRightToLeft !in map) {
+                    putBoolean(PreferKey.mangaRightToLeft, false)
                 }
             }
-            if (!BackupConfig.ignoreReadConfig &&
-                PreferKey.showReadTitleChapterNameOnly !in map
-            ) {
-                edit.putBoolean(PreferKey.showReadTitleChapterNameOnly, false)
-            }
-            if (PreferKey.showExploreCategories !in map) {
-                edit.putBoolean(PreferKey.showExploreCategories, false)
-            }
-            if (BackupConfig.keyIsNotIgnore(PreferKey.coverTitleAdaptive) &&
-                PreferKey.coverTitleAdaptive !in map
-            ) {
-                edit.putBoolean(PreferKey.coverTitleAdaptive, true)
-            }
-            if (BackupConfig.keyIsNotIgnore(PreferKey.coverCustomFontSize) &&
-                PreferKey.coverCustomFontSize !in map
-            ) {
-                edit.putBoolean(PreferKey.coverCustomFontSize, false)
-            }
-            if (BackupConfig.keyIsNotIgnore(PreferKey.coverFont) && PreferKey.coverFont !in map) {
-                edit.remove(PreferKey.coverFont)
-            }
-            if (PreferKey.myMoreItems !in map) edit.remove(PreferKey.myMoreItems)
-            if (PreferKey.autoBackup !in map) edit.putBoolean(PreferKey.autoBackup, true)
-            if (PreferKey.autoBackupWebDav !in map) edit.putBoolean(PreferKey.autoBackupWebDav, true)
-            if (PreferKey.autoBackupIntervalDays !in map) edit.putInt(PreferKey.autoBackupIntervalDays, 1)
-            if ("readRecordSimpleLayout" !in map) edit.putBoolean("readRecordSimpleLayout", true)
-            if ("readRecordUseDays" !in map) edit.putBoolean("readRecordUseDays", false)
-            if ("readRecordShowSeconds" !in map) edit.putBoolean("readRecordShowSeconds", true)
-            if ("readRecordFixedCard" !in map) edit.putBoolean("readRecordFixedCard", true)
-            for (key in listOf(PreferKey.readRecordCover, PreferKey.readRecordCoverDark)) {
-                if (key !in map && BackupConfig.keyIsNotIgnore(key)) edit.remove(key)
-            }
-            if (!BackupConfig.ignoreReadConfig && PreferKey.mangaRightToLeft !in map) {
-                edit.putBoolean(PreferKey.mangaRightToLeft, false)
-            }
-            edit.apply()
         }
         restoredVideoPreferences?.let { map ->
-            appCtx.getSharedPreferences(VIDEO_PREF_NAME, Context.MODE_PRIVATE).edit().apply {
+            snapshot.editPreferences(
+                appCtx.getSharedPreferences(VIDEO_PREF_NAME, Context.MODE_PRIVATE)
+            ) {
                 map.forEach { (key, value) ->
                     when (value) {
                         is Int -> putInt(key, value)
@@ -507,7 +599,6 @@ object Restore {
                         }
                     }
                 }
-                apply()
             }
         }
         ReadBookConfig.apply {
@@ -521,34 +612,76 @@ object Restore {
         if (!BackupConfig.ignoreReadConfig) {
             ReadBookConfig.normalizeUnderlineConfigAfterRestore()
         }
-        // 媒体与配置已恢复完毕，最后在同一个数据库事务内写入所有数据表：任一表写入失败
-        // （或调用方在事务开始前被取消）时整体回滚，现有书架、书源、阅读进度等保持恢复前的状态。
-        val replacedReplaceRules = appDb.withTransaction {
-            restoreDatabase(
-                path,
-                backupRoot,
-                lanTransfer,
-                aes,
-                restoredCookies,
-                restoredRuntimeSourceCaches,
-            )
-        }
-        // 替换规则的预览样例存放在偏好而不是数据库：等事务提交后再写，回滚时不会留下孤儿样例。
-        replacedReplaceRules?.let { (rules, insertedIds) ->
-            ReplacePreviewConfig.saveImportedSamples(rules, insertedIds, clearMissing = true)
-        }
-        if (!restoredAutoTasks.isNullOrEmpty()) {
-            appDb.autoTaskRuleDao.upsert(*restoredAutoTasks.toTypedArray())
-        }
-        AutoTaskScheduler.refresh(appCtx)
-        if (notifySuccess) appCtx.toastOnUi(R.string.restore_success)
-        withContext(Main) {
-            delay(100)
-            if (!BuildConfig.DEBUG) {
-                LauncherIconHelp.changeIcon(appCtx.getPrefString(PreferKey.launcherIcon))
+    }
+
+    /**
+     * 合并一个媒体目录，并把它登记到 [snapshot]：
+     * 已有目录被合并时，合并前的原目录保留到事务提交（提交后删除，失败时换回）；
+     * 原本没有的目录由本次恢复新建，失败时删除。
+     */
+    private fun restoreMediaDirectory(
+        snapshot: RestoreStateSnapshot,
+        backupRoot: File,
+        externalFiles: File,
+        directoryName: String,
+        label: String,
+    ) {
+        val existed = File(externalFiles, directoryName).exists()
+        val merged = restoreBackupMediaDirectory(backupRoot, externalFiles, directoryName, keepPrevious = true)
+            .onFailure {
+                AppLog.put("恢复${label}图片出错\n${it.localizedMessage}", it)
             }
-            WallpaperTheme.syncWithPreferences(appCtx)
-            ThemeConfig.applyDayNight(appCtx)
+            .getOrThrow()
+        val previousKept = File(externalFiles, ".$directoryName.previous").exists()
+        if (previousKept || (merged && !existed)) {
+            snapshot.onRollback("$label 目录") {
+                undoRetainedMediaRestore(externalFiles, directoryName, existed)
+            }
+        }
+        if (previousKept) {
+            snapshot.onCommit { discardRetainedMediaRestore(externalFiles, directoryName) }
+        }
+    }
+
+    /**
+     * 事务提交后的收尾。数据库、媒体与配置此时已经恢复完成，这里的步骤一律尽力执行：
+     * 任何一步失败都只记录日志、不再向外抛出，因此不会进入调用方的失败回滚。
+     */
+    private suspend fun finishRestore(
+        replacedReplaceRules: Pair<List<ReplaceRule>, List<Long>>?,
+        notifySuccess: Boolean,
+    ) {
+        // 替换规则的预览样例存放在偏好而不是数据库：预览样例只是本地示例，随收尾尽力写入，
+        // 失败不影响已提交的替换规则。
+        bestEffort("保存替换规则预览样例") {
+            replacedReplaceRules?.let { (rules, insertedIds) ->
+                ReplacePreviewConfig.saveImportedSamples(rules, insertedIds, clearMissing = true)
+            }
+        }
+        // 自动任务规则已经随数据表提交，这里只重新计算调度时间。
+        bestEffort("刷新自动任务调度") { AutoTaskScheduler.refresh(appCtx) }
+        bestEffort("提示恢复成功") {
+            if (notifySuccess) appCtx.toastOnUi(R.string.restore_success)
+        }
+        runCatching {
+            withContext(Main) {
+                delay(100)
+                bestEffort("切换应用图标") {
+                    if (!BuildConfig.DEBUG) {
+                        LauncherIconHelp.changeIcon(appCtx.getPrefString(PreferKey.launcherIcon))
+                    }
+                }
+                bestEffort("同步壁纸主题") { WallpaperTheme.syncWithPreferences(appCtx) }
+                bestEffort("应用主题") { ThemeConfig.applyDayNight(appCtx) }
+            }
+        }.onFailure {
+            AppLog.put("恢复后刷新界面出错，已忽略\n${it.localizedMessage}", it)
+        }
+    }
+
+    private inline fun bestEffort(step: String, block: () -> Unit) {
+        runCatching(block).onFailure {
+            AppLog.put("恢复收尾（$step）出错，已忽略\n${it.localizedMessage}", it)
         }
     }
 
@@ -558,7 +691,11 @@ object Restore {
      * 只做数据库写入与读取，不切换调度器；其中唯一的挂起调用是 `keyboardAssistsDao.deleteAll()`，
      * Room 在事务线程上直接执行它，不会脱离当前事务。
      *
-     * 返回替换规则及其插入后的 id，供事务提交后再保存预览样例；备份中没有替换规则时返回 null。
+     * [checkCancelled] 在每张表写入之前检查调用方是否已取消（应用内恢复可由用户取消）。
+     * 取消时它抛出的异常会让事务整体撤销，调用方随后用快照还原媒体与配置；
+     * 最后一张表写入之后不再检查，因此事务一旦开始写完就会完整提交。
+     *
+     * 返回替换规则及其插入后的 id，供事务提交后保存预览样例；备份中没有替换规则时返回 null。
      */
     private suspend fun restoreDatabase(
         path: String,
@@ -567,8 +704,12 @@ object Restore {
         aes: BackupAES,
         restoredCookies: List<Cookie>?,
         restoredRuntimeSourceCaches: List<Cache>?,
+        restoredAutoTasks: List<AutoTaskRule>?,
+        restoredCoverRule: String?,
+        checkCancelled: () -> Unit,
     ): Pair<List<ReplaceRule>, List<Long>>? {
         val restoredBookUrls = hashSetOf<String>()
+        checkCancelled()
         fileToListT<Book>(path, "bookshelf.json")?.let {
             it.forEach { book ->
                 if (lanTransfer) book.variable = null
@@ -608,12 +749,15 @@ object Restore {
             }
             appDb.bookDao.insert(*newBooks.toTypedArray())
         }
+        checkCancelled()
         fileToListT<BookMemo>(path, "bookMemo.json")?.let { memos ->
             appDb.bookMemoDao.restore(memos.filter { it.bookUrl in restoredBookUrls })
         }
+        checkCancelled()
         fileToListT<Bookmark>(path, "bookmark.json")?.let {
             appDb.bookmarkDao.insert(*it.toTypedArray())
         }
+        checkCancelled()
         fileToListT<BookHighlight>(path, "highlight.json")?.let { highlights ->
             kotlin.runCatching {
                 applyLegacyHighlightStyles(File(path, "highlight.json").readText(), highlights)
@@ -623,6 +767,7 @@ object Restore {
                 AppLog.put("恢复高亮出错\n${it.localizedMessage}", it)
             }
         }
+        checkCancelled()
         fileToListT<HighlightRule>(path, "highlightRule.json")?.let { rules ->
             kotlin.runCatching {
                 appDb.highlightRuleDao.replaceAll(rules.map(HighlightRule::normalizeForRestore))
@@ -630,6 +775,7 @@ object Restore {
                 AppLog.put("恢复高亮规则出错\n${it.localizedMessage}", it)
             }
         }
+        checkCancelled()
         fileToListT<BookGroup>(path, "bookGroup.json")?.let { groups ->
             groups.forEach { group ->
                 group.cover = group.cover?.let { coverPath ->
@@ -638,6 +784,7 @@ object Restore {
             }
             appDb.bookGroupDao.insert(*groups.toTypedArray())
         }
+        checkCancelled()
         fileToListT<BookSource>(path, "bookSource.json")?.let {
             appDb.bookSourceDao.insert(*it.toTypedArray())
         } ?: run {
@@ -647,38 +794,49 @@ object Restore {
                 ImportOldData.importOldSource(json)
             }
         }
+        checkCancelled()
         fileToListT<RssSource>(path, "rssSources.json")?.let {
             appDb.rssSourceDao.insert(*it.toTypedArray())
         }
+        checkCancelled()
         fileToListT<RssStar>(path, "rssStar.json")?.let {
             appDb.rssStarDao.insert(*it.toTypedArray())
         }
         var replacedReplaceRules: Pair<List<ReplaceRule>, List<Long>>? = null
+        checkCancelled()
         fileToListT<ReplaceRule>(path, "replaceRule.json")?.let {
             val insertedIds = appDb.replaceRuleDao.insert(*it.toTypedArray())
             replacedReplaceRules = it to insertedIds
         }
+        checkCancelled()
         fileToListT<SearchKeyword>(path, "searchHistory.json")?.let {
             appDb.searchKeywordDao.insert(*it.toTypedArray())
         }
+        checkCancelled()
         fileToListT<RuleSub>(path, "sourceSub.json")?.let {
             appDb.ruleSubDao.insert(*it.toTypedArray())
         }
+        checkCancelled()
         fileToListT<TxtTocRule>(path, "txtTocRule.json")?.let {
             appDb.txtTocRuleDao.insert(*it.toTypedArray())
         }
+        checkCancelled()
         fileToListT<HttpTTS>(path, "httpTTS.json")?.let {
             appDb.httpTTSDao.insert(*it.toTypedArray())
         }
+        checkCancelled()
         fileToListT<DictRule>(path, "dictRule.json")?.let {
             appDb.dictRuleDao.insert(*it.toTypedArray())
         }
+        checkCancelled()
         fileToListT<KeyboardAssist>(path, "keyboardAssists.json")?.let {
             appDb.keyboardAssistsDao.deleteAll() //先删除所有,保证和备份数据一样
             appDb.keyboardAssistsDao.insert(*it.toTypedArray())
         }
+        checkCancelled()
         fileToListT<ReadRecord>(path, "readRecord.json")?.let {
             it.forEach { readRecord ->
+                checkCancelled()
                 // Older backups omitted the device id; treat them as local records.
                 val normalizedRecord = if (readRecord.deviceId.isBlank()) {
                     readRecord.copy(deviceId = androidId)
@@ -697,6 +855,7 @@ object Restore {
                 }
             }
         }
+        checkCancelled()
         File(path, "servers.json").takeIf {
             !lanTransfer && it.exists()
         }?.runCatching {
@@ -710,6 +869,7 @@ object Restore {
         }?.onFailure {
             AppLog.put("恢复服务器配置出错\n${it.localizedMessage}", it)
         }
+        checkCancelled()
         restoredCookies?.filter { cookie -> cookie.url.isNotBlank() }?.forEach { cookie ->
             if ('|' in cookie.url) {
                 appDb.cookieDao.insert(cookie)
@@ -717,10 +877,19 @@ object Restore {
                 CookieStore.restoreCookie(cookie.url, cookie.cookie)
             }
         }
+        checkCancelled()
         restoredRuntimeSourceCaches?.takeIf { it.isNotEmpty() }?.let { caches ->
             // REPLACE updates matching keys while leaving local-only runtime entries intact.
             appDb.cacheDao.insert(*caches.toTypedArray())
             AppCacheManager.clearSourceVariables()
+        }
+        // 封面规则保存在 caches 表、自动任务规则保存在 auto_task_rules 表：
+        // 与上面的数据表在同一个事务内写入，任一写入失败时一并撤销。
+        checkCancelled()
+        restoredCoverRule?.let { BookCover.saveCoverRule(it) }
+        checkCancelled()
+        if (!restoredAutoTasks.isNullOrEmpty()) {
+            appDb.autoTaskRuleDao.upsert(*restoredAutoTasks.toTypedArray())
         }
         return replacedReplaceRules
     }

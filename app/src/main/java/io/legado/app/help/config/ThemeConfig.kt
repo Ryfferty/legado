@@ -146,6 +146,16 @@ object ThemeConfig {
         addConfigs(getConfigs())
     }
 
+    /**
+     * 丢弃内存中的主题列表，重新从配置文件读取（文件不存在时回到默认主题）。
+     * 恢复失败回滚时使用：配置文件已经还原，这里让内存与文件保持一致。
+     */
+    internal fun reloadConfigs() {
+        val configs = getConfigs() ?: DefaultData.themeConfigs
+        configList.clear()
+        configList.addAll(configs)
+    }
+
     fun save() {
         val json = GSON.toJson(configList)
         FileUtils.delete(configFilePath)

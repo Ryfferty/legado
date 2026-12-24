@@ -270,6 +270,14 @@ object BookCover {
         CacheManager.put(coverRuleConfigKey, json)
     }
 
+    /**
+     * 丢弃内存中的封面规则，后续读取回落到数据库。
+     * 恢复失败回滚时使用：数据库事务已经撤销写入的封面规则，内存缓存需要同步失效。
+     */
+    internal fun clearCoverRuleMemoryCache() {
+        CacheManager.deleteMemory(coverRuleConfigKey)
+    }
+
     fun delCoverRule() {
         CacheManager.delete(coverRuleConfigKey)
     }

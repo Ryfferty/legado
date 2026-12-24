@@ -13,7 +13,7 @@
 
 ## 静态工具（50 个，按 17 + 9 + 13 + 10 + 1 分组）
 
-本 fork 的宿主静态注册 **50** 个工具；扩展包 manifest 声明的动态工具另行追加，不计入这 50 个。全部工具（含动态包工具）都受全局 `X-Legado-Token`、Host/Origin 校验与包授权约束；`tool.annotations` 只是提示，不是授权依据。
+本 fork 的宿主静态注册 **50** 个工具；扩展包 manifest 声明的动态工具另行追加，不计入这 50 个。令牌保护开启时，全部工具（含动态包工具）都受全局 `X-Legado-Token` 约束；无论是否开启令牌保护，Host/Origin 校验始终生效，动态包工具另受包授权约束。`tool.annotations` 只是提示，不是授权依据。
 
 ### 书源、调试、Cookie 与阅读（17）
 
@@ -66,7 +66,7 @@
 
 已安装且启用的扩展包可以在 manifest 的 `mcpTools` 中声明动态工具，由宿主注册到同一个 MCP 服务（工具名不得命中 50 个宿主保留名，大小写不敏感）。
 
-- 动态工具统一走既有 `LEGACY` 授权语义，仍受全局 `X-Legado-Token`、Host/Origin 校验与包授权约束；声明为写的工具默认不授权，需要 `pack_set_write_tool` 显式开启，并遵循包自身的隔离与权限模型。
+- 动态工具统一走既有 `LEGACY` 授权语义：令牌保护开启时仍受全局 `X-Legado-Token` 约束，无论是否开启令牌保护都受 Host/Origin 校验与包授权约束；声明为写的工具默认不授权，需要 `pack_set_write_tool` 显式开启，并遵循包自身的隔离与权限模型。
 - 禁用、卸载或升级扩展包会立即撤销对应工具注册；动态包工具的调用结果除统一封套外还含 `requestId` 与 `elapsedMs`。
 - 请求携带 `_meta.progressToken` 时，动态工具每次调用发送开始/结束两条日志（logger=`legado.pack_tool`）与进度通知；当前没有逐行进度事件。
 

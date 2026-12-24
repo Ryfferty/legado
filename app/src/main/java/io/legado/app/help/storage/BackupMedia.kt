@@ -102,11 +102,16 @@ private fun File.directoryBytes(): Long {
 /**
  * Merges a restored media directory only after it has been copied completely.
  * Staging and rollback directories live beside the target so renames stay on one volume.
+ *
+ * [keepPrevious] 为 true 时保留保存着合并前内容的 `.<directoryName>.previous` 目录，
+ * 供 [undoRetainedMediaRestore] 在随后的恢复步骤失败时撤销这次合并；
+ * 调用方在恢复成功后必须调用 [discardRetainedMediaRestore] 删除它。
  */
 internal fun restoreBackupMediaDirectory(
     backupRoot: File,
     externalFilesRoot: File,
     directoryName: String,
+    keepPrevious: Boolean = false,
 ): Result<Boolean> {
     require(directoryName in backupMediaDirectoryNames)
     externalFilesRoot.mkdirs()
@@ -115,6 +120,8 @@ internal fun restoreBackupMediaDirectory(
     val staging = File(externalFilesRoot, ".$directoryName.restore")
     val previous = File(externalFilesRoot, ".$directoryName.previous")
     staging.deleteRecursively()
+    // 上次撤销合并在移开合并结果之后被中断时留下的副本
+    File(externalFilesRoot, ".$directoryName.undo").deleteRecursively()
     if (!target.exists() && previous.exists()) {
         if (!previous.renameTo(target)) {
             return Result.failure(
@@ -160,7 +167,7 @@ internal fun restoreBackupMediaDirectory(
         if (!staging.renameTo(target)) {
             error("Unable to activate restored $directoryName")
         }
-        previous.deleteRecursively()
+        if (!keepPrevious) previous.deleteRecursively()
         true
     }.onFailure {
         staging.deleteRecursively()
@@ -169,4 +176,46 @@ internal fun restoreBackupMediaDirectory(
             previous.renameTo(target)
         }
     }
+}
+
+/**
+ * 撤销 [restoreBackupMediaDirectory] 以 `keepPrevious = true` 完成的合并。
+ *
+ * 合并前的原目录被保留时，把它换回去并删除合并结果：先把合并结果移开、再换回原目录、最后才删除，
+ * 任何一步失败时原目录仍保留在 `.<directoryName>.previous`，不会被删除。
+ * [existedBefore] 为 false 表示该目录原本不存在、由这次恢复新建，此时直接删除它。
+ * 原目录没有被保留（合并前的目录就是合并结果，例如中断后的重试）时不做任何事。
+ */
+internal fun undoRetainedMediaRestore(
+    externalFilesRoot: File,
+    directoryName: String,
+    existedBefore: Boolean,
+) {
+    require(directoryName in backupMediaDirectoryNames)
+    val target = File(externalFilesRoot, directoryName)
+    val previous = File(externalFilesRoot, ".$directoryName.previous")
+    val discarded = File(externalFilesRoot, ".$directoryName.undo")
+    if (!previous.exists()) {
+        if (!existedBefore) target.deleteRecursively()
+        return
+    }
+    discarded.deleteRecursively()
+    if (target.exists()) {
+        if (!target.renameTo(discarded)) {
+            throw IllegalStateException("Unable to set aside restored $directoryName")
+        }
+        if (!previous.renameTo(target)) {
+            discarded.renameTo(target)
+            throw IllegalStateException("Unable to recover current $directoryName")
+        }
+    } else if (!previous.renameTo(target)) {
+        throw IllegalStateException("Unable to recover current $directoryName")
+    }
+    discarded.deleteRecursively()
+}
+
+/** 恢复成功后删除为回滚保留的原目录副本；没有保留时不做任何事。 */
+internal fun discardRetainedMediaRestore(externalFilesRoot: File, directoryName: String) {
+    require(directoryName in backupMediaDirectoryNames)
+    File(externalFilesRoot, ".$directoryName.previous").deleteRecursively()
 }

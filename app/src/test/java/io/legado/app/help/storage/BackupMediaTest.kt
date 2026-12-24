@@ -303,6 +303,89 @@ class BackupMediaTest {
         assertFalse(externalRoot.resolve(".covers.previous").exists())
     }
 
+    @Test
+    fun theOriginalDirectoryIsKeptUntilTheRestoreCommits() = withTempDirectory { root ->
+        val backupRoot = root.resolve("backup").apply { mkdirs() }
+        backupRoot.resolve("covers").mkdirs()
+        backupRoot.resolve("covers/new.cover").writeText("new")
+        val externalRoot = root.resolve("external")
+        externalRoot.resolve("covers").mkdirs()
+        externalRoot.resolve("covers/old.cover").writeText("old")
+
+        assertTrue(
+            restoreBackupMediaDirectory(backupRoot, externalRoot, "covers", keepPrevious = true).getOrThrow()
+        )
+        // 合并结果已经生效，合并前的原目录仍然保留
+        assertTrue(externalRoot.resolve("covers/new.cover").exists())
+        assertTrue(externalRoot.resolve(".covers.previous/old.cover").exists())
+        assertFalse(externalRoot.resolve(".covers.previous/new.cover").exists())
+
+        discardRetainedMediaRestore(externalRoot, "covers")
+
+        assertFalse(externalRoot.resolve(".covers.previous").exists())
+        assertEquals(listOf("new.cover", "old.cover"), externalRoot.resolve("covers").list()!!.sorted())
+    }
+
+    @Test
+    fun undoPutsBackTheMediaDirectoryThatExistedBeforeTheRestore() = withTempDirectory { root ->
+        val backupRoot = root.resolve("backup").apply { mkdirs() }
+        backupRoot.resolve("bg").mkdirs()
+        backupRoot.resolve("bg/shared.png").writeText("backup")
+        backupRoot.resolve("bg/added.png").writeText("added")
+        val externalRoot = root.resolve("external")
+        externalRoot.resolve("bg").mkdirs()
+        externalRoot.resolve("bg/shared.png").writeText("current")
+        externalRoot.resolve("bg/kept.png").writeText("kept")
+
+        assertTrue(
+            restoreBackupMediaDirectory(backupRoot, externalRoot, "bg", keepPrevious = true).getOrThrow()
+        )
+        assertEquals("backup", externalRoot.resolve("bg/shared.png").readText())
+        assertTrue(externalRoot.resolve("bg/added.png").exists())
+
+        undoRetainedMediaRestore(externalRoot, "bg", existedBefore = true)
+
+        // 被备份覆盖的文件换回原内容，备份新增的文件被移除，原有文件不受影响
+        assertEquals(listOf("kept.png", "shared.png"), externalRoot.resolve("bg").list()!!.sorted())
+        assertEquals("current", externalRoot.resolve("bg/shared.png").readText())
+        assertFalse(externalRoot.resolve(".bg.previous").exists())
+        assertFalse(externalRoot.resolve(".bg.undo").exists())
+        assertFalse(externalRoot.resolve(".bg.restore").exists())
+    }
+
+    @Test
+    fun undoRemovesAMediaDirectoryCreatedByTheRestore() = withTempDirectory { root ->
+        val backupRoot = root.resolve("backup").apply { mkdirs() }
+        backupRoot.resolve("covers").mkdirs()
+        backupRoot.resolve("covers/new.cover").writeText("new")
+        val externalRoot = root.resolve("external").apply { mkdirs() }
+
+        assertTrue(
+            restoreBackupMediaDirectory(backupRoot, externalRoot, "covers", keepPrevious = true).getOrThrow()
+        )
+        assertTrue(externalRoot.resolve("covers/new.cover").exists())
+
+        undoRetainedMediaRestore(externalRoot, "covers", existedBefore = false)
+
+        assertFalse(externalRoot.resolve("covers").exists())
+    }
+
+    @Test
+    fun undoWithoutAChangedDirectoryLeavesTheMergedResultAlone() = withTempDirectory { root ->
+        val backupRoot = root.resolve("backup").apply { mkdirs() }
+        val externalRoot = root.resolve("external")
+        externalRoot.resolve("covers").mkdirs()
+        externalRoot.resolve("covers/old.cover").writeText("old")
+
+        assertFalse(
+            restoreBackupMediaDirectory(backupRoot, externalRoot, "covers", keepPrevious = true).getOrThrow()
+        )
+        undoRetainedMediaRestore(externalRoot, "covers", existedBefore = true)
+
+        assertEquals("old", externalRoot.resolve("covers/old.cover").readText())
+        assertFalse(externalRoot.resolve(".covers.previous").exists())
+    }
+
     private fun withTempDirectory(block: (java.io.File) -> Unit) {
         val root = Files.createTempDirectory("backup-media-test").toFile()
         try {
