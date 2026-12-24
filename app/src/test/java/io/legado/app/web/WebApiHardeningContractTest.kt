@@ -310,10 +310,13 @@ class WebApiHardeningContractTest {
                 "                appCtx.getSharedPreferences(VIDEO_PREF_NAME, Context.MODE_PRIVATE)",
             "ReadBookConfig.normalizeUnderlineConfigAfterRestore()",
         )
-        // 替换规则的预览样例存放在偏好而不是数据库：等事务提交后尽力写入，失败只记录日志
+        // 替换规则的预览样例存放在偏好而不是数据库：等事务提交后尽力写入，失败只记录日志。
+        // 收尾函数排在数据表恢复及其辅助函数之后（与执行顺序一致），区间取到 object 结束后的首个顶层函数之前
+        val finishEnd = restore.indexOf("internal fun applyLegacyHighlightStyles(")
+        assertTrue(finishEnd > restore.indexOf("private suspend fun finishRestore("))
         val finishBody = restore.substring(
             restore.indexOf("private suspend fun finishRestore("),
-            databaseStart,
+            finishEnd,
         )
         assertTrue(finishBody.contains("replacedReplaceRules?.let { (rules, insertedIds) ->"))
         assertTrue(finishBody.contains("ReplacePreviewConfig.saveImportedSamples("))
@@ -369,10 +372,13 @@ class WebApiHardeningContractTest {
         assertTrue(databaseBody.contains("CookieStore.restoreCookie(cookie.url, cookie.cookie)"))
         assertTrue(databaseBody.contains("applyLegacyHighlightOwners(highlights)"))
 
-        // 事务提交之后没有任何数据库写入；收尾步骤全部尽力执行，失败只记录日志
+        // 事务提交之后没有任何数据库写入；收尾步骤全部尽力执行，失败只记录日志。
+        // 区间与上一用例相同：收尾函数位于数据表恢复及其辅助函数之后
+        val finishEnd = restore.indexOf("internal fun applyLegacyHighlightStyles(")
+        assertTrue(finishEnd > restore.indexOf("private suspend fun finishRestore("))
         val finishBody = restore.substring(
             restore.indexOf("private suspend fun finishRestore("),
-            databaseStart,
+            finishEnd,
         ).withoutComments()
         assertFalse(Regex("appDb\\.[A-Za-z]").containsMatchIn(finishBody))
         assertFalse(Regex("[A-Za-z]+Dao\\.").containsMatchIn(finishBody))

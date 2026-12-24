@@ -465,6 +465,9 @@ object Restore {
         //AppWebDav.downBgs()
         restoredPreferences?.let { map ->
             snapshot.editPreferences(appCtx.defaultSharedPreferences) {
+                // lambda 的接收者就是 SharedPreferences.Editor；沿用上游的变量名 edit 调用各写方法，
+                // 便于与上游 Restore.kt 逐行对照（上游契约测试按 edit.putX(...) 定位恢复默认值）。
+                val edit = this
                 map.forEach { (key, value) ->
                     if (BackupConfig.keyIsNotIgnore(key) &&
                         (!lanTransfer || key !in lanTransferIgnoredPrefKeys)
@@ -480,7 +483,7 @@ object Restore {
                                 val coverPath = (value as? String)?.let {
                                     remapRestoredCoverPath(it, File(path), appCtx.externalFiles)
                                 }
-                                if (coverPath == null) remove(key) else putString(key, coverPath)
+                                if (coverPath == null) edit.remove(key) else edit.putString(key, coverPath)
                             }
                             PreferKey.coverFont -> {
                                 val fontBackup = File(path, BookCover.fontBackupFileName)
@@ -496,31 +499,31 @@ object Restore {
                                         snapshot.deleteOnRollback(File(installed), installedBefore)
                                     }
                                 } else (value as? String).orEmpty().takeIf { File(it).isFile }.orEmpty()
-                                putString(key, fontPath)
+                                edit.putString(key, fontPath)
                             }
                             PreferKey.webDavPassword -> {
                                 kotlin.runCatching {
                                     aes.decryptStr(value.toString())
                                 }.getOrNull()?.let {
-                                    putString(key, it)
+                                    edit.putString(key, it)
                                 } ?: let {
                                     if (appCtx.getPrefString(PreferKey.webDavPassword)
                                             .isNullOrBlank()
                                     ) {
-                                        putString(key, value.toString())
+                                        edit.putString(key, value.toString())
                                     }
                                 }
                             }
 
                             else -> when (value) {
-                                is Int -> putInt(key, value)
-                                is Boolean -> putBoolean(key, value)
-                                is Long -> putLong(key, value)
-                                is Float -> putFloat(key, value)
-                                is String -> putString(key, value)
+                                is Int -> edit.putInt(key, value)
+                                is Boolean -> edit.putBoolean(key, value)
+                                is Long -> edit.putLong(key, value)
+                                is Float -> edit.putFloat(key, value)
+                                is String -> edit.putString(key, value)
                                 is Set<*> -> {
                                     @Suppress("UNCHECKED_CAST")
-                                    putStringSet(key, value as Set<String>)
+                                    edit.putStringSet(key, value as Set<String>)
                                 }
                             }
                         }
@@ -535,7 +538,7 @@ object Restore {
                         else -> null
                     }
                     legacyEnabled?.let { enabled ->
-                        putInt(
+                        edit.putInt(
                             PreferKey.bookshelfReadProgressMode,
                             if (enabled) {
                                 BookshelfReadProgressMode.STANDARD
@@ -548,37 +551,37 @@ object Restore {
                 if (!BackupConfig.ignoreReadConfig &&
                     PreferKey.showReadTitleChapterNameOnly !in map
                 ) {
-                    putBoolean(PreferKey.showReadTitleChapterNameOnly, false)
+                    edit.putBoolean(PreferKey.showReadTitleChapterNameOnly, false)
                 }
                 if (PreferKey.showExploreCategories !in map) {
-                    putBoolean(PreferKey.showExploreCategories, false)
+                    edit.putBoolean(PreferKey.showExploreCategories, false)
                 }
                 if (BackupConfig.keyIsNotIgnore(PreferKey.coverTitleAdaptive) &&
                     PreferKey.coverTitleAdaptive !in map
                 ) {
-                    putBoolean(PreferKey.coverTitleAdaptive, true)
+                    edit.putBoolean(PreferKey.coverTitleAdaptive, true)
                 }
                 if (BackupConfig.keyIsNotIgnore(PreferKey.coverCustomFontSize) &&
                     PreferKey.coverCustomFontSize !in map
                 ) {
-                    putBoolean(PreferKey.coverCustomFontSize, false)
+                    edit.putBoolean(PreferKey.coverCustomFontSize, false)
                 }
                 if (BackupConfig.keyIsNotIgnore(PreferKey.coverFont) && PreferKey.coverFont !in map) {
-                    remove(PreferKey.coverFont)
+                    edit.remove(PreferKey.coverFont)
                 }
-                if (PreferKey.myMoreItems !in map) remove(PreferKey.myMoreItems)
-                if (PreferKey.autoBackup !in map) putBoolean(PreferKey.autoBackup, true)
-                if (PreferKey.autoBackupWebDav !in map) putBoolean(PreferKey.autoBackupWebDav, true)
-                if (PreferKey.autoBackupIntervalDays !in map) putInt(PreferKey.autoBackupIntervalDays, 1)
-                if ("readRecordSimpleLayout" !in map) putBoolean("readRecordSimpleLayout", true)
-                if ("readRecordUseDays" !in map) putBoolean("readRecordUseDays", false)
-                if ("readRecordShowSeconds" !in map) putBoolean("readRecordShowSeconds", true)
-                if ("readRecordFixedCard" !in map) putBoolean("readRecordFixedCard", true)
+                if (PreferKey.myMoreItems !in map) edit.remove(PreferKey.myMoreItems)
+                if (PreferKey.autoBackup !in map) edit.putBoolean(PreferKey.autoBackup, true)
+                if (PreferKey.autoBackupWebDav !in map) edit.putBoolean(PreferKey.autoBackupWebDav, true)
+                if (PreferKey.autoBackupIntervalDays !in map) edit.putInt(PreferKey.autoBackupIntervalDays, 1)
+                if ("readRecordSimpleLayout" !in map) edit.putBoolean("readRecordSimpleLayout", true)
+                if ("readRecordUseDays" !in map) edit.putBoolean("readRecordUseDays", false)
+                if ("readRecordShowSeconds" !in map) edit.putBoolean("readRecordShowSeconds", true)
+                if ("readRecordFixedCard" !in map) edit.putBoolean("readRecordFixedCard", true)
                 for (key in listOf(PreferKey.readRecordCover, PreferKey.readRecordCoverDark)) {
-                    if (key !in map && BackupConfig.keyIsNotIgnore(key)) remove(key)
+                    if (key !in map && BackupConfig.keyIsNotIgnore(key)) edit.remove(key)
                 }
                 if (!BackupConfig.ignoreReadConfig && PreferKey.mangaRightToLeft !in map) {
-                    putBoolean(PreferKey.mangaRightToLeft, false)
+                    edit.putBoolean(PreferKey.mangaRightToLeft, false)
                 }
             }
         }
@@ -640,48 +643,6 @@ object Restore {
         }
         if (previousKept) {
             snapshot.onCommit { discardRetainedMediaRestore(externalFiles, directoryName) }
-        }
-    }
-
-    /**
-     * 事务提交后的收尾。数据库、媒体与配置此时已经恢复完成，这里的步骤一律尽力执行：
-     * 任何一步失败都只记录日志、不再向外抛出，因此不会进入调用方的失败回滚。
-     */
-    private suspend fun finishRestore(
-        replacedReplaceRules: Pair<List<ReplaceRule>, List<Long>>?,
-        notifySuccess: Boolean,
-    ) {
-        // 替换规则的预览样例存放在偏好而不是数据库：预览样例只是本地示例，随收尾尽力写入，
-        // 失败不影响已提交的替换规则。
-        bestEffort("保存替换规则预览样例") {
-            replacedReplaceRules?.let { (rules, insertedIds) ->
-                ReplacePreviewConfig.saveImportedSamples(rules, insertedIds, clearMissing = true)
-            }
-        }
-        // 自动任务规则已经随数据表提交，这里只重新计算调度时间。
-        bestEffort("刷新自动任务调度") { AutoTaskScheduler.refresh(appCtx) }
-        bestEffort("提示恢复成功") {
-            if (notifySuccess) appCtx.toastOnUi(R.string.restore_success)
-        }
-        runCatching {
-            withContext(Main) {
-                delay(100)
-                bestEffort("切换应用图标") {
-                    if (!BuildConfig.DEBUG) {
-                        LauncherIconHelp.changeIcon(appCtx.getPrefString(PreferKey.launcherIcon))
-                    }
-                }
-                bestEffort("同步壁纸主题") { WallpaperTheme.syncWithPreferences(appCtx) }
-                bestEffort("应用主题") { ThemeConfig.applyDayNight(appCtx) }
-            }
-        }.onFailure {
-            AppLog.put("恢复后刷新界面出错，已忽略\n${it.localizedMessage}", it)
-        }
-    }
-
-    private inline fun bestEffort(step: String, block: () -> Unit) {
-        runCatching(block).onFailure {
-            AppLog.put("恢复收尾（$step）出错，已忽略\n${it.localizedMessage}", it)
         }
     }
 
@@ -926,6 +887,51 @@ object Restore {
                     .orEmpty()
             }
             highlight.bindLegacyOwner(bookUrl, chapterUrl)
+        }
+    }
+
+    /**
+     * 事务提交后的收尾。数据库、媒体与配置此时已经恢复完成，这里的步骤一律尽力执行：
+     * 任何一步失败都只记录日志、不再向外抛出，因此不会进入调用方的失败回滚。
+     *
+     * 定义位置排在数据表恢复之后，与执行顺序一致：自动任务规则先随 [restoreDatabase] 的事务写入，
+     * 提交后才在这里刷新调度（上游契约测试 AutoTaskPersistenceContractTest 按此文本顺序校验）。
+     */
+    private suspend fun finishRestore(
+        replacedReplaceRules: Pair<List<ReplaceRule>, List<Long>>?,
+        notifySuccess: Boolean,
+    ) {
+        // 替换规则的预览样例存放在偏好而不是数据库：预览样例只是本地示例，随收尾尽力写入，
+        // 失败不影响已提交的替换规则。
+        bestEffort("保存替换规则预览样例") {
+            replacedReplaceRules?.let { (rules, insertedIds) ->
+                ReplacePreviewConfig.saveImportedSamples(rules, insertedIds, clearMissing = true)
+            }
+        }
+        // 自动任务规则已经随数据表提交，这里只重新计算调度时间。
+        bestEffort("刷新自动任务调度") { AutoTaskScheduler.refresh(appCtx) }
+        bestEffort("提示恢复成功") {
+            if (notifySuccess) appCtx.toastOnUi(R.string.restore_success)
+        }
+        runCatching {
+            withContext(Main) {
+                delay(100)
+                bestEffort("切换应用图标") {
+                    if (!BuildConfig.DEBUG) {
+                        LauncherIconHelp.changeIcon(appCtx.getPrefString(PreferKey.launcherIcon))
+                    }
+                }
+                bestEffort("同步壁纸主题") { WallpaperTheme.syncWithPreferences(appCtx) }
+                bestEffort("应用主题") { ThemeConfig.applyDayNight(appCtx) }
+            }
+        }.onFailure {
+            AppLog.put("恢复后刷新界面出错，已忽略\n${it.localizedMessage}", it)
+        }
+    }
+
+    private inline fun bestEffort(step: String, block: () -> Unit) {
+        runCatching(block).onFailure {
+            AppLog.put("恢复收尾（$step）出错，已忽略\n${it.localizedMessage}", it)
         }
     }
 
