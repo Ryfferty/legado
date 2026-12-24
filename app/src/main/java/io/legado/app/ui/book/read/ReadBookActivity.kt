@@ -1851,7 +1851,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         lifecycleScope.launch {
             val shouldResetPageOffset = resetPageOffset &&
                 (readPositionVersion == null || isReadPositionVersionCurrent(readPositionVersion))
-            binding.readView.cancelTouchGesturesOnContentUpdate()
+            binding.readView.cancelTouchGesturesOnContentUpdate(if (paragraphModeActive) 0 else relativePosition)
             if (paragraphModeActive) renderParagraphContent()
             else binding.readView.upContent(relativePosition, shouldResetPageOffset)
             updateCrossPageAloudHighlight()
@@ -1883,7 +1883,7 @@ class ReadBookActivity : BaseReadBookActivity(),
     ) = withContext(Main.immediate) {
         val shouldResetPageOffset = resetPageOffset &&
             (readPositionVersion == null || isReadPositionVersionCurrent(readPositionVersion))
-        binding.readView.cancelTouchGesturesOnContentUpdate()
+        binding.readView.cancelTouchGesturesOnContentUpdate(if (paragraphModeActive) 0 else relativePosition)
         if (paragraphModeActive) renderParagraphContent()
         else binding.readView.upContent(relativePosition, shouldResetPageOffset)
         updateCrossPageAloudHighlight()
