@@ -8,6 +8,7 @@ import io.legado.app.constant.AppConst
 import io.legado.app.constant.PreferKey
 import io.legado.app.data.appDb
 import io.legado.app.help.book.ResourceThemeGeneration
+import io.legado.app.model.localBook.LocalBookStorage
 import io.legado.app.utils.GSON
 import io.legado.app.utils.canvasrecorder.CanvasRecorderFactory
 import io.legado.app.utils.defaultSharedPreferences
@@ -425,7 +426,7 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
 
     // 书籍保存位置
     var defaultBookTreeUri: String?
-        get() = appCtx.getPrefString(PreferKey.defaultBookTreeUri)
+        get() = LocalBookStorage.resolveFolder(appCtx.getPrefString(PreferKey.defaultBookTreeUri))
         set(value) {
             if (value.isNullOrEmpty()) {
                 appCtx.removePref(PreferKey.defaultBookTreeUri)

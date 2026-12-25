@@ -32,6 +32,7 @@ import io.legado.app.lib.prefs.fragment.PreferenceFragment
 import io.legado.app.lib.theme.primaryColor
 import io.legado.app.model.CheckSource
 import io.legado.app.model.ImageProvider
+import io.legado.app.model.localBook.LocalBookStorage
 import io.legado.app.receiver.SharedReceiverActivity
 import io.legado.app.service.McpService
 import io.legado.app.service.ServiceAutoStart
@@ -60,6 +61,9 @@ import splitties.init.appCtx
 
 /** 扩展页面入口的 Preference key（pref_config_other.xml 同名）。 */
 private const val KEY_PACK_PAGES = "packPages"
+
+/** 迁移旧版私有目录书籍入口的 Preference key（pref_config_other.xml 同名）。 */
+private const val KEY_MOVE_LEGACY_BOOKS = "moveLegacyBooks"
 
 /**
  * 其它设置
@@ -135,6 +139,25 @@ class OtherConfigFragment : PreferenceFragment(),
         upPreferenceSummary(PreferKey.jsSourceApiToken, AppConfig.jsSourceApiToken)
         AppConfig.defaultBookTreeUri?.let {
             upPreferenceSummary(PreferKey.defaultBookTreeUri, it)
+        }
+        // 旧版私有目录里没有文件时不显示入口；迁移只在用户确认后执行，取消不改动任何文件。
+        findPreference<Preference>(KEY_MOVE_LEGACY_BOOKS)?.apply {
+            isVisible = LocalBookStorage.legacyDir.list()?.isNotEmpty() == true
+            setOnPreferenceClickListener {
+                val destination = LocalBookStorage.externalDir
+                if (destination == null) {
+                    toastOnUi(R.string.move_legacy_books_unavailable)
+                } else {
+                    alert(
+                        getString(R.string.move_legacy_books),
+                        getString(R.string.move_legacy_books_confirm, destination.path)
+                    ) {
+                        okButton { viewModel.moveLegacyBooks() }
+                        cancelButton()
+                    }
+                }
+                true
+            }
         }
         upPreferenceSummary(PreferKey.checkSource, CheckSource.summary)
         upPreferenceSummary(PreferKey.bitmapCacheSize, AppConfig.bitmapCacheSize.toString())

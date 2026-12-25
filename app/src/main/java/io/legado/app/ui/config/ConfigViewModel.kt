@@ -7,6 +7,7 @@ import io.legado.app.base.BaseViewModel
 import io.legado.app.data.appDb
 import io.legado.app.help.AppWebDav
 import io.legado.app.help.book.BookHelp
+import io.legado.app.model.localBook.LocalBookStorage
 import io.legado.app.utils.FileUtils
 import io.legado.app.utils.restart
 import io.legado.app.utils.toastOnUi
@@ -18,6 +19,20 @@ class ConfigViewModel(application: Application) : BaseViewModel(application) {
     fun upWebDavConfig() {
         execute {
             AppWebDav.upConfig()
+        }
+    }
+
+    /**
+     * 迁移旧版私有目录中的书籍。只应由用户在确认对话框中点击确定后调用；
+     * 迁移由 [LocalBookStorage.moveLegacyBooks] 完成，同名冲突或失败的文件保留在旧目录。
+     */
+    fun moveLegacyBooks() {
+        execute {
+            LocalBookStorage.moveLegacyBooks()
+        }.onSuccess { (moved, kept) ->
+            context.toastOnUi(context.getString(R.string.move_legacy_books_result, moved, kept))
+        }.onError {
+            context.toastOnUi(R.string.move_legacy_books_unavailable)
         }
     }
 
