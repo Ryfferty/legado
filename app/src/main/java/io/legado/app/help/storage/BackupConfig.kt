@@ -121,6 +121,12 @@ object BackupConfig {
         PreferKey.webDangerousOps,
         PreferKey.launcherIcon,
         PreferKey.bitmapCacheSize,
+        // 服务运行状态与本机的自动开启授权不随配置备份导出或恢复（上游 #1479）；
+        // 自动开启授权只能由用户在本机其它设置中打开。
+        PreferKey.webService,
+        PreferKey.mcpService,
+        PreferKey.webServiceAutoStart,
+        PreferKey.mcpServiceAutoStart,
         PreferKey.webServiceWakeLock,
         PreferKey.readAloudWakeLock,
         PreferKey.audioPlayWakeLock

@@ -88,6 +88,8 @@ class McpService : BaseService() {
     }
 
     override fun onCreate() {
+        // 服务已被显式启动（手动、设置页重启等），本次进程不再自动开启。
+        ServiceAutoStart.process.mcp.skip()
         super.onCreate()
         destroyed = false
         stopping = false
@@ -274,7 +276,7 @@ class McpService : BaseService() {
         if (stopping) return
         notificationList = McpAccess.endpointUrls(addresses, port).toMutableList()
         hostAddress = notificationList.first()
-        startForegroundNotification()
+        refreshForegroundNotification()
         postEvent(EventBus.MCP_SERVICE, hostAddress)
     }
 

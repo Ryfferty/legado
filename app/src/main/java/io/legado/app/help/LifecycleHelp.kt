@@ -4,7 +4,10 @@ import android.app.Activity
 import android.app.Application
 import android.os.Bundle
 import androidx.annotation.MainThread
+import io.legado.app.base.BaseActivity
 import io.legado.app.base.BaseService
+import io.legado.app.service.ServiceAutoStart
+import io.legado.app.ui.welcome.WelcomeActivity
 import io.legado.app.utils.LogUtils
 import java.lang.ref.WeakReference
 
@@ -117,6 +120,13 @@ object LifecycleHelp : Application.ActivityLifecycleCallbacks {
         resumedActivities.removeAll { it.get() == null || it.get() === activity }
         resumedActivities.add(WeakReference(activity))
         setActivityStateLocked(activity, "resumed")
+        // 冷启动后的首个前台 Activity 只尝试一次自动开启 Web / MCP 服务（上游 #1479，v2 D7）。
+        // 放在 fork 的活动状态快照更新之后，不改变既有的活动跟踪逻辑。
+        if (activity is BaseActivity<*> && activity !is WelcomeActivity &&
+            !activity.isFinishing && !activity.isDestroyed
+        ) {
+            ServiceAutoStart.process.onForeground(activity)
+        }
     }
 
     override fun onActivityStarted(activity: Activity) {

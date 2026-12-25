@@ -6,4 +6,11 @@
     <exclude
         domain="sharedpref"
         path="js_source_api_credentials.xml.bak" />
+    <!-- 启动时自动开启 Web / MCP 服务的授权仅保存在本机，不进入系统备份（上游 #1479） -->
+    <exclude
+        domain="sharedpref"
+        path="service_auto_start.xml" />
+    <exclude
+        domain="sharedpref"
+        path="service_auto_start.xml.bak" />
 </full-backup-content>

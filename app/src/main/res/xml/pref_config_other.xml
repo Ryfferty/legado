@@ -218,6 +218,23 @@
             android:summary="@string/video_setting_summary"
             android:title="@string/video_setting" />
 
+        <!-- 启动时自动开启 Web / MCP 服务（上游 #1479，v2 D7）：默认关闭，授权只保存在本机独立偏好文件 -->
+        <io.legado.app.lib.prefs.SwitchPreference
+            android:defaultValue="false"
+            android:key="webServiceAutoStart"
+            android:persistent="false"
+            android:summary="@string/service_auto_start_summary"
+            android:title="@string/web_service_auto_start"
+            app:iconSpaceReserved="false" />
+
+        <io.legado.app.lib.prefs.SwitchPreference
+            android:defaultValue="false"
+            android:key="mcpServiceAutoStart"
+            android:persistent="false"
+            android:summary="@string/mcp_service_auto_start_summary"
+            android:title="@string/mcp_service_auto_start"
+            app:iconSpaceReserved="false" />
+
         <io.legado.app.lib.prefs.Preference
             android:key="webPort"
             android:title="@string/web_port_title"

@@ -15,6 +15,7 @@ import androidx.fragment.app.activityViewModels
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.Preference
+import io.legado.app.lib.prefs.SwitchPreference
 import com.jeremyliao.liveeventbus.LiveEventBus
 import io.legado.app.R
 import io.legado.app.constant.EventBus
@@ -33,6 +34,7 @@ import io.legado.app.model.CheckSource
 import io.legado.app.model.ImageProvider
 import io.legado.app.receiver.SharedReceiverActivity
 import io.legado.app.service.McpService
+import io.legado.app.service.ServiceAutoStart
 import io.legado.app.service.WebService
 import io.legado.app.ui.book.import.showBookSaveFolderDialog
 import io.legado.app.ui.file.HandleFileContract
@@ -82,6 +84,18 @@ class OtherConfigFragment : PreferenceFragment(),
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         putPrefBoolean(PreferKey.processText, isProcessTextEnabled())
         addPreferencesFromResource(R.xml.pref_config_other)
+        // 启动时自动开启 Web / MCP 服务的授权只保存在本机独立偏好文件（上游 #1479），
+        // 不写入默认配置，也不随备份导出或恢复。
+        val startupPrefs = ServiceAutoStart.preferences(requireContext())
+        for (key in listOf(PreferKey.webServiceAutoStart, PreferKey.mcpServiceAutoStart)) {
+            findPreference<SwitchPreference>(key)?.apply {
+                isChecked = startupPrefs.getBoolean(key, false)
+                setOnPreferenceChangeListener { _, enabled ->
+                    startupPrefs.edit().putBoolean(key, enabled == true).apply()
+                    true
+                }
+            }
+        }
         upPreferenceSummary(PreferKey.userAgent, AppConfig.userAgent)
         upPreferenceSummary(PreferKey.preDownloadNum, AppConfig.preDownloadNum.toString())
         upPreferenceSummary(PreferKey.threadCount, AppConfig.threadCount.toString())

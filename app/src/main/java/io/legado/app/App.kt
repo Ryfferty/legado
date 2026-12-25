@@ -86,6 +86,10 @@ class App : Application() {
         registerActivityLifecycleCallbacks(LifecycleHelp)
         defaultSharedPreferences.registerOnSharedPreferenceChangeListener(AppConfig)
         initRhino()
+        // 首个恢复的 Activity 可能立即启动前台的 Web 或 MCP 服务（上游 #1479），
+        // 通知渠道必须在同步初始化阶段创建完毕。
+        runCatching { createNotificationChannels() }
+            .onFailure { AppLog.put("创建通知渠道失败", it) }
         Coroutine.async {
             LogUtils.init(this@App)
             LogUtils.d("App", "onCreate")
@@ -95,7 +99,6 @@ class App : Application() {
                 runCatching { Cronet.preDownload() }
                     .onFailure { AppLog.put("预下载Cronet失败", it) }
             }
-            createNotificationChannels()
             LiveEventBus.config()
                 .lifecycleObserverAlwaysActive(true)
                 .autoClear(false)

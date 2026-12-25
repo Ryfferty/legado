@@ -7,6 +7,13 @@
         <exclude
             domain="sharedpref"
             path="js_source_api_credentials.xml.bak" />
+        <!-- 启动时自动开启 Web / MCP 服务的授权仅保存在本机，不进入云备份（上游 #1479） -->
+        <exclude
+            domain="sharedpref"
+            path="service_auto_start.xml" />
+        <exclude
+            domain="sharedpref"
+            path="service_auto_start.xml.bak" />
     </cloud-backup>
     <device-transfer>
         <exclude
@@ -15,5 +22,12 @@
         <exclude
             domain="sharedpref"
             path="js_source_api_credentials.xml.bak" />
+        <!-- 同上：设备迁移也不携带该授权 -->
+        <exclude
+            domain="sharedpref"
+            path="service_auto_start.xml" />
+        <exclude
+            domain="sharedpref"
+            path="service_auto_start.xml.bak" />
     </device-transfer>
 </data-extraction-rules>
