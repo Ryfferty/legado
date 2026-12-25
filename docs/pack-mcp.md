@@ -117,20 +117,20 @@
 
 | 层 | 产生位置 | 读者 |
 | --- | --- | --- |
-| MCP `data` | `PackJson.report`（`app/src/main/java/io/legado/app/help/pack/PackJson.kt:172`），由 `McpPackTools.selftestResult`／`reportResult` 包进 `PackMcpJson` 封套（`McpPackTools.kt:221`、`:227`） | `pack_selftest`、`pack_selftest_report` 的 `structuredContent.data` |
-| 磁盘 codec | `SelfTestCodec.encode`／`decode`（`modules/pack/src/main/java/io/legado/pack/diagnostics/SelfTestReportStore.kt:29`） | `<packs>/<packId>/self-tests/<runId>.json` 与 `latest` 指针（`PackStorageLayout.kt:55`） |
-| logs.zip 投影 | `SelfTestReportProjector.project`（`modules/pack/src/main/java/io/legado/pack/diagnostics/SelfTestReportProjector.kt:42`） | `logs.zip` 内 `pack-reports/<packId>/<runId>.json`（`PackLogExport.kt:181`） |
+| MCP `data` | `PackJson.report`（`app/src/main/java/io/legado/app/help/pack/PackJson.kt`），由 `McpPackTools.selftestResult`／`McpPackTools.reportResult` 包进 `PackMcpJson` 封套 | `pack_selftest`、`pack_selftest_report` 的 `structuredContent.data` |
+| 磁盘 codec | `SelfTestCodec.encode`／`SelfTestCodec.decode`（`modules/pack/src/main/java/io/legado/pack/diagnostics/SelfTestReportStore.kt`） | `<packs>/<packId>/self-tests/<runId>.json` 与 `latest` 指针（`PackStorageLayout.selfTestDir`） |
+| logs.zip 投影 | `SelfTestReportProjector.project`（`modules/pack/src/main/java/io/legado/pack/diagnostics/SelfTestReportProjector.kt`） | `logs.zip` 内 `pack-reports/<packId>/<runId>.json`（`PackLogExport.stage`） |
 
-**MCP `data` 不是磁盘文件原样读取。** `pack_selftest` 执行自检后投影；`pack_selftest_report` 只读取既有报告（`McpPackTools.kt:227`，`runId` 省略取最新，不执行自检）。内部数据类为 `SelfTestReport`／`SelfTestCaseResult`／`PackMetrics`（`modules/pack/src/main/java/io/legado/pack/api/PackResults.kt:146`、`:129`、`:88`）。
+**MCP `data` 不是磁盘文件原样读取。** `pack_selftest` 执行自检后投影；`pack_selftest_report` 只读取既有报告（`McpPackTools.reportResult`，`runId` 省略取最新，不执行自检）。内部数据类为 `SelfTestReport`／`SelfTestCaseResult`／`PackMetrics`（`modules/pack/src/main/java/io/legado/pack/api/PackResults.kt`）。
 
 ### 4.1 顶层字段对照
 
 | 含义 | MCP `data` | 磁盘 codec | logs.zip 投影 | 类型与语义 |
 | --- | --- | --- | --- | --- |
-| 运行标识 | `runId` | `runId` | `runId` | string；`[A-Za-z0-9_-]{1,64}`（`PackRoutes.kt:13`、`:25`）；实际生成形如 16 位时间戳 hex + `-` + 16 位随机 hex（`DefaultPackManager.kt:2711`） |
+| 运行标识 | `runId` | `runId` | `runId` | string；`[A-Za-z0-9_-]{1,64}`（`PackRoutes.isValidRunId`）；实际由 `DefaultPackManager.newRunId` 生成，形如 16 位时间戳 hex + `-` + 16 位随机 hex |
 | 包引用 | `pack` | `packRef` | `ref` | object：`id`(string)、`revision`(64 位小写 hex)、`epoch`(integer≥0)；三者子字段同形，仅键名不同 |
 | 开始时间 | `startedAtEpochMs` | `startedAtEpochMs` | `startedAt` | integer，Unix 毫秒 |
-| 结束时间 | `finishedAtEpochMs` | `finishedAtEpochMs` | `finishedAt` | integer，Unix 毫秒；`finished ≥ started`（`PackResults.kt:160`） |
+| 结束时间 | `finishedAtEpochMs` | `finishedAtEpochMs` | `finishedAt` | integer，Unix 毫秒；`finished ≥ started`（`SelfTestReport` 构造约束） |
 | 总判定 | `passed` | 不序列化（派生） | `status`：`"passed"`／`"failed"` | MCP boolean；投影是 string，不是同名字段 |
 | 指标 | `metrics` | `metrics` | `metrics` | object，六字段见 4.2 |
 | 用例 | `cases` | `cases` | `cases` | array，元素见 4.3 |
@@ -139,22 +139,22 @@
 | 失败用例名 | `failedCases` | 不序列化（派生） | 无 | array<string>；非 PASS 且非 SKIP 的 case 名 |
 | 导出摘要 | 无 | 无 | `summary` | object，固定 `{"kind":"self_test"}` |
 
-派生值由 `SelfTestReport` 计算（`PackResults.kt:165`、`:170`、`:173`）：
+派生值由 `SelfTestReport` 计算（`SelfTestReport.passed`／`redCards`／`failedCases`，`PackResults.kt`）：
 
 - `passed = cases 非空 && 所有 case 状态为 PASS && 没有红牌`。**含 SKIP 的报告一定 `passed=false`**，即使没有 FAIL/ERROR/TIMEOUT。
-- `redCards = diagnostics.filter { severity == RED_CARD }`；severity 由 `PackErrorCode` 决定（`PackErrors.kt:18`、`:60`），客户端不能自行降级或猜码。
+- `redCards = diagnostics.filter { severity == RED_CARD }`；severity 由 `PackErrorCode.severity` 决定（`PackDiagnostic.severity` 由 code 派生，`PackErrors.kt`），客户端不能自行降级或猜码。
 - `failedCases = cases.filter { status != PASS && status != SKIP }`；SKIP 不出现在该数组，但仍使 `passed=false`。
 
 ### 4.2 metrics 六字段
 
 | 字段 | 三层是否同名 | 类型 | 语义 |
 | --- | --- | --- | --- |
-| `elapsedMs` | 是 | integer≥0 | 自检前后 metrics 差量的耗时，不等同墙钟 `finished-start`（`PackMetricsTracker.kt:45`） |
+| `elapsedMs` | 是 | integer≥0 | 自检前后 metrics 差量的耗时，不等同墙钟 `finished-start`（`PackMetricsTracker.delta`） |
 | `workerCpuMs` | 是 | integer≥0 或 `null` | 无法计量、采样失败或换代时必须是 `null`，不得伪填 0；批八起自检差量在同一 measurementEpoch 且前后采样有效时给出整数毫秒（仅 worker 当前线程 CPU，不含排队/HTTP 等待），否则 `null` 并在 notes 说明原因 |
 | `networkBytesIn` | 是 | integer≥0 | 框架网络原语计量，不是进程全流量 |
 | `networkBytesOut` | 是 | integer≥0 | 同上 |
 | `logBytes` | 是 | integer≥0 | 框架日志计量 |
-| `notes` | 是 | array<string>，可为空 | 说明 trusted DEX/native 可绕过原语，指标不代表完整审计（`PackResults.kt:83`、`DefaultPackManager.kt:2720`）。空数组合法 |
+| `notes` | 是 | array<string>，可为空 | 说明 trusted DEX/native 可绕过原语，指标不代表完整审计（`PackMetrics` 类注释、`DefaultPackManager.trustNotes`）。空数组合法 |
 
 logs.zip 投影在超限时会省略 notes **内容**为空数组（键仍在），见 4.6。
 
@@ -168,18 +168,18 @@ logs.zip 投影在超限时会省略 notes **内容**为空数组（键仍在）
 | 输出数据 | `data`：任意 JSON 值或 `null` | `dataJson`：**JSON 文本 string 或 `null`，不是嵌套对象** | `dataJson`：同磁盘，经安全处理 |
 | 耗时 | `elapsedMs`：integer≥0 | 同左 | 同左 |
 
-- `status` 精确枚举 `PASS/FAIL/ERROR/TIMEOUT/SKIP`（`PackResults.kt:121`）；磁盘 decode 遇未知状态报 `MANIFEST_INVALID`（`SelfTestReportStore.kt:116`）。
-- MCP 的 `data` 由磁盘 `dataJson` 解析而来（`PackJson.kt:58`、`:184`）：合法 JSON 转为对应值；空白/null 转为 `null`；非法 JSON 保留为原文字符串，封套仍合法。
-- `dataJson` 来自自检命令结果 JSON，沿命令结果上限 `MAX_JSON_CHARS = 1,048,576`（`DefaultPackManager.kt:1780`、`PackJsProtocol.kt:33`）；报告 codec 不再二次裁剪。
+- `status` 精确枚举 `PASS/FAIL/ERROR/TIMEOUT/SKIP`（`SelfTestStatus`，`PackResults.kt`）；磁盘 decode 遇未知状态报 `MANIFEST_INVALID`（`SelfTestCodec.decode`）。
+- MCP 的 `data` 由磁盘 `dataJson` 解析而来（`PackJson.dataElement`，由 `PackJson.report` 对每个用例调用）：合法 JSON 转为对应值；空白/null 转为 `null`；非法 JSON 保留为原文字符串，封套仍合法。
+- `dataJson` 来自自检命令结果 JSON，沿命令结果上限 `PackJsProtocol.MAX_JSON_CHARS = 1,048,576`（`DefaultPackManager.runPlan` 对命令结果、`DefaultPackManager.invokeComponentOnWorker` 对组件结果做上限校验，超限报 `IMPORT_LIMIT_EXCEEDED`）；报告 codec 不再二次裁剪。
 
 ### 4.4 diagnostics 差异
 
 | 字段 | MCP `diagnostics[]`／`redCards[]` | 磁盘 `diagnostics[]` | logs.zip `diagnostics[]` |
 | --- | --- | --- | --- |
-| `code` | string（wire） | string（wire）；decode 校验必须是已知 `PackErrorCode`（`SelfTestReportStore.kt:157`） | string（wire） |
+| `code` | string（wire） | string（wire）；decode 校验必须是已知 `PackErrorCode`（`SelfTestCodec.decodeDiagnostic` 按 `PackErrorCode.wire` 反查） | string（wire） |
 | `message` | string | string | string（经安全处理） |
-| `path` | string 或 `null`（键始终存在） | 仅非 null 时写出；null 时**省略该键**（`SelfTestReportStore.kt:148`） | string 或 `null`（键始终存在） |
-| `severity` | `INFO`／`WARNING`／`RED_CARD`，由 code 派生（`PackErrors.kt:18`） | 不写；decode 由 code 重建 | 不写 |
+| `path` | string 或 `null`（键始终存在） | 仅非 null 时写出；null 时**省略该键**（`SelfTestCodec.appendDiagnostic`） | string 或 `null`（键始终存在） |
+| `severity` | `INFO`／`WARNING`／`RED_CARD`，由 code 派生（`PackErrorCode.severity`／`PackDiagnostic.severity`） | 不写；decode 由 code 重建 | 不写 |
 | `redCard` | boolean，等于 `severity == RED_CARD` | 不写 | 不写 |
 | `details` | object<string,string> | object<string,string>，空为 `{}` | object<string,string>，敏感键/值经安全处理 |
 
@@ -187,22 +187,22 @@ MCP 的 `redCards` 是 `diagnostics` 的过滤副本，不是第二份独立数�
 
 ### 4.5 持久化语义
 
-- 路径：`<packs>/<packId>/self-tests/<runId>.json`，另加 `latest` 指针文件（`PackStorageLayout.kt:55`、`SelfTestReportStore.kt:281`）。
-- 保存：先原子写 `<runId>.json`，再原子写 `latest`（`SelfTestReportStore.kt:189`、`:190`）。两步**各自**通过 `tmp + fsync + rename` 原子替换（`AtomicFiles.kt:27`），但不宣称两步是一个事务：进程在两次写之间退出时可能只有报告文件、没有指针，读取会走文件名降序回退。
-- 保留：每次保存后按 `lastModified` 从旧到新清理，**每包最多 20 份**报告（当前写入的一份保留），`latest` 不计入（`SelfTestReportStore.kt:268`、`:282`）。
-- 读取：`runId` 给出时只读该文件；缺省时先读 `latest`（指针读取上限 128 字节），指针无效或报告损坏时按文件名降序找首份可解码报告，**不保证**按 `finishedAt` 全局最大（`SelfTestReportStore.kt:204`、`:221`）。
-- 读上限：单文件 **16 MiB bytes**（`MAX_REPORT_BYTES`，`SelfTestReportStore.kt:283`），JSON 解析另限 **16 Mi 字符**（`MAX_REPORT_CHARS`，`:31`）。超限、损坏或文件名与 runId 不符时读取失败：`onStorageFailure` 收到 `IO_FAILED` 诊断，`load` 返回 `null`（`:247`）。**这是读取上限，不是截断**：encode 没有等量裁剪逻辑，超长报告无法被读取，而不是被部分解析。
-- 管理器边界：`DefaultPackManager` 只在包引用仍是当前代次时保存；包已换代/移除时报告追加 `CANCELLED` 诊断且不落盘；保存失败追加 `IO_FAILED` 诊断（`DefaultPackManager.kt:2177`）。因此 `pack_selftest` 返回的报告**不保证**已持久化。
-- `pack_selftest_report` 的 `runId` 缺省只读既有最新报告，不运行自检（`McpPackTools.kt:227`）；runId 格式非法返回 `INVALID_REQUEST`，查不到返回 `REPORT_NOT_FOUND`（`McpPackTools.kt:231`、`:238`）。
+- 路径：`<packs>/<packId>/self-tests/<runId>.json`，另加 `latest` 指针文件（`PackStorageLayout.selfTestDir`、`SelfTestReportStore.LATEST_FILE`）。
+- 保存：先原子写 `<runId>.json`，再原子写 `latest`（`SelfTestReportStore.save`）。两步**各自**通过 `tmp + fsync + rename` 原子替换（`AtomicFiles.writeBytes`／`AtomicFiles.writeText`），但不宣称两步是一个事务：进程在两次写之间退出时可能只有报告文件、没有指针，读取会走文件名降序回退。
+- 保留：每次保存后按 `lastModified` 从旧到新清理，**每包最多 20 份**报告（当前写入的一份保留），`latest` 不计入（`SelfTestReportStore.prune`、`SelfTestReportStore.MAX_REPORTS`）。
+- 读取：`runId` 给出时只读该文件；缺省时先读 `latest`（指针读取上限 128 字节），指针无效或报告损坏时按文件名降序找首份可解码报告，**不保证**按 `finishedAt` 全局最大（`SelfTestReportStore.load`）。
+- 读上限：单文件 **16 MiB bytes**（`SelfTestReportStore.MAX_REPORT_BYTES`），JSON 解析另限 **16 Mi 字符**（`SelfTestCodec.MAX_REPORT_CHARS`）。超限、损坏或文件名与 runId 不符时读取失败：`onStorageFailure` 收到 `IO_FAILED` 诊断，`load` 返回 `null`（`SelfTestReportStore.loadFile`）。**这是读取上限，不是截断**：encode 没有等量裁剪逻辑，超长报告无法被读取，而不是被部分解析。
+- 管理器边界：`DefaultPackManager` 只在包引用仍是当前代次时保存；包已换代/移除时报告追加 `CANCELLED` 诊断且不落盘；保存失败追加 `IO_FAILED` 诊断（`DefaultPackManager.selfTestBlocking`）。因此 `pack_selftest` 返回的报告**不保证**已持久化。
+- `pack_selftest_report` 的 `runId` 缺省只读既有最新报告，不运行自检（`McpPackTools.reportResult`）；runId 格式非法返回 `INVALID_REQUEST`，查不到返回 `REPORT_NOT_FOUND`（同在 `McpPackTools.reportResult`）。
 
 ### 4.6 logs.zip 安全投影与裁剪
 
-logs.zip 的扩展分支每包只导出**一份**既有报告：优先管理器返回的 latest 指针报告，否则取 `finishedAt` 最大者（同值按 `runId` 稳定排序）（`SelfTestReportProjector.kt:32`）。该投影的既有断言在 `modules/pack/src/test/java/io/legado/pack/diagnostics/PackSupportSnapshotTest.kt`。
+logs.zip 的扩展分支每包只导出**一份**既有报告：优先管理器返回的 latest 指针报告，否则取 `finishedAt` 最大者（同值按 `runId` 稳定排序）（`SelfTestReportProjector.selectLatest`）。该投影的既有断言在 `modules/pack/src/test/java/io/legado/pack/diagnostics/PackSupportSnapshotTest.kt`。
 
-- 单包上限 **128 KiB**（`MAX_PROJECTED_BYTES`，`SelfTestReportProjector.kt:22`；`PackLogExport.kt:45`）；写入 `pack-reports/<packId>/<runId>.json`（`PackLogExport.kt:181`）。
-- 分级省略（`SelfTestReportProjector.kt:42`）：先尝试完整投影（cases + diagnostics + notes）；超过 128 KiB 时省略 cases/diagnostics 明细（两键保留为空数组），保留头部与 metrics/notes；仍超限时再把 notes 内容省略为空数组。头部（runId、ref、status、startedAt、finishedAt、metrics、summary.kind）始终保留。
-- 自由文本走既有安全处理：4 KiB 字段上限、敏感键省略、URL/PEM 处理、嵌套 JSON 有界展开（`PackDiagnosticsRedaction.kt:30`；`SelfTestReportProjector.kt:86`、`:118`、`:155`）。
-- 若省略后仍超过 128 KiB，`PackLogExport` **跳过该报告**并在 `export-summary.txt` 写 `pack-report-skipped:<packId>:over-budget` 告警，不输出半截 JSON（`PackLogExport.kt:189`）。
+- 单包上限 **128 KiB**（`SelfTestReportProjector.MAX_PROJECTED_BYTES`；`PackLogExport.MAX_REPORT_BYTES_PER_PACK`）；写入 `pack-reports/<packId>/<runId>.json`（`PackLogExport.stage`）。
+- 分级省略（`SelfTestReportProjector.project`）：先尝试完整投影（cases + diagnostics + notes）；超过 128 KiB 时省略 cases/diagnostics 明细（两键保留为空数组），保留头部与 metrics/notes；仍超限时再把 notes 内容省略为空数组。头部（runId、ref、status、startedAt、finishedAt、metrics、summary.kind）始终保留。
+- 自由文本走既有安全处理：4 KiB 字段上限、敏感键省略、URL/PEM 处理、嵌套 JSON 有界展开（`PackDiagnosticsRedaction.MAX_FIELD_BYTES`；`SelfTestReportProjector.project`）。
+- 若省略后仍超过 128 KiB，`PackLogExport` **跳过该报告**并在 `export-summary.txt` 写 `pack-report-skipped:<packId>:over-budget` 告警，不输出半截 JSON（`PackLogExport.stage`）。
 - 投影键名与 MCP 不同：`ref`（不是 `pack`）、`status`（不是 `passed`）、`startedAt`／`finishedAt`（不是 `...EpochMs`）、`summary.kind`；投影没有 `redCards`／`failedCases`。原报告和 MCP 响应不因导出被改写或自动脱敏。
 
 ### 4.7 完整示例
@@ -365,7 +365,7 @@ MCP `pack_selftest` 返回的完整封套（`structuredContent`）：
 
 ## 5. 包声明工具的注册（`PackMcpBridge.kt`）
 
-- 包 manifest 的 `mcpTools` 由 bridge 投影到**全局共享**的一个 MCP Server，注册名就是 manifest 里的**裸工具名**（如 `demo_add`），不加前缀（`PackMcpBridge.kt:150` `desired[spec.name]`、`installLocked` `Tool(name = name…)`）。
+- 包 manifest 的 `mcpTools` 由 bridge 投影到**全局共享**的一个 MCP Server，注册名就是 manifest 里的**裸工具名**（如 `demo_add`），不加前缀（`PackMcpBridge.onSnapshot` 收集 `desired[spec.name]`，`PackMcpBridge.installLocked` 以该名注册 `Tool(name = name…)`）。
 - **保留名**（大小写不敏感）不得使用，manifest 校验即报 `TOOL_CONFLICT`（`HostMcpToolNames.RESERVED`，共 50 个静态宿主名；`tools/pack-check.html` 的 `HOST_RESERVED_TOOLS` 镜像由 `tools/pack-check.test.mjs` 逐项核对）：
   - BUILTIN（17）：`save_source`、`debug_source`、`list_sources`、`get_source`、`delete_sources`、`get_http_logs`、`get_http_log`、`set_http_log_recording`、`get_cookies`、`set_cookie`、`clear_cookies`、`eval_js`、`check_source`、`get_bookshelf`、`get_reading_progress`、`search_books`、`get_book_content`
   - PACK_MANAGEMENT（9）：上表 9 个 `pack_*` 工具（含只读 `pack_metrics`）
@@ -450,6 +450,6 @@ MCP `pack_selftest` 返回的完整封套（`structuredContent`）：
 
 - 本轮（W3-D 文档波次）**未运行** Gradle/JVM/设备/模拟器/联网或真实 MCP 服务器 tools/list / tools/call 实测；50 静态工具与 24 新工具 schema 按统一注册器 descriptor 源码逐字段转录，`docs/mcp-debug.md` 与 `docs/pack.schema.json` 同步交付；本会话仅运行 `node --test tools/pack-check.test.mjs`、`node --test tools/pack-schema.test.mjs` 等纯 Node 检查。第 6 节示例中 tools/list 条目仍为按 `PackMcpBridge.installLocked` 构造逻辑推导的形态（描述文案会被 bridge 附加包名后缀），封套结构直接来自 `PackJson`/`PackMcpJson` 源码。
 - 第 4 节的自检报告字段与示例已用 JVM 定向测试 `./gradlew :app:testAppDebugUnitTest --tests 'io.legado.app.web.mcp.*'`（`PackSelfTestJsonContractTest`）对真实 `SelfTestReportStore` codec 与 `PackJson.report` 投影做 key 集合/派生字段/null/severity 断言；示例 JSON 由该测试输出生成（证据见 `.zcode/batch7-selftest-schema/`）。仍**未**通过真实 MCP 服务器调用或设备自检验证同一形状。
-- 依赖 app 与 `modules:pack` 的编译接线（`settings.gradle:70`、`app/build.gradle:307` 已 grep 核实存在），MCP 依赖的 Kotlin SDK 链路未实机验证。
+- 依赖 app 与 `modules:pack` 的编译接线（`settings.gradle` 的 `include ':modules:pack'`、`app/build.gradle` 的 `implementation(project(path = ':modules:pack'))` 已 grep 核实存在），MCP 依赖的 Kotlin SDK 链路未实机验证。
 - `pack_metrics` 的 JVM 契约（11 条 `PackMetricsToolTest`、15 条 `PackQuotaCountersContractTest`、10 条 `PackLiveMetricsContractTest`）已在批八执行并通过（见批八实现报告）；**真实 MCP 服务器/设备调用、API 36 上 `Debug.threadCpuTimeNanos()` 的有效性与真实 loader/缓存计数仍归第二段 fullconn/packconn 验证**，本文件不宣称设备通过。
 - `PackMcpSchema.toToolSchema` 对受限子集到 MCP SDK `ToolSchema` 的转换细节（`app/src/main/java/io/legado/app/help/pack/PackMcpSchema.kt`）本轮未逐行复核。

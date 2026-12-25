@@ -30,7 +30,7 @@
 | 端口 | MCP 默认 **1236**（Web 默认 **1122**；文档中的 1234 是历史示例） | `AppConfig.mcpPort`、`McpService.kt` |
 | 令牌头 | `X-Legado-Token` | `McpAccess.TOKEN_HEADER` |
 | 保护开启 + 缺/错令牌 | HTTP **401**，在 JSON-RPC 方法解析与工具派发之前 | `McpApplication.kt` |
-| 保护开启 + token 空 | 服务启动前拒绝（`mcp_service_token_required`）；工具层 C/E 同样被锁 | `McpService.kt:181-183` |
+| 保护开启 + token 空 | 服务启动前拒绝（`mcp_service_token_required`）；工具层 C/E 同样被锁 | `McpService.upMcpServer` |
 | Host / Origin 校验 | 无论保护开关始终生效，不合法返回 **403**（SDK Streamable HTTP Host/Origin 校验） | `McpApplication.kt`、`McpAccess.kt` |
 | 空闲停止 | 沿用既有 `McpIdleTracker` 与设置项；事件订阅与 TTL 不刷新真实请求活动时间，也不保持服务常驻 | `McpEventBroker.kt`、`McpService.kt` |
 | 自动开启（可选） | 默认关闭；授权仅保存在本机、不随备份；需已同意隐私政策，只在每次冷启动后首个前台尝试一次，手动关闭或空闲停止后本次不再自动开启；保护开启时需已配置非空令牌，不自动生成令牌；不注册开机广播（无 `BOOT_COMPLETED`） | `ServiceAutoStart.kt`、`LifecycleHelp.kt`、`McpService.kt`、`api.md` |

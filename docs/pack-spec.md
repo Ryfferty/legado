@@ -14,7 +14,7 @@
 
 ## 1. 包格式
 
-两种可导入格式（`PackArchiveSpec`，`api/PackManifest.kt:416`）：
+两种可导入格式（`PackArchiveSpec`，`api/PackManifest.kt`）：
 
 | 格式 | 载体 | manifest 位置 | 说明 |
 | --- | --- | --- | --- |
@@ -30,7 +30,7 @@
 | 字段 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |
 | `schemaVersion` | 整数 | 是 | 必须为 `1`；高于宿主支持值报 `MANIFEST_SCHEMA_UNSUPPORTED` |
-| `id` | 字符串 | 是 | 2–64 字符，`[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*`，不得为 Windows 保留名（con/prn/aux/nul/com1-9/lpt1-9）（`PackIds.kt:15`） |
+| `id` | 字符串 | 是 | 2–64 字符，`[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*`，不得为 Windows 保留名（con/prn/aux/nul/com1-9/lpt1-9）（`PackId.parse`，`api/PackIds.kt`） |
 | `name` | 字符串 | 是 | 非空，≤128 |
 | `version` | 字符串 | 是 | ≤64，`[0-9A-Za-z][0-9A-Za-z._+-]{0,63}` |
 | `versionCode` | 整数 | 是 | ≥1，单调递增用于覆盖升级 |
@@ -56,7 +56,7 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 
 ## 3. packLib 版本门
 
-框架当前版本：`PackLibVersion.CURRENT = 1.0.0`（`PackVersion.kt:31`）。
+框架当前版本：`PackLibVersion.CURRENT = 1.0.0`（`api/PackVersion.kt`）。
 
 `packLib` 语法（`VersionRange`）：`*` 接受一切；否则为一个或多个空格分隔的比较子 `>=1.0.0`、`>1.0.0`、`<=2.0.0`、`<2.0.0`、`=1.2.3`（全部 AND）。不支持 `^`、`~`、`||`。版本号必须是 `major.minor.patch` 三段十进制。不满足时导入报 `PACKLIB_INCOMPATIBLE`。
 
@@ -147,7 +147,7 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 
 ## 9. apiRoutes
 
-声明式 Web 路由，路径为 `/packs/<packId>/api/<name>`（`RouteSpec`，`api/PackManifest.kt:193`）。
+声明式 Web 路由，路径为 `/packs/<packId>/api/<name>`（`RouteSpec`，`api/PackManifest.kt`）。
 
 字段：`name`（同命令名格式）、`method`（`GET` | `POST`）、`command`（引用命令）、`write`（布尔；`write:true` 必须 `POST`）。
 
@@ -334,7 +334,7 @@ JSON 语法为**严格模式**（`manifest/StrictJsonParser.kt`）：重复字�
 
 ## 17. 未实现 / 未验证
 
-- 验证状态（2026-11-29 第 3 轮同步）：工作流统一门禁已执行并通过（debug 变体）——`app` JVM 单测 2251 用例 0 失败、`modules:pack` debug JVM 单测 271 用例 0 失败、连接设备测试 40 用例 0 失败、`lintAppDebug` 0 errors（1045 warnings），`modules/pack` 与 app 的接线（`settings.gradle:70` include、`app/build.gradle:307` 依赖）已随构建与测试实际编译；本文本次同步未另行运行 Gradle。release 变体与设备上的示例包导入/搜索/阅读不在本次验证声明内（见下）。
+- 验证状态（2026-11-29 第 3 轮同步）：工作流统一门禁已执行并通过（debug 变体）——`app` JVM 单测 2251 用例 0 失败、`modules:pack` debug JVM 单测 271 用例 0 失败、连接设备测试 40 用例 0 失败、`lintAppDebug` 0 errors（1045 warnings），`modules/pack` 与 app 的接线（`settings.gradle` 的 `include ':modules:pack'`、`app/build.gradle` 的 `implementation(project(path = ':modules:pack'))` 依赖）已随构建与测试实际编译；本文本次同步未另行运行 Gradle。release 变体与设备上的示例包导入/搜索/阅读不在本次验证声明内（见下）。
 - `ui` 段（§12）**框架侧已实现**：manifest 解析/校验、canonical 编码、导入期图标/页面文件校验、`PackUiRegistry` 快照与 `PackHost.uiRegistry` 只读入口，并附 JVM 单测文件（解析校验/快照原子性/卸载撤销/编码往返）；相关 JVM 单测随工作流统一门禁执行并通过（`PackUiRegistryTest` 15 用例等，0 失败）。
 - 2026-11-30 第 4 轮（页面白名单 WS）：`PackPageNetworkIsolation.cspFor`（三档 `NetworkPolicy` → CSP）、`PackUiMounts.networkPolicy`（只认与渲染 ref 同一修订的 manifest，缺失/不一致 fail-closed）与 `PackWebPageActivity` 的「CSP 响应头 + HTML meta」双通道已落码，JVM/设备断言已更新；**本轮按调度要求未运行 Gradle/JVM/设备测试**，新断言待统一门禁执行（前几轮门禁结果对应旧版「页面一律禁网」，不覆盖 `patterns`/`open` 路径）。
 - `ui` **界面侧已落码**（随工作流统一门禁执行并通过）：阅读菜单动态区（内置项与用户配置不动，`ui.buttons` 追加显示）、发现页栏位（`ui.bars`，快照版本驱动重建）、我的 → 其它设置 → 「扩展页面」入口（`ui.pages` 列表）与页面两模板（表单自描述渲染/包内 WebView 页，外网与越界资源一律空响应拦截，页面网络按包 `network` 分档：`none` 网络层全禁 + `connect-src 'none'`，`patterns` 只放行声明域的 connect 类（WS 白名单），`open` 需显式确认后放行 connect 类——2026-11-29 P1 修复，2026-11-30 第 4 轮补白名单契约，机制与验证状态见 `docs/pack-api.md` §13）、扩展包管理列表行图标（`ui.icons` 第一个图标，显示前完成像素尺寸校验，超限/缺失/不可解码红牌呈现）；点击/取数经 `PackRef` 绑定的 `DirectCommand` + `PackCaller.Host` 准入，界面保存渲染时 ref 并在交互时校验，陈旧引用不重定向到新 revision。协议细节见 `docs/pack-api.md` §11。剩余：导入确认对话框展示 UI 声明未实现。旧宿主（不含 `ui` 支持的构建）导入含 `ui` 的包会以未知字段红牌拒绝，不会静默丢段。
