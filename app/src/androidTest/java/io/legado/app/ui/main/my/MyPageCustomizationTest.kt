@@ -280,11 +280,16 @@ class MyPageCustomizationTest {
                     fragment.findPreference<io.legado.app.lib.prefs.SwitchPreference>(PreferKey.webService)!!.isChecked)
                 moreActivity!!.finish()
             }
+            // Preference visibility survives onStop. Wait for the actual return from More
+            // before ActivityScenario snapshots the main activity's lifecycle for recreate().
+            awaitMain {
+                moreActivity!!.isDestroyed && it.isResumed && it.requireActivity().hasWindowFocus() &&
+                    it.findPreference<Preference>("check_update")!!.isVisible
+            }
             moreActivity = null
         } finally { instrumentation.removeMonitor(monitor) }
-        awaitMain { it.findPreference<Preference>("check_update")!!.isVisible }
         scenario!!.recreate()
-        awaitMain { !it.findPreference<Preference>("autoTaskManage")!!.isVisible }
+        awaitMain { it.isResumed && !it.findPreference<Preference>("autoTaskManage")!!.isVisible }
     }
 
     // 上游 #1479（v2 D7）：自动开启开关仅本机生效、默认关闭，只对下一个进程生效。
