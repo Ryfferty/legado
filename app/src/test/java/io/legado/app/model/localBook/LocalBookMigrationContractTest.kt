@@ -128,8 +128,11 @@ class LocalBookMigrationContractTest {
         )
         val startRead = activity.substringAfter("override fun startRead(fileDoc: FileDoc)")
         assertTrue(startRead.contains("?: LocalBookStorage.movedBookAt(filePath)"))
+        // 旧目录中的书与恢复得到的副本都不按文件名认领（后者见 LocalBookBackupSafetyTest）。
         assertTrue(
-            startRead.contains("?.takeUnless { LocalBookStorage.legacyFile(it) != null }")
+            startRead.contains(
+                "?.takeUnless { LocalBookStorage.legacyFile(it) != null || RestoredLocalBooks.hasMapping(it) }"
+            )
         )
     }
 
@@ -196,5 +199,6 @@ class LocalBookMigrationContractTest {
         sequenceOf(File(pathInApp), File("app/$pathInApp"))
             .firstOrNull(File::isFile)
             ?.readText()
+            ?.replace("\r\n", "\n")
             ?: error("Missing project file: $pathInApp")
 }

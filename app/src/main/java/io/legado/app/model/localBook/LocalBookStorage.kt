@@ -2,6 +2,7 @@ package io.legado.app.model.localBook
 
 import android.net.Uri
 import cn.hutool.crypto.digest.DigestUtil
+import io.legado.app.R
 import io.legado.app.constant.AppLog
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.Book
@@ -14,6 +15,7 @@ import io.legado.pack.api.PackStorageLayout
 import splitties.init.appCtx
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption
 
 /**
  * 本地书籍的默认保存目录与旧私有目录迁移（上游 #1504 的 fork 适配）。
@@ -56,6 +58,29 @@ internal object LocalBookStorage {
         return uri.path?.let(::File)?.takeIf { it.parentFile == legacyDir }
     }
 
+    // Backup must never invoke the reader's cross-directory or remote recovery paths.
+    fun managedCopy(book: Book): File? {
+        if (!book.isLocal || book.bookUrl.isBlank()) return null
+        if (RestoredLocalBooks.hasMapping(book)) {
+            return checkNotNull(RestoredLocalBooks.verifiedFile(book)) {
+                appCtx.getString(R.string.restored_local_book_unavailable)
+            }
+        }
+        val uri = book.bookUrl.parseToUri()
+        if (uri.scheme != "file") return null
+        val file = uri.path?.let(::File) ?: return null
+        if (file.parentFile == legacyDir && wasMoved(file)) {
+            return checkNotNull(movedFile(file)) { "迁移后的文件缺失或已更改：${book.originName}" }
+        }
+        if (!isManagedBookFile(file, book.originName, legacyDir, externalDir)) return null
+        // Older bookshelf-only backups may refer to a path absent on this device.
+        if (Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
+        check(file.isRegularBookFile() && file.canRead() && file.length() > 0) {
+            "本地书籍文件无效或无法读取：${book.originName}"
+        }
+        return file
+    }
+
     // Deletion cannot trust the reader's URI cache or its cross-device filename search.
     fun handleLegacyDeletion(book: Book): Boolean {
         val source = legacyFile(book) ?: return false
@@ -90,6 +115,7 @@ internal object LocalBookStorage {
     fun movedBookAt(path: String): Book? {
         val file = File(path)
         if (!file.isAbsolute || file.parentFile != externalDir) return null
+        RestoredLocalBooks.owner(file)?.let { return it }
         val source = legacyDir.resolve(file.name)
         return owner(source)?.takeIf { movedFile(source) == file }
     }
@@ -213,11 +239,26 @@ internal class LegacyBookMigration(
     }
 }
 
-private fun File.digest() = inputStream().use { DigestUtil.digester("SHA-256").digestHex(it) }
+/**
+ * 备份只收录应用管理的书籍目录中的本地书文件：内部 `files/books` 或应用外部目录下的 `books`，
+ * 且文件名必须与书架记录的原始文件名一致。其它目录（扩展包目录、缓存、用户自选目录等）一律不收录。
+ */
+internal fun isManagedBookFile(
+    file: File,
+    originName: String,
+    legacyDir: File,
+    externalDir: File?,
+): Boolean {
+    if (originName.isBlank() || file.name != originName) return false
+    val parent = file.parentFile ?: return false
+    return parent == legacyDir || (externalDir != null && parent == externalDir)
+}
 
-private fun File.isDirectChild() = canonicalFile == File(parentFile!!.canonicalFile, name)
+internal fun File.digest() = inputStream().use { DigestUtil.digester("SHA-256").digestHex(it) }
 
-private fun File.isRegularBookFile() = isFile && isDirectChild() && parentFile!!.isDirectChild()
+internal fun File.isDirectChild() = canonicalFile == File(parentFile!!.canonicalFile, name)
+
+internal fun File.isRegularBookFile() = isFile && isDirectChild() && parentFile!!.isDirectChild()
 
 internal fun movePrivateBook(source: File, destination: File, record: (String) -> Boolean): Boolean {
     if (!source.isRegularBookFile() || source.length() == 0L) return false

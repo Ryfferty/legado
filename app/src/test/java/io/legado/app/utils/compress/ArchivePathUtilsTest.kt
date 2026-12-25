@@ -18,6 +18,61 @@ import java.util.zip.ZipOutputStream
 class ArchivePathUtilsTest {
 
     @Test
+    fun `backup extraction counts bytes across files and enforces the entry limit`() =
+        withTempDirectory { root ->
+            val data = ByteArrayOutputStream().use { output ->
+                ZipOutputStream(output).use { zip ->
+                    for (name in listOf("bookshelf.json", "localBooks/one.bin")) {
+                        zip.putNextEntry(ZipEntry(name))
+                        zip.write("12345".toByteArray())
+                        zip.closeEntry()
+                    }
+                }
+                output.toByteArray()
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                ZipUtils.unZipBackup(data.inputStream(), root.resolve("small"), 9L, 2) { true }
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                ZipUtils.unZipBackup(data.inputStream(), root.resolve("few"), 10L, 1) { true }
+            }
+            ZipUtils.unZipBackup(data.inputStream(), root.resolve("all"), 10L, 2) { true }
+            assertEquals("12345", root.resolve("all/localBooks/one.bin").readText())
+            ZipUtils.unZipBackup(data.inputStream(), root.resolve("skip"), 5L, 2) {
+                !it.startsWith("localBooks/")
+            }
+            assertFalse(root.resolve("skip/localBooks/one.bin").exists())
+        }
+
+    @Test
+    fun `backup extraction rejects entries that escape the destination`() = withTempDirectory { root ->
+        val outside = root.resolve("escape.bin")
+        fun archive(vararg names: String): ByteArray = ByteArrayOutputStream().use { output ->
+            ZipOutputStream(output).use { zip ->
+                names.forEach { name ->
+                    zip.putNextEntry(ZipEntry(name))
+                    zip.write("payload".toByteArray())
+                    zip.closeEntry()
+                }
+            }
+            output.toByteArray()
+        }
+
+        for (name in listOf("../escape.bin", "localBooks/../../escape.bin", "/tmp/escape.bin")) {
+            val data = archive(name)
+            assertThrows(SecurityException::class.java) {
+                ZipUtils.unZipBackup(data.inputStream(), root.resolve("restore"), 1024L, 10) { true }
+            }
+            assertFalse(outside.exists())
+        }
+        // 过滤器不接受的条目既不解压也不计入解压上限。
+        ZipUtils.unZipBackup(archive("localBooks/one.bin", "bookshelf.json").inputStream(),
+            root.resolve("filtered"), 8L, 10) { it == "bookshelf.json" }
+        assertEquals("payload", root.resolve("filtered/bookshelf.json").readText())
+        assertFalse(root.resolve("filtered/localBooks").exists())
+    }
+
+    @Test
     fun `same-prefix sibling is outside destination`() = withTempDirectory { root ->
         val destDir = root.resolve("extract").apply { mkdirs() }
         val siblingName = "${destDir.name}-sibling"

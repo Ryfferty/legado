@@ -72,6 +72,7 @@ import io.legado.app.utils.isContentScheme
 import io.legado.app.utils.isJsonArray
 import io.legado.app.utils.openInputStream
 import io.legado.app.utils.toastOnUi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers.Main
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -148,19 +149,30 @@ object Restore {
 
     private const val TAG = "Restore"
 
+    /**
+     * 应用内恢复（可由用户取消）。与 [restoreOrThrow] 使用同一套解包规则（解压上限、
+     * 按本机忽略项跳过本地书籍副本），失败时提示原因；解包目录在恢复结束后清理，
+     * 不留副本。
+     */
     suspend fun restore(context: Context, uri: Uri): Unit = backupRestoreMutex.withLock {
         LogUtils.d(TAG, "开始恢复备份 uri:$uri")
-        kotlin.runCatching {
-            extractBackup(context, uri)
-        }.onFailure {
-            AppLog.put("复制解压文件出错\n${it.localizedMessage}", it)
-            return
-        }
-        kotlin.runCatching {
-            restoreUnpacked(Backup.backupPath)
-        }.onFailure {
-            appCtx.toastOnUi("恢复备份出错\n${it.localizedMessage}")
-            AppLog.put("恢复备份出错\n${it.localizedMessage}", it)
+        try {
+            kotlin.runCatching {
+                extractBackup(context, uri, Backup.backupPath, lanTransfer = false)
+            }.onFailure {
+                if (it is CancellationException) throw it
+                AppLog.put("复制解压文件出错\n${it.localizedMessage}", it)
+                return
+            }
+            kotlin.runCatching {
+                restoreUnpacked(Backup.backupPath)
+            }.onFailure {
+                if (it is CancellationException) throw it
+                appCtx.toastOnUi("恢复备份出错\n${it.localizedMessage}")
+                AppLog.put("恢复备份出错\n${it.localizedMessage}", it)
+            }
+        } finally {
+            FileUtils.delete(Backup.backupPath)
         }
     }
 
@@ -190,18 +202,12 @@ object Restore {
         } else {
             Backup.backupPath
         }
+        // 解包目录可能含有恢复出的本地书籍副本，无论成败都在恢复结束后清理。
         try {
-            extractBackup(context, uri, restorePath)
-            if (lanTransfer) {
-                LanBackupTransfer.requireRestoreMediaSpace(
-                    context,
-                    File(restorePath),
-                    includeBackgrounds = !BackupConfig.ignoreReadConfig,
-                )
-            }
+            extractBackup(context, uri, restorePath, lanTransfer)
             restoreUnpacked(restorePath, lanTransfer, uncancellable, notifySuccess)
         } finally {
-            if (lanTransfer) FileUtils.delete(restorePath)
+            FileUtils.delete(restorePath)
         }
     }
 
@@ -230,18 +236,34 @@ object Restore {
         }
     }
 
+    /**
+     * 解包备份到 [targetPath]。解压后的总字节数受目标分区剩余空间限制（局域网恢复另受
+     * 传输上限约束），条目数也有限制；本机忽略本地书时不解出 `localBooks/` 下的副本。
+     * 路径穿越由 [ZipUtils] 的条目校验拒绝。
+     */
     private fun extractBackup(
         context: Context,
         uri: Uri,
         targetPath: String = Backup.backupPath,
+        lanTransfer: Boolean = false,
     ) {
         FileUtils.delete(targetPath)
-        if (uri.isContentScheme()) {
-            DocumentFile.fromSingleUri(context, uri)!!.openInputStream()!!.use {
-                ZipUtils.unZipToPath(it, targetPath)
-            }
+        val directory = File(targetPath)
+        check(directory.mkdirs() || directory.isDirectory)
+        val available = directory.usableSpace - MIN_FREE_SPACE_BYTES
+        require(available > 0) { "恢复空间不足" }
+        val ignoreBooks = BackupConfig.ignoreLocalBook
+        val input = if (uri.isContentScheme()) {
+            DocumentFile.fromSingleUri(context, uri)!!.openInputStream()!!
         } else {
-            ZipUtils.unZipToPath(File(uri.path!!), targetPath)
+            File(uri.path!!).inputStream()
+        }
+        input.use {
+            ZipUtils.unZipBackup(
+                it, directory,
+                if (lanTransfer) minOf(available, LAN_BACKUP_MAX_UNCOMPRESSED_BYTES) else available,
+                if (lanTransfer) LAN_BACKUP_MAX_ENTRIES else Int.MAX_VALUE
+            ) { entry -> !ignoreBooks || !entry.startsWith("$localBookBackupDirectory/") }
         }
     }
 
@@ -259,6 +281,14 @@ object Restore {
     ) {
         // 进入恢复前确认调用方没有取消：排队期间被取消的恢复不执行。
         currentCoroutineContext().ensureActive()
+        // 局域网恢复与带本地书籍副本的恢复需要额外的外部存储空间，空间不足时在改动任何数据之前失败。
+        val root = File(path)
+        val bookBytes = localBookRestoreBytes(root)
+        if (lanTransfer || bookBytes != 0L) {
+            LanBackupTransfer.requireRestoreMediaSpace(
+                appCtx, root, includeBackgrounds = !BackupConfig.ignoreReadConfig, extraBytes = bookBytes
+            )
+        }
         if (lanTransfer || uncancellable) {
             // 恢复一旦开始就必须跑完：局域网恢复与 Web 恢复都不因调用方被取消而半途而废。
             withContext(NonCancellable) {
@@ -367,6 +397,7 @@ object Restore {
                         restoredFontPaths,
                         restoredCoverRule,
                         checkCancelled,
+                        snapshot,
                     )
                 }
             },
@@ -671,6 +702,9 @@ object Restore {
      * 取消时它抛出的异常会让事务整体撤销，调用方随后用快照还原媒体与配置；
      * 最后一张表写入之后不再检查，因此事务一旦开始写完就会完整提交。
      *
+     * [snapshot] 用于登记本地书籍副本恢复产生的非数据库改动（新建的副本、本机映射），
+     * 事务提交之前失败或被取消时由快照撤销。
+     *
      * 返回替换规则及其插入后的 id，供事务提交后保存预览样例；备份中没有替换规则时返回 null。
      */
     private suspend fun restoreDatabase(
@@ -684,6 +718,7 @@ object Restore {
         fontPaths: Map<String, String>,
         restoredCoverRule: String?,
         checkCancelled: () -> Unit,
+        snapshot: RestoreStateSnapshot,
     ): Pair<List<ReplaceRule>, List<Long>>? {
         val restoredBookUrls = hashSetOf<String>()
         checkCancelled()
@@ -705,6 +740,9 @@ object Restore {
                 }
             val newBooks = arrayListOf<Book>()
             val ignoreLocalBook = BackupConfig.ignoreLocalBook
+            // 备份中的本地书籍副本先校验再安装：冲突或无效副本在这里失败，书架尚未写入；
+            // 新建的副本与本机映射已登记到快照，事务失败时一并撤销。
+            if (!ignoreLocalBook) restoreLocalBooks(it, backupRoot, snapshot)
             it.forEach { book ->
                 if (ignoreLocalBook && book.isLocal) {
                     return@forEach

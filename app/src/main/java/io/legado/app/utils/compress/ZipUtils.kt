@@ -238,15 +238,36 @@ object ZipUtils {
         }
     }
 
+    /**
+     * 解压备份包到 [dir]：按 [maxBytes] 限制解压后的总字节数、按 [maxEntries] 限制条目数，
+     * 只写入 [filter] 接受的条目（用于跳过本机不恢复的内容）。路径穿越仍由
+     * [prepareArchiveEntryFile] 拒绝。
+     */
+    internal fun unZipBackup(
+        input: InputStream,
+        dir: File,
+        maxBytes: Long,
+        maxEntries: Int,
+        filter: (String) -> Boolean,
+    ) {
+        ZipInputStream(input.buffered()).use { unZipToPath(it, dir, filter, maxBytes, maxEntries) }
+    }
+
     @Throws(SecurityException::class)
     private fun unZipToPath(
         zipInputStream: ZipInputStream,
         dir: File,
-        filter: ((String) -> Boolean)? = null
+        filter: ((String) -> Boolean)? = null,
+        maxBytes: Long = Long.MAX_VALUE,
+        maxEntries: Int = Int.MAX_VALUE,
     ): List<File> {
         val files = arrayListOf<File>()
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var remaining = maxBytes
+        var entries = 0
         var entry: ZipEntry?
         while (zipInputStream.nextEntry.also { entry = it } != null) {
+            require(++entries <= maxEntries) { "备份条目过多" }
             val entryName = entry!!.name
             if (entry.isDirectory) {
                 prepareArchiveEntryFile(dir, entryName, isDirectory = true)
@@ -255,7 +276,13 @@ object ZipUtils {
             if (filter != null && !filter.invoke(entryName)) continue
             val entryFile = prepareArchiveEntryFile(dir, entryName, isDirectory = false)
             FileOutputStream(entryFile).use {
-                zipInputStream.copyTo(it)
+                while (true) {
+                    val count = zipInputStream.read(buffer)
+                    if (count < 0) break
+                    remaining -= count
+                    require(remaining >= 0) { "备份解压后过大或恢复空间不足" }
+                    it.write(buffer, 0, count)
+                }
                 files.add(entryFile)
             }
         }
