@@ -26,7 +26,16 @@ Fork 自 [LegadoTeam/legado](https://github.com/LegadoTeam/legado) 的 Android �
 - JS 运行在白名单沙箱；DEX/native 为进程内可信代码，不做同等沙箱承诺
 - 自检（selftest）、诊断记录与环形日志（落盘上限 100 MB）
 
-**MCP 改进**：扩展包声明的 MCP 工具经注册表**原子注册/撤销**（命名冲突整体拒绝、启停/卸载联动、工具立即消失契约）；写入工具默认关闭，需在管理界面显式授权。
+**MCP 与 Web 服务**：
+
+- MCP 服务默认端口 **1236**、路径 `/mcp`、令牌头 `X-Legado-Token`；Web 服务默认端口 **1122**（WebSocket 1123），两者相互独立
+- 宿主静态注册 **50** 个 MCP 工具（17 个旧内置 + 9 个旧包管理 + 13 个只读 + 10 个控制 + 1 个执行）；扩展包声明的 MCP 工具经注册表**原子注册/撤销**（命名冲突整体拒绝、启停/卸载联动、工具立即消失契约），写入工具默认关闭，需在管理界面显式授权
+- 访问令牌由用户配置且保持稳定：不自动生成、不在服务启动时更换、不写入外部文件；“访问令牌保护”默认开启，保护开启且令牌为空时 MCP 服务拒绝启动
+- Web 除书源/书架等既有接口外，还提供 `GET /llms.txt` 接口清单、`GET /searchBook`、`GET /backup`、`POST /restoreBackup`、`POST /restoreBackupFromUrl` 与 `POST /saveBookSources?mode=replace`；「危险操作开关」默认开启，相关接口无论保护开关是否开启都必须携带正确令牌；恢复失败或应用内恢复被取消时（进程被系统结束或断电除外），数据库、媒体与配置回到恢复前状态
+- “自动开启 Web 服务”/“自动开启 MCP 服务”开关默认关闭，仅在冷启动后首个前台尝试一次、需已同意隐私政策，不注册开机广播
+- 应用内帮助见 `mcpHelp.md`、`appHelp.md`，MCP 客户端可经 `legado://help/<文件名>` 读取
+
+**自动任务**：普通任务与扩展包任务（`pack_task:<packId>:<taskName>`）共用每批 120 秒、每条 90 秒的预算并支持批次续跑与中断跳过；同一本书的目录刷新串行排队并保留最新阅读状态；诊断摘要写入 `AutoTaskDiag` 日志。
 
 **版本与升级**：
 
@@ -45,21 +54,29 @@ Fork 自 [LegadoTeam/legado](https://github.com/LegadoTeam/legado) 的 Android �
 - `docs/pack-spec.md` —— 扩展包规范（manifest、能力声明、错误码）
 - `docs/pack-api.md` —— 框架 API 与 wire 契约
 - `docs/pack-authoring.md` —— 扩展包编写指南
-- `docs/pack-mcp.md` —— 扩展包 MCP 工具接入
-- `api.md` —— Web 服务 API
-- `sample-packs/` —— 示例包
+- `docs/pack-mcp.md` —— 扩展包 MCP 工具接入与 50 个静态工具总表
+- `docs/pack.schema.json` —— `pack.json` 编辑器 schema（配套 `docs/fixtures/pack-schema/` 与 `tools/pack-check.mjs`）
+- `docs/mcp-debug.md` —— MCP 调试/控制面协议（批九 24 个新工具的 schema、授权矩阵与示例）
+- `api.md` —— Web 服务 API（端口、令牌、新接口与备份恢复）
+- `sample-packs/` —— 示例包（含 `demo-task-tick` 等自动任务样例）
+- 应用内帮助 `app/src/main/assets/web/help/md/` —— `mcpHelp.md`、`appHelp.md`、`autoTaskHelp.md`、`ruleHelp.md`、`jsHelp.md` 等；也可经 MCP 资源 `legado://help/<文件名>` 读取
 
 ## 开发
 
 - 分支：`feature/engine-2.0`（扩展包框架开发线）；`master` 跟随上游
-- 构建：JDK 21 · Gradle 8.14.4 · AGP 8.13.2 · Kotlin 2.4.20 · compile/target SDK 36 · minSdk 23
+- 构建：JDK 21 · Gradle 8.14.4 · AGP 8.13.2 · Kotlin 2.4.21 · KSP 2.3.13 · compile/target SDK 36 · minSdk 23
+- 主要依赖：Gson 2.15.0 · AndroidX Fragment 1.9.1（Android 依赖版本集中在 `gradle/libs.versions.toml`）；Web 前端 `modules/web` 使用 Vue 3.5.45 · vue-router 5.5.0（见 `modules/web/package.json` 与 `pnpm-lock.yaml`；要求 Node >= 20、pnpm >= 9，实际 Node 版本需满足锁定的 Vite 要求）
 - 常用命令：
 
   ```bash
-  ./gradlew :modules:pack:testDebugUnitTest   # 扩展包框架单测
-  ./gradlew :app:testAppDebugUnitTest         # app 全量单测
-  ./gradlew :app:assembleAppRelease           # release 构建（R8）
-  ./gradlew :app:lintAppDebug                 # Android Lint
+  ./gradlew :modules:pack:testDebugUnitTest                        # 扩展包框架单测
+  ./gradlew :app:testAppDebugUnitTest                              # app 全量 Debug 单测
+  ./gradlew :app:testAppDebugUnitTest --tests 'io.legado.app.web.*'  # Web/MCP 契约测试
+  ./gradlew :app:testAppReleaseUnitTest                            # app Release 单测
+  ./gradlew :app:assembleAppDebug                                  # debug 构建
+  ./gradlew :app:assembleAppRelease                                # release 构建（R8）
+  ./gradlew :app:lintAppDebug                                      # Android Lint
+  cd modules/web && pnpm install --frozen-lockfile && pnpm build    # 前端测试、类型检查与构建（build 串联 test/build-only/type-check/sync）
   ```
 
 - 代码风格沿用上游 Kotlin 官方风格与 Gradle 结构，依赖版本集中在 `gradle/libs.versions.toml`
