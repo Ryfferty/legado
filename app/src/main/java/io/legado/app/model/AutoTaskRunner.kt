@@ -34,16 +34,18 @@ object AutoTaskRunner {
     internal suspend fun runDueTasks(context: Context, checkpoint: AutoTaskCheckpoint): Boolean {
         currentCoroutineContext().ensureActive()
         if (!checkpoint.enabled()) return false
-        return AutoTaskBatch().run(
-            rules = AutoTask.enabled(),
-            previous = checkpoint.load(),
-            save = checkpoint::save,
-            enabled = checkpoint::enabled,
-            read = appDb.autoTaskRuleDao::getById,
-            // 扩展包任务由 PackTaskRunner 在包命令得出定论后自行落库（NonCancellable）。
-            execute = { runTask(context, it, persistPackRunState = true) },
-            record = { task, result -> recordBatchResult(task, result) }
-        )
+        return AutoTaskDiagnostics.traceBatch { diagnostics ->
+            AutoTaskBatch(diagnostics = diagnostics).run(
+                rules = AutoTask.enabled(),
+                previous = checkpoint.load(),
+                save = checkpoint::save,
+                enabled = checkpoint::enabled,
+                read = appDb.autoTaskRuleDao::getById,
+                // 扩展包任务由 PackTaskRunner 在包命令得出定论后自行落库（NonCancellable）。
+                execute = { runTask(context, it, persistPackRunState = true) },
+                record = { task, result -> recordBatchResult(task, result) }
+            )
+        }
     }
 
     /**

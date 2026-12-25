@@ -153,4 +153,78 @@ class AutoTaskBatchTest {
         assertEquals(listOf("a", "d"), calls)
         assertTrue(saved.isEmpty())
     }
+
+    @Test
+    fun diagnosticsCountSuccessFailureTimeoutAndInterruptionWithoutTaskData() = runBlocking {
+        val lines = mutableListOf<String>()
+        AutoTaskDiagnostics.installForTest(enabled = { true }, sink = { lines += it })
+        try {
+            rules["d"] = AutoTaskRule(id = "d", script = "1", cron = "* * * * *")
+            val failure = AutoTaskRunner.Result(false, error = "secret-error", log = "secret-log")
+            val diagnostics = AutoTaskDiagnostics.Batch()
+            val queued = rules.values.toList()
+            val hasMore = AutoTaskBatch(
+                taskTimeoutMs = 100L,
+                batchBudgetMs = 120_000L,
+                elapsedMs = { elapsed },
+                now = { now },
+                diagnostics = diagnostics,
+            ).run(
+                rules = queued,
+                previous = saved,
+                save = { saved = it.toMap() },
+                enabled = { enabled },
+                read = rules::get,
+                execute = { task ->
+                    when (task.id) {
+                        "a" -> ok
+                        "b" -> failure
+                        "c" -> awaitCancellation()
+                        else -> throw CancellationException("private-script")
+                    }
+                },
+                record = { task, result ->
+                    results[task.id] = result
+                    rules[task.id] = task.copy(lastRunAt = now)
+                },
+            )
+            diagnostics.finish()
+            assertFalse(hasMore)
+            assertEquals(setOf("a", "b", "c"), results.keys)
+            assertNull(results["c"])
+            assertEquals(
+                listOf("batch success=1 failure=1 timeout=1 interrupted=1"),
+                lines,
+            )
+        } finally {
+            AutoTaskDiagnostics.installForTest()
+        }
+    }
+
+    @Test
+    fun disabledDiagnosticsDoNotRecordAnyBatchSummary() = runBlocking {
+        val lines = mutableListOf<String>()
+        AutoTaskDiagnostics.installForTest(enabled = { false }, sink = { lines += it })
+        try {
+            AutoTaskDiagnostics.traceBatch { diagnostics ->
+                assertNull(diagnostics)
+                AutoTaskBatch(
+                    elapsedMs = { elapsed },
+                    now = { now },
+                    diagnostics = diagnostics,
+                ).run(
+                    rules = rules.values.toList(),
+                    previous = saved,
+                    save = { saved = it.toMap() },
+                    enabled = { enabled },
+                    read = rules::get,
+                    execute = { ok },
+                    record = { task, result -> results[task.id] = result },
+                )
+            }
+            assertTrue(lines.isEmpty())
+        } finally {
+            AutoTaskDiagnostics.installForTest()
+        }
+    }
 }
