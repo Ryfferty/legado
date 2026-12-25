@@ -337,6 +337,7 @@ object Restore {
                 }
             }
         var replacedReplaceRules: Pair<List<ReplaceRule>, List<Long>>? = null
+        var restoredFontPaths: Map<String, String> = emptyMap()
         // 第二步应用媒体、配置文件与偏好，每一处改动都先登记到快照、可以撤销；
         // 第三步在同一个数据库事务内写入全部数据表。事务提交之前任何一步失败或被取消时，
         // 数据库保持恢复前的状态（事务未提交或已撤销），非数据库数据由快照恢复到恢复前的状态；
@@ -344,7 +345,7 @@ object Restore {
         restoreWithSnapshot(
             snapshot = snapshot,
             applyNonDatabase = {
-                applyRestoredFiles(
+                restoredFontPaths = applyRestoredFiles(
                     path,
                     lanTransfer,
                     aes,
@@ -363,6 +364,7 @@ object Restore {
                         restoredCookies,
                         restoredRuntimeSourceCaches,
                         restoredAutoTasks,
+                        restoredFontPaths,
                         restoredCoverRule,
                         checkCancelled,
                     )
@@ -388,7 +390,7 @@ object Restore {
         snapshot: RestoreStateSnapshot,
         restoredPreferences: Map<String, *>?,
         restoredVideoPreferences: Map<String, *>?,
-    ) {
+    ): Map<String, String> {
         val backupRoot = File(path)
         val externalFiles = appCtx.externalFiles
         // 回滚按登记的逆序执行。“重新加载到内存”要读回恢复前的文件与偏好，
@@ -416,6 +418,12 @@ object Restore {
         restoreMediaDirectory(snapshot, backupRoot, externalFiles, readRecordCoverDirectory, "阅读记录封面")
         if (!BackupConfig.ignoreReadConfig) {
             restoreMediaDirectory(snapshot, backupRoot, externalFiles, "bg", "阅读背景")
+        }
+        // 阅读字体在事务之前安装并登记回滚，恢复失败时恢复到恢复前的字体文件。
+        val fontPaths = if (BackupConfig.ignoreReadConfig) {
+            emptyMap()
+        } else {
+            restoreReadingFontsWithSnapshot(snapshot, backupRoot, externalFiles)
         }
         File(backupRoot, DirectLinkUpload.ruleFileName).takeIf {
             !lanTransfer && it.exists()
@@ -448,12 +456,14 @@ object Restore {
             File(backupRoot, ReadBookConfig.configFileName).takeIf {
                 it.exists()
             }?.let { source ->
+                remapReadingFontFile(source, fontPaths)
                 snapshot.replaceFile(File(ReadBookConfig.configFilePath), source)
                 ReadBookConfig.initConfigs()
             }
             File(backupRoot, ReadBookConfig.shareConfigFileName).takeIf {
                 it.exists()
             }?.let { source ->
+                remapReadingFontFile(source, fontPaths)
                 snapshot.replaceFile(File(ReadBookConfig.shareConfigFilePath), source)
                 // The restored readStyleSelect preference is applied below.
                 // Normalize only after that preference is available so a
@@ -619,6 +629,7 @@ object Restore {
         if (!BackupConfig.ignoreReadConfig) {
             ReadBookConfig.normalizeUnderlineConfigAfterRestore()
         }
+        return fontPaths
     }
 
     /**
@@ -670,6 +681,7 @@ object Restore {
         restoredCookies: List<Cookie>?,
         restoredRuntimeSourceCaches: List<Cache>?,
         restoredAutoTasks: List<AutoTaskRule>?,
+        fontPaths: Map<String, String>,
         restoredCoverRule: String?,
         checkCancelled: () -> Unit,
     ): Pair<List<ReplaceRule>, List<Long>>? {
@@ -726,6 +738,9 @@ object Restore {
         fileToListT<BookHighlight>(path, "highlight.json")?.let { highlights ->
             kotlin.runCatching {
                 applyLegacyHighlightStyles(File(path, "highlight.json").readText(), highlights)
+                if (fontPaths.isNotEmpty()) {
+                    highlights.forEach { it.style = remapReadingFonts(it.style.orEmpty(), fontPaths) }
+                }
                 applyLegacyHighlightOwners(highlights)
                 appDb.bookHighlightDao.insert(*highlights.toTypedArray())
             }.onFailure {
@@ -735,6 +750,9 @@ object Restore {
         checkCancelled()
         fileToListT<HighlightRule>(path, "highlightRule.json")?.let { rules ->
             kotlin.runCatching {
+                if (fontPaths.isNotEmpty()) {
+                    rules.forEach { it.style = remapReadingFonts(it.style.orEmpty(), fontPaths) }
+                }
                 appDb.highlightRuleDao.replaceAll(rules.map(HighlightRule::normalizeForRestore))
             }.onFailure {
                 AppLog.put("恢复高亮规则出错\n${it.localizedMessage}", it)
