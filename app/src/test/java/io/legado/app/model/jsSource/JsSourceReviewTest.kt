@@ -149,7 +149,7 @@ class JsSourceReviewTest {
                     },
                     replies: [{
                         badge: ["读者"],
-                        content: { replyToName: "用户", img: "/reply.png" }
+                        content: { replyToId: "1051979893439332353", replyToName: "用户", img: "/reply.png" }
                     }]
                 }] };
             }
@@ -169,6 +169,7 @@ class JsSourceReviewTest {
         assertEquals(3, item.replyCount)
         val reply = item.replies.single()
         assertEquals(listOf("读者"), reply.badges)
+        assertEquals("1051979893439332353", reply.replyToId)
         assertEquals("用户", reply.replyToName)
         assertEquals("", reply.content)
         assertEquals("https://example.com/reply.png", reply.imageUrl)
@@ -331,7 +332,7 @@ class JsSourceReviewTest {
                     id: "r1",
                     content: paraData + ":" + reviewId + ":" + page,
                     avatar: "/reply.png",
-                    replies: [{ id: "r2", content: book.name + ":" + paraIndex }]
+                    replies: [{ id: "r2", content: { text: book.name + ":" + paraIndex, replyToId: "r1" } }]
                 }] };
             }
             """.trimIndent(),
@@ -345,7 +346,39 @@ class JsSourceReviewTest {
         assertEquals("token:comment-1:3", replies[0].content)
         assertEquals("https://example.com/reply.png", replies[0].avatar)
         assertEquals("测试书:2", replies[1].content)
+        assertEquals("r1", replies[1].replyToId)
         assertTrue(replies.all { it.replies.isEmpty() })
+    }
+
+    // fork 追加：JS 书源的富文本回复（format: "html"）同时携带 replyToId 时，
+    // 净化标记（contentFormat）与回复目标（replyToId）都保留。
+    @Test
+    fun `paged replies keep html format together with reply target id`() = runBlocking {
+        val source = source(
+            """
+            function getReviewSummary() { return []; }
+            function getReviewDetail() { return { items: [] }; }
+            function getReviewReplies(chapter, book, paraIndex, paraData, reviewId, page) {
+                return { items: [
+                    { id: "r1", name: "甲", content: { text: "<i>第一条</i>", format: "html" } },
+                    { id: "r2", name: "乙", content: { text: "<b>回复</b>", format: "html", replyToId: "r1" } }
+                ] };
+            }
+            """.trimIndent(),
+        )
+
+        val replies = JsSourceReview.getReviewRepliesAwait(
+            source, book, chapter, 2, "token", "comment-1", 1,
+        )!!
+
+        assertEquals(listOf("r1", "r2"), replies.map { it.id })
+        assertEquals(null, replies[0].replyToId)
+        assertEquals("<i>第一条</i>", replies[0].content)
+        assertEquals("html", replies[0].contentFormat)
+        assertEquals("r1", replies[1].replyToId)
+        assertEquals(null, replies[1].replyToName)
+        assertEquals("<b>回复</b>", replies[1].content)
+        assertEquals("html", replies[1].contentFormat)
     }
 
     @Test

@@ -47,6 +47,8 @@ internal object ReviewRuleParser {
         val likeCount: Int?,
         val replyCount: Int?,
         val replies: List<DetailItem>,
+        // 回复所指向评论的 id（书源提供）；声明式规则只对子评论赋值，显示时由 ReviewReplyThread 解析
+        val replyToId: String? = null,
     )
 
     internal fun parseSummary(
@@ -280,6 +282,7 @@ internal object ReviewRuleParser {
             likeCount = protocol?.likeCount,
             replyCount = if (isReply) null else protocol?.replyCount,
             replies = replies,
+            replyToId = if (isReply) protocol?.replyToId else null,
         )
     }
 
@@ -321,6 +324,7 @@ internal object ReviewRuleParser {
         // null＝纯文本；"html"＝text 已净化
         val contentFormat: String?,
         val replyToName: String?,
+        val replyToId: String?,
         val imageUrl: String?,
         val audioUrl: String?,
         val time: String?,
@@ -335,13 +339,14 @@ internal object ReviewRuleParser {
         val text = content.stringValue("text")
         val htmlDeclared = text != null && ReviewRichText.isHtmlFormat(content["format"])
         val replyToName = content.stringValue("replyToName")
+        val replyToId = content.stringValue("replyToId")
         val image = content.stringValue("img")
         val audio = content.stringValue("audio")
         val time = content.stringValue("time")
         val likeCount = parseInt(content["likeCount"])
         val replyCount = parseInt(content["replyCount"])
-        if (text == null && replyToName == null && image == null && audio == null && time == null &&
-            likeCount == null && replyCount == null
+        if (text == null && replyToName == null && replyToId == null && image == null &&
+            audio == null && time == null && likeCount == null && replyCount == null
         ) {
             return null
         }
@@ -349,6 +354,7 @@ internal object ReviewRuleParser {
             text = if (htmlDeclared) ReviewRichText.sanitize(text!!) else text,
             contentFormat = if (htmlDeclared) ReviewRichText.FORMAT_HTML else null,
             replyToName = replyToName,
+            replyToId = replyToId,
             imageUrl = image?.let { NetworkUtils.getAbsoluteURL(baseUrl, it) },
             audioUrl = audio?.let { NetworkUtils.getAbsoluteURL(baseUrl, it) },
             time = time,

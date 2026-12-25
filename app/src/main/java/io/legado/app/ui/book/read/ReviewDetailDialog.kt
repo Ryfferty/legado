@@ -177,6 +177,7 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
             return oldItem.isReply == newItem.isReply &&
                     oldItem.parentKey == newItem.parentKey &&
                     oldItem.name == newItem.name &&
+                    oldItem.replyToId == newItem.replyToId &&
                     oldItem.replyToName == newItem.replyToName &&
                     oldItem.content == newItem.content &&
                     oldItem.time == newItem.time &&
@@ -465,8 +466,8 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
             append(item.parentKey.orEmpty())
             append("|name:")
             append(item.name.orEmpty())
-            append("|replyTo:")
-            append(item.replyToName.orEmpty())
+            // 回复目标纳入展开状态键：有 replyToId 时以 id 为准（见 replyTargetStateKey）。
+            append(replyTargetStateKey(item.isReply, item.replyToId, item.replyToName))
             append("|content:")
             append(item.content.orEmpty())
             append("|time:")
@@ -755,6 +756,10 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
             append('|')
             append(item.name.orEmpty())
             append('|')
+            if (isReply) {
+                append(item.replyToId.orEmpty())
+                append('|')
+            }
             append(item.replyToName.orEmpty())
             append('|')
             append(item.content.orEmpty())
@@ -853,6 +858,7 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
         val time: String?,
         val likeCount: Int?,
         val isReply: Boolean,
+        val replyToId: String? = null,
         val itemType: Int = TYPE_NORMAL,
         val parentKey: String? = null,
         val moreCount: Int = 0,
@@ -875,7 +881,8 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
                     (item.replyCount ?: 0) > loadedReplyCount
 
             if (isExpanded) {
-                item.replies.forEach { reply ->
+                // 显示顺序按书源 replyToId 解析（ReviewReplyThread）；分页计数与去重仍用扁平 replies。
+                item.repliesForDisplay().forEach { reply ->
                     list.add(reply.toUiItem(isReply = true, parentKey = parentKey))
                 }
             }
@@ -921,6 +928,7 @@ class ReviewDetailDialog() : BaseDialogFragment(R.layout.dialog_recycler_view) {
         avatar = avatar,
         name = name,
         replyToName = replyToName,
+        replyToId = replyToId,
         badges = badges,
         content = content,
         contentFormat = contentFormat,

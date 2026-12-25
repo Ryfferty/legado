@@ -87,7 +87,7 @@ class ReviewRuleParserTest {
                           "avatar": "/reply.png",
                           "name": "Bob",
                           "badges": "reader|top",
-                          "content": "{\"text\":\"Reply\",\"replyToName\":\"Alice\",\"likeCount\":3}"
+                          "content": "{\"text\":\"Reply\",\"replyToId\":\" m1 \",\"replyToName\":\"Alice\",\"likeCount\":3}"
                         }
                       ]
                     },
@@ -141,6 +141,7 @@ class ReviewRuleParserTest {
                 assertEquals("r1", id)
                 assertEquals("https://example.com/reply.png", avatar)
                 assertEquals("Bob", name)
+                assertEquals("m1", replyToId)
                 assertEquals("Alice", replyToName)
                 assertEquals(listOf("reader", "top"), badges)
                 assertEquals("Reply", content)
@@ -149,6 +150,79 @@ class ReviewRuleParserTest {
             }
         }
         assertEquals("{\"other\":\"kept\"}", result.items[1].content)
+    }
+
+    @Test
+    fun `reply target metadata stays out of the displayed body and blanks are ignored`() {
+        val target = ReviewRuleParser.parseContentProtocol("""{"replyToId":"parent"}""", chapter.url)
+        assertEquals("parent", target?.replyToId)
+        assertEquals(null, target?.text)
+        val blank = ReviewRuleParser.parseContentProtocol("""{"text":"Hello","replyToId":"  "}""", chapter.url)
+        assertEquals("Hello", blank?.text)
+        assertEquals(null, blank?.replyToId)
+    }
+
+    // fork 追加（P6-04 与 #1494 并存）：replyToId 只属于子评论，且不影响富文本净化标记。
+    @Test
+    fun `reply target id only applies to replies and keeps rich text format`() {
+        val result = ReviewRuleParser.parseDetailPage(
+            body = """
+                {
+                  "items": [
+                    {
+                      "id": "m1",
+                      "name": "Alice",
+                      "content": "{\"text\":\"<b>主评</b>\",\"format\":\"html\",\"replyToId\":\"m0\"}",
+                      "replies": [
+                        {
+                          "id": "r1",
+                          "name": "Bob",
+                          "content": "{\"text\":\"<i>回复</i><script>bad()</script>\",\"format\":\"html\",\"replyToId\":1051979893439332353}"
+                        }
+                      ]
+                    }
+                  ]
+                }
+            """.trimIndent(),
+            rule = ReviewRule(
+                detailListRule = "$.items",
+                detailIdRule = "$.id",
+                detailNameRule = "$.name",
+                detailContentRule = "$.content",
+                replyListRule = "$.replies",
+                replyIdRule = "$.id",
+                replyNameRule = "$.name",
+                replyContentRule = "$.content",
+            ),
+            nextPageRule = null,
+            baseUrl = chapter.url,
+            source = source,
+            book = book,
+            chapter = chapter,
+            context = EmptyCoroutineContext,
+            paraIndex = "1",
+            paraData = "",
+            page = "1",
+        )
+
+        val main = result.items.single()
+        // 主评论即使内容协议带有 replyToId，也不当作回复目标
+        assertEquals(null, main.replyToId)
+        assertEquals("<b>主评</b>", main.content)
+        assertEquals("html", main.contentFormat)
+        val reply = main.replies.single()
+        assertEquals("1051979893439332353", reply.replyToId)
+        assertEquals("<i>回复</i>", reply.content)
+        assertEquals("html", reply.contentFormat)
+        assertEquals(null, reply.replyToName)
+        // 纯文本内容协议：replyToId 不进入正文，也不触发 HTML 判定
+        val plain = ReviewRuleParser.parseContentProtocol(
+            """{"text":"<b>字面</b>","replyToId":"m1"}""",
+            chapter.url,
+        )
+        assertEquals("<b>字面</b>", plain?.text)
+        assertEquals(null, plain?.contentFormat)
+        assertEquals("m1", plain?.replyToId)
     }
 
     @Test
@@ -231,7 +305,7 @@ class ReviewRuleParserTest {
                         "avatar": "/reply.png",
                         "name": "Bob",
                         "badges": ["reader", "top"],
-                        "content": "{\"text\":\"Reply\",\"replyToName\":\"Alice\",\"img\":\"/reply.jpg\",\"time\":\"now\",\"likeCount\":4}"
+                        "content": "{\"text\":\"Reply\",\"replyToId\":1051979893439332353,\"replyToName\":\"Alice\",\"img\":\"/reply.jpg\",\"time\":\"now\",\"likeCount\":4}"
                       }
                     ]
                   }
@@ -259,6 +333,7 @@ class ReviewRuleParserTest {
             assertEquals("r1", id)
             assertEquals("https://example.com/reply.png", avatar)
             assertEquals("Bob", name)
+            assertEquals("1051979893439332353", replyToId)
             assertEquals("Alice", replyToName)
             assertEquals(listOf("reader", "top"), badges)
             assertEquals("Reply", content)
