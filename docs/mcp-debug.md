@@ -30,9 +30,10 @@
 | 端口 | MCP 默认 **1236**（Web 默认 **1122**；文档中的 1234 是历史示例） | `AppConfig.mcpPort`、`McpService.kt` |
 | 令牌头 | `X-Legado-Token` | `McpAccess.TOKEN_HEADER` |
 | 保护开启 + 缺/错令牌 | HTTP **401**，在 JSON-RPC 方法解析与工具派发之前 | `McpApplication.kt` |
-| 保护开启 + token 空 | 服务启动前拒绝（`mcp_service_token_required`）；工具层 C/E 同样被锁 | `McpService.kt:177-179` |
+| 保护开启 + token 空 | 服务启动前拒绝（`mcp_service_token_required`）；工具层 C/E 同样被锁 | `McpService.kt:181-183` |
 | Host / Origin 校验 | 无论保护开关始终生效，不合法返回 **403**（SDK Streamable HTTP Host/Origin 校验） | `McpApplication.kt`、`McpAccess.kt` |
 | 空闲停止 | 沿用既有 `McpIdleTracker` 与设置项；事件订阅与 TTL 不刷新真实请求活动时间，也不保持服务常驻 | `McpEventBroker.kt`、`McpService.kt` |
+| 自动开启（可选） | 默认关闭；授权仅保存在本机、不随备份；需已同意隐私政策，只在每次冷启动后首个前台尝试一次，手动关闭或空闲停止后本次不再自动开启；保护开启时需已配置非空令牌，不自动生成令牌；不注册开机广播（无 `BOOT_COMPLETED`） | `ServiceAutoStart.kt`、`LifecycleHelp.kt`、`McpService.kt`、`api.md` |
 | WebSocket | **不新增** MCP WebSocket；既有 Web 调试 WS 与 MCP 无关；SSE 复用现有端点的 GET 事件流 | `api.md` |
 
 ### 1.2 授权层（`McpLayerPolicy`）
@@ -1897,6 +1898,7 @@ curl -s -X POST "http://127.0.0.1:1236/mcp" \
 - `docs/pack-spec.md` / `docs/pack-api.md` / `docs/pack-authoring.md`：manifest、网络 `tlsPolicy`、HTTP 行为与作者排障。
 - `docs/pack.schema.json`：`pack.json` 编辑器 schema；`docs/fixtures/pack-schema/` 正反 fixture；
   `tools/pack-schema.test.mjs` 与 `tools/pack-check.test.mjs` 回归。
+- 应用内帮助：`appHelp.md`（“MCP 服务与 Web 接口”连接步骤）与 `mcpHelp.md`（工具说明），也可经 MCP 资源 `legado://help/appHelp`、`legado://help/mcpHelp` 读取。
 
 ## 9. 未验证边界（如实声明）
 

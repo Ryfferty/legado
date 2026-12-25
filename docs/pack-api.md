@@ -378,7 +378,10 @@ manifest 的 `tasks[]`（见 `docs/pack-spec.md` §13.1）声明后，宿主把�
 
 - 执行门：包必须已安装；状态为 `ENABLED` 或 `BROKEN`（`BROKEN` 放行以自愈，与 `java.engineCall`/hook 一致）；声明 `SCHEDULER` 能力；当前 manifest 仍声明同名 task 且其 `command` 存在。`DISABLED` → `PACK_DISABLED`，`NEEDS_RESTART` → `NEEDS_RESTART`，任务/命令消失 → `COMMAND_NOT_FOUND`，均为显式红牌并写入该行 `lastError`/`lastLog`。
 - 返回：包命令的返回值作为任务结果文本存入 `lastResult`（≤500 字符）与 `lastLog`；不解析 `AutoTaskProtocol` 的 `notify`/`refreshToc` 动作。任务自身需要落盘的可核验结果请用包的 KV/日志原语（`PackContext`）写进包自己的存储。
-- 超时/配额：沿用包 worker 的默认 10s、硬上限 30s 与队列容量 1，与同包其他调用串行；超时是 `TIMEOUT` 红牌。
+- 批次与预算：扩展包任务与普通脚本任务排在同一自动任务批次里，受每条 90s、每批 120s 的预算约束；批次截止前未开始的任务留在检查点中，由下一批优先续跑。权限门与包自身超时只在 `PackTaskRunner` 判定，批次不重复校验。
+- 超时/配额：单次包调用沿用包 worker 的默认 10s、硬上限 30s 与队列容量 1，与同包其他调用串行；包返回超时是 `TIMEOUT` 红牌（计为失败）。只有 90s 任务预算先于包执行器得出定论（批次拿到 `null` 结果）时，才由批次记录超时失败；若包执行器恰在超时瞬间已落库，`AutoTask.updateRunState` 的快照校验会拒绝批次回写。
+- 落库：包命令得出定论（成功、红牌或包自身超时）后，`PackTaskRunner` 在 `NonCancellable` 中直接写入 `lastRunAt`/`lastResult`/`lastError`/`lastLog`，是这类任务行运行状态的唯一写入点，批次回调 `AutoTaskRunner.recordBatchResult` 不会重复写；只有批次预算先超时且无定论时由批次写超时失败。调试运行（`persist=false`）不写任务行。
+- 诊断（`#1505`）：开启“记录日志”后，自动任务以 `AutoTaskDiag` 记录 `schedule`/`batch`/`stop`/`finish` 固定事件与批次计数；扩展包与普通任务计入同一批 `batch` 统计（90s 任务预算超时单独计 `timeout`，包自身超时/红牌计 `failure`），诊断行不含扩展包名、任务名、脚本、返回值或凭据。
 - 首次调用才执行：导入/启用只生成投影行，不加载组件；首次到期才经 provider 懒加载。
 - 停用方式：设置 → 自动任务里的行内开关（只改 `enable`）；停用扩展包不删行（执行门拦截），卸载扩展包删除全部投影行。全局「运行自动任务」开关关闭时不会调度。
 - cron：与既有 `AutoTaskRule` 使用同一个 `CronSchedule` 解析与 `nextTimeAfter` 语义；语义非法（越界、步长 0、不存在的日期）会生成可见但停用的行并写 `[MANIFEST_INVALID]` 红牌，不会静默忽略。

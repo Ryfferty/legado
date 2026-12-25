@@ -11,10 +11,12 @@
 
 ## 1. 端点与鉴权
 
-- MCP 默认端口 **1236**、路径 `/mcp`、令牌头 `X-Legado-Token`（`AppConfig.kt:622-623` mcpPort 缺省 1236、`McpService.kt`、`McpAccess.kt` `TOKEN_HEADER`；路径 `/mcp` 依据 `McpAccess.PATH`）。
-- Web 服务默认端口 **1122**（`AppConfig.kt:607-608` webPort 缺省 1122），与 MCP 服务相互独立；`docs`/`api.md` 中的 **1234** 端口是历史示例/旧文档示例，不是本 fork 默认值。
+- MCP 默认端口 **1236**、路径 `/mcp`、令牌头 `X-Legado-Token`（`AppConfig.kt:653-654` mcpPort 缺省 1236、`McpService.kt`、`McpAccess.kt` `TOKEN_HEADER`；路径 `/mcp` 依据 `McpAccess.PATH`）。
+- Web 服务默认端口 **1122**（`AppConfig.kt:638-639` webPort 缺省 1122），与 MCP 服务相互独立；`docs`/`api.md` 中的 **1234** 端口是历史示例/旧文档示例，不是本 fork 默认值。
 - 所有工具（宿主管理工具、批九 24 新工具与动态包工具）一律受全局 `X-Legado-Token` 保护（保护开启时缺/错令牌 HTTP 401，在 JSON-RPC 解析前）；**包工具不豁免**。
 - 新 C/E 工具另有控制层准入，见 §7 与 `docs/mcp-debug.md` §1。
+- 应用内帮助资源：`legado://help/mcpHelp`（MCP 工具说明）与 `legado://help/appHelp`（“MCP 服务与 Web 接口”连接步骤）；端点、令牌与空闲停止另见 `api.md`「MCP 服务」。
+- 自动开启（可选，默认关闭）：可在“我的 → 其它设置”打开“自动开启 MCP 服务”，授权仅保存在本机、不随备份；需已同意隐私政策，只在每次冷启动后首个前台尝试一次，手动关闭或空闲停止后本次不再自动开启；访问令牌保护开启时还需已配置非空令牌，不会自动生成令牌；不注册开机广播（`docs/mcp-debug.md` §1.1）。
 
 ## 2. 响应封套
 
